@@ -129,20 +129,8 @@ pub fn class_locations(project: &Project, name: &str, xml_path: &str) -> Vec<Loc
 
 /// 找 Mapper 对应的 XML：先按接口名，再按 namespace 校验。
 pub fn find_xml(project: &Project, java: &JavaType) -> (Option<String>, Option<MapperXml>) {
-    let mut candidates = Vec::new();
-    for glob in [format!("**/{}.xml", java.name), "**/*.xml".to_owned()] {
-        if let Ok(paths) = project.find_files(&glob, 400) {
-            candidates.extend(paths);
-        }
-        if !candidates.is_empty()
-            && glob.starts_with("**/")
-            && glob.ends_with(&format!("{}.xml", java.name))
-        {
-            break;
-        }
-    }
-    candidates.sort();
-    candidates.dedup();
+    // 定义跳转只有 50ms 软超时：先用宿主索引按 namespace 定位 XML，避免逐个读全量 XML。
+    let candidates = xml_candidates(project, java);
     let mut fallback = None;
     for path in candidates {
         let Ok(text) = project.read_file(&path) else {
@@ -159,6 +147,32 @@ pub fn find_xml(project: &Project, java: &JavaType) -> (Option<String>, Option<M
         }
     }
     (None, fallback.map(|(_, xml)| xml))
+}
+
+/// 候选的 Mapper XML 路径：优先索引搜 namespace，其次按接口名找同名文件。
+fn xml_candidates(project: &Project, java: &JavaType) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    // 宿主索引里直接搜 namespace，命中即文件路径。
+    let query = TextQuery {
+        pattern: format!("\"{}\"", java.fqn),
+        regex: false,
+        case_sensitive: true,
+        whole_word: false,
+        include: vec!["*.xml".into()],
+        exclude: vec![],
+    };
+    if let Ok(found) = project.search_text(&query, 20) {
+        for m in found.matches {
+            out.push(m.location.path);
+        }
+    }
+    // 同名的 XML 也可能是目标（namespace 写法不同或索引未收录）。
+    if let Ok(paths) = project.find_files(&format!("**/{}.xml", java.name), 20) {
+        out.extend(paths);
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// 找 Mapper 接口对应的实体类（优先 BaseMapper<T> 声明的 T）。

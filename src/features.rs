@@ -778,3 +778,31 @@ pub fn statement_sql(entity: Option<&JavaType>, method: &Method) -> Option<Strin
     };
     Some(sql)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn java_method_word_matches_statement_id() {
+        let java = concat!(
+            "package com.nrxt.sdcc.mapper.area;\n\n",
+            "import com.nrxt.sdcc.entity.po.area.ProvincePo;\n",
+            "import org.apache.ibatis.annotations.Mapper;\n",
+            "import java.util.List;\n\n",
+            "/**\n * 省市业务mapper\n *\n * @author tangwei\n */\n",
+            "@Mapper\npublic interface AreaMapper {\n",
+            "    List<ProvincePo> selectProvince();\n}\n"
+        );
+        let ty = parse_java(java).unwrap();
+        assert!(ty.is_mapper(), "应识别为 Mapper");
+        // 类型前的注解必须能被解析出来，否则 Mapper 识别与跳转都会失效。
+        assert_eq!(ty.annotations.len(), 1);
+        assert_eq!(ty.annotations[0].name, "Mapper");
+        assert_eq!(ty.methods.len(), 1);
+        assert_eq!(ty.methods[0].name, "selectProvince");
+        let xml = "<mapper namespace=\"com.x.AreaMapper\">\n  <select id=\"selectProvince\">x</select>\n</mapper>";
+        let parsed = parse_mapper(xml).unwrap();
+        assert!(parsed.statement("selectProvince").is_some());
+    }
+}

@@ -9,6 +9,9 @@ categories = ["frameworks", "tools"]
 engines.openidea = "^1.22"
 wasm = "dist/plugin.wasm"
 activation = ["on-view:mybatis", "on-command:*"]
+# 插件市场与设置页展示的图标（SVG，需随包一起打包）。
+icon = "icons/mybatisx.svg"
+icon-dark = "icons/mybatisx_dark.svg"
 
 [capabilities]
 required = ["project.read", "editor.read", "editor.write", "storage"]
@@ -39,6 +42,12 @@ title = "MyBatisX"
 icon = "plugin"
 location = "right"
 detail = true
+
+[[contributes.fileIcons]]
+id = "mybatisx-mapper-xml"
+patterns = ["*Mapper.xml"]
+icon = "icons/mapper-xml.svg"
+iconDark = "icons/mapper-xml_dark.svg"
 
 [[contributes.commands]]
 id = "refresh"

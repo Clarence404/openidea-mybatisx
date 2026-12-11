@@ -294,7 +294,8 @@ fn member_start(masked: &str, at: usize) -> usize {
         }
         i -= ch.len_utf8();
     }
-    skip_ws(masked, i + 1)
+    // i 指向分隔符本身（没有分隔符时为 0），内容从它后面开始。
+    skip_ws(masked, if i == 0 { 0 } else { i + 1 })
 }
 
 fn parse_members(
