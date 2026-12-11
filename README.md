@@ -22,6 +22,14 @@ Verified in OpenIDEA: `resultType` in `AreaMapper.xml` jumps to `ProvincePo.java
 - Quick fixes: generate SQL for `@Select`-style annotations, generate `@Param` annotations.
 - Commands: Mapper tree view, statement/Mapper XML/@Param/CRUD/database code generation,
   SQL formatting, and a Search Everywhere category.
+- Plugin and `*Mapper.xml` file icons (`icons/`, light and dark variants).
+
+## Performance notes
+
+Editor providers in OpenIDEA get a 50 ms soft budget (500 ms hard). Definition lookups
+therefore resolve XML through the host's index — `search_text` on the namespace first,
+then same-named files — instead of reading every XML in the project. Parsing is
+byte-length preserving, so multi-byte comments never shift offsets.
 
 ## Build
 
@@ -36,3 +44,4 @@ openidea-plugin link .      # load into OpenIDEA for development
 - No persistent constant-time class index; definitions resolve at query time.
 - Smart JPA generation is limited to method-name parsing, not the full upstream dialog.
 - `Maven`/`Gradle` integration and live template files are not implemented.
+- Kotlin mapper interfaces are not supported (Java only).
