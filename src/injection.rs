@@ -58,7 +58,9 @@ fn sql_blocks(body: &str) -> Vec<(usize, usize)> {
     let mut start = 0;
     let mut i = 0;
     while i < body.len() {
-        if body[i..].starts_with('<') {
+        // 按字节下标扫描时必须先判断当前字节是不是 ASCII '<'，否则中文等
+        // 多字节字符的中间位置会被当成切片起点，触发 UTF-8 边界 panic。
+        if body.as_bytes()[i] == b'<' {
             if start < i {
                 out.push((start, i));
             }
@@ -131,5 +133,12 @@ mod tests {
         let found = MybatisInjections.injections(&doc("java", text));
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].language, "sql");
+    }
+
+    #[test]
+    fn injects_sql_with_chinese_comment_without_panicking() {
+        let text = "<mapper namespace=\"x.DemoMapper\"><select id=\"a\">SELECT 1 FROM t <!-- 已检查高风险的站点 --></select></mapper>";
+        let found = MybatisInjections.injections(&doc("xml", text));
+        assert!(!found.is_empty());
     }
 }

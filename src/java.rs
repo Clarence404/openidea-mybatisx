@@ -90,6 +90,19 @@ impl Method {
         }
         None
     }
+
+    /// 注解 SQL 还包括 Provider 形式；检查窗口不能把它们误报成缺少 SQL。
+    pub fn has_annotation_sql(&self) -> bool {
+        self.sql_annotation().is_some()
+            || [
+                "SelectProvider",
+                "InsertProvider",
+                "UpdateProvider",
+                "DeleteProvider",
+            ]
+            .iter()
+            .any(|name| self.annotation(name).is_some())
+    }
 }
 
 #[derive(Clone, Debug, Default)]

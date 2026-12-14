@@ -124,14 +124,15 @@ fn sql_text_blocks(body: &str) -> Vec<(usize, usize, String)> {
     let mut start = 0;
     let mut i = 0;
     while i < body.len() {
-        if body[i..].starts_with('<') {
+        // 逐字节扫描时用 ASCII 判断标签起点，避免落在中文字符内部触发 panic。
+        if body.as_bytes()[i] == b'<' {
             if depth == 0 && start < i {
                 let text = body[start..i].to_owned();
                 if text.trim().len() > 8 {
                     out.push((start, i, text));
                 }
             }
-            if body[i..].starts_with("</") {
+            if body.as_bytes().get(i + 1) == Some(&b'/') {
                 depth -= 1;
             } else if !body[i..].starts_with("<!--") && !body[i..].starts_with("<![CDATA[") {
                 depth += 1;
@@ -190,5 +191,12 @@ mod tests {
         assert_eq!(edits.len(), 1);
         assert!(edits[0].text.starts_with("SELECT"));
         assert!(edits[0].text.contains("#{id}"));
+    }
+
+    #[test]
+    fn formats_mapper_with_chinese_comment_without_panicking() {
+        let source = "<mapper namespace=\"example.DemoMapper\"><select id=\"find\">select id from demo <!-- 已检查高风险站点 --></select></mapper>";
+        let edits = format_mapper(source);
+        assert_eq!(edits.len(), 1);
     }
 }

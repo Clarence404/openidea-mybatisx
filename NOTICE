@@ -1,0 +1,7 @@
+MyBatisX
+
+The Web panel layout, tab structure, and base CSS in web/ are adapted from
+MyBatisCodeHelperPro for OpenIDEA (plugin id: ruyimg.mybatis-pro).
+
+MyBatisCodeHelperPro for OpenIDEA is licensed under the Apache License 2.0.
+Its Rust backend was not copied; this project keeps its own Rust implementation.

@@ -1,4 +1,4 @@
-//! MyBatisX for OpenIDEA：Mapper/XML 导航、补全、诊断、代码生成与格式化。
+//! MyBatisX-R for OpenIDEA：Mapper/XML 导航、补全、诊断、代码生成与格式化。
 mod codegen;
 mod diagnostics;
 mod features;
@@ -11,6 +11,9 @@ mod naming;
 mod project;
 mod rename;
 mod search;
+mod sql_log;
+mod sql_preview;
+mod templates;
 mod text;
 mod view;
 mod xml;
@@ -24,12 +27,12 @@ use crate::codegen::GenSettings;
 
 #[derive(Default)]
 struct MybatisX {
-    view: view::MapperView,
+    view: view::PanelView,
 }
 
 impl Plugin for MybatisX {
     fn activate(&mut self, _ctx: &openidea_plugin::Context) -> Result<(), Error> {
-        host::log(openidea_plugin::LogLevel::Info, "MyBatisX 已激活");
+        host::log(openidea_plugin::LogLevel::Info, "MyBatisX-R 已激活");
         Ok(())
     }
 
@@ -41,8 +44,8 @@ impl Plugin for MybatisX {
     ) -> Result<Option<String>, Error> {
         match id {
             "refresh" => {
-                host::refresh_view("mybatis");
-                Ok(Some("已刷新 MyBatisX".into()))
+                view::refresh_panel(ctx)?;
+                Ok(Some("已刷新 MyBatisX-R".into()))
             }
             "open-counterpart" => counterpart(ctx).map(Some),
             "generate-mapper-xml" => generate_xml(ctx).map(Some),
@@ -52,6 +55,8 @@ impl Plugin for MybatisX {
             "generate-code" => generate_code(ctx, arg).map(Some),
             "format-sql" => format_current(ctx).map(Some),
             "open-source" => open_source(ctx, arg).map(Some),
+            "convert-clipboard-log" => sql_log::convert_clipboard().map(Some),
+            "preview-statement" => sql_preview::preview_at_caret(ctx, arg).map(Some),
             _ => Err(Error::NotFound(id.into())),
         }
     }
@@ -74,17 +79,6 @@ impl Views for MybatisX {
         ctx: &Invocation,
     ) -> Result<(), Error> {
         self.view.handle(view, event, ctx)
-    }
-}
-
-impl openidea_plugin::details::Details for MybatisX {
-    fn detail(
-        &mut self,
-        view: &str,
-        key: &str,
-        ctx: &Invocation,
-    ) -> Result<Vec<openidea_plugin::details::Tab>, Error> {
-        self.view.detail(view, key, ctx)
     }
 }
 
@@ -232,12 +226,20 @@ fn counterpart(ctx: &Invocation) -> Result<String, Error> {
             xml::parse_mapper(&doc.text).ok_or_else(|| Error::Invalid("不是 Mapper XML".into()))?;
         let namespace = xml
             .namespace
+            .as_deref()
             .ok_or_else(|| Error::Invalid("缺少 namespace".into()))?;
-        let (path, text) = project::find_java_by_namespace(&project, &namespace)
+        let (path, text) = project::find_java_by_namespace(&project, namespace)
             .ok_or_else(|| Error::Invalid(format!("找不到接口 {namespace}")))?;
         let java = java::parse_java(&text).ok_or_else(|| Error::Invalid("无法解析接口".into()))?;
-        let offset = java.name_start;
-        let range = text::range(&text, offset, java.name_end);
+        let byte = editor
+            .selections()?
+            .first()
+            .and_then(|selection| text::byte_at(&doc.text, selection.start));
+        // 光标在具体语句内时跳到对应方法，否则退回接口声明；否则所有语句都只跳到接口首行。
+        let range = byte
+            .and_then(|byte| method_for_xml_position(&java, &xml, byte))
+            .map(|method| text::range(&text, method.name_start, method.name_end))
+            .unwrap_or_else(|| text::range(&text, java.name_start, java.name_end));
         host::open_location(&path, range.start.line, range.start.character)?;
         Ok(path)
     } else {
@@ -259,6 +261,19 @@ fn counterpart(ctx: &Invocation) -> Result<String, Error> {
         host::open_location(&path, line, column)?;
         Ok(path)
     }
+}
+
+fn method_for_xml_position<'a>(
+    java: &'a java::JavaType,
+    xml: &xml::MapperXml,
+    byte: usize,
+) -> Option<&'a java::Method> {
+    let statement = xml
+        .statements
+        .iter()
+        .find(|statement| statement.start <= byte && byte < statement.end)?;
+    let id = statement.attr_value("id")?;
+    java.methods.iter().find(|method| method.name == id)
 }
 
 fn statement_id_at(java: &java::JavaType, xml_text: &str, byte: usize) -> Option<usize> {
@@ -289,6 +304,18 @@ mod counterpart_tests {
             "selectProvince"
         );
         assert!(statement_id_at(&java, xml, 0).is_none());
+    }
+
+    #[test]
+    fn xml_statement_finds_java_method() {
+        let source = "package com.example;\n@Mapper public interface AreaMapper {\n    void selectProvince();\n}";
+        let xml = "<mapper namespace=\"com.example.AreaMapper\">\n<select id=\"selectProvince\">SELECT 1</select>\n</mapper>";
+        let java = java::parse_java(source).unwrap();
+        let mapper = xml::parse_mapper(xml).unwrap();
+        let byte = xml.find("selectProvince").unwrap() + 2;
+        let method = method_for_xml_position(&java, &mapper, byte).unwrap();
+        assert_eq!(method.name, "selectProvince");
+        assert!(method_for_xml_position(&java, &mapper, xml.find("<mapper").unwrap()).is_none());
     }
 }
 
@@ -371,7 +398,7 @@ fn generate_code(ctx: &Invocation, arg: Option<&str>) -> Result<String, Error> {
     let files = codegen::generate_from_table(&project, &table, &schema_info.columns, &settings)?;
     host::notify(
         NotificationLevel::Info,
-        "MyBatisX 代码生成",
+        "MyBatisX-R 代码生成",
         &format!("已生成 {} 个文件", files.len()),
     );
     Ok(files.join("\n"))
@@ -394,7 +421,7 @@ fn choose_table(project: &Project) -> Result<String, Error> {
 }
 
 fn choose_source(project: &Project) -> Result<(String, String), Error> {
-    let sources = project.connected_data_sources()?;
+    let sources = crate::project::connected_data_sources(project);
     if sources.is_empty() {
         return Err(Error::Invalid(
             "没有已连接的数据源，请先在 Database 工具窗口连接".into(),
@@ -430,7 +457,6 @@ register_plugin!(
     MybatisX,
     providers,
     views,
-    details,
     indexing,
     diagnostics,
     language_features,

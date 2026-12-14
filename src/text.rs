@@ -68,9 +68,17 @@ pub fn camel_to_snake(name: &str) -> String {
 }
 
 pub fn snake_to_camel(name: &str, upper_first: bool) -> String {
-    let mut out = String::with_capacity(name.len());
+    // 数据库常返回大写蛇形列名；先归一化，避免生成 PATROLITEMID 这类字段名。
+    let separated = name.contains('_') || name.contains('-');
+    let all_upper = !name.chars().any(|ch| ch.is_lowercase());
+    let normalized = if separated || all_upper {
+        name.to_lowercase()
+    } else {
+        name.to_owned()
+    };
+    let mut out = String::with_capacity(normalized.len());
     let mut upper = upper_first;
-    for ch in name.chars() {
+    for ch in normalized.chars() {
         if ch == '_' || ch == '-' {
             upper = true;
             continue;

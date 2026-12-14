@@ -471,7 +471,7 @@ fn java_code_actions(doc: &Document, selection: Range) -> Vec<CodeAction> {
             && ann.args.trim().is_empty()
         {
             out.push(CodeAction {
-                title: "MyBatisX: 生成 SQL".into(),
+                title: "MyBatisX-R: 生成 SQL".into(),
                 kind: Some("quickfix".into()),
                 preferred: true,
                 edits: vec![],
@@ -480,7 +480,7 @@ fn java_code_actions(doc: &Document, selection: Range) -> Vec<CodeAction> {
         }
         if method.params.len() > 1 && !method.params.iter().all(|p| p.has_annotation("Param")) {
             out.push(CodeAction {
-                title: "MyBatisX: 生成 @Param 注解".into(),
+                title: "MyBatisX-R: 生成 @Param 注解".into(),
                 kind: Some("quickfix".into()),
                 preferred: false,
                 edits: vec![],

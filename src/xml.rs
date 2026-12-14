@@ -41,6 +41,8 @@ pub struct MapperXml {
     pub namespace_start: usize,
     pub namespace_end: usize,
     pub statements: Vec<XmlNode>,
+    /// `<sql id="...">` 片段，供动态 SQL 的 `<include>` 展开。
+    pub fragments: Vec<XmlNode>,
 }
 
 impl MapperXml {
@@ -242,11 +244,18 @@ pub fn parse_mapper(text: &str) -> Option<MapperXml> {
         .filter(|n| matches!(n.tag.as_str(), "select" | "insert" | "update" | "delete"))
         .cloned()
         .collect();
+    let fragments = root
+        .children
+        .iter()
+        .filter(|n| n.tag == "sql")
+        .cloned()
+        .collect();
     Some(MapperXml {
         namespace: namespace.map(|a| a.value),
         namespace_start,
         namespace_end,
         statements,
+        fragments,
     })
 }
 
@@ -256,6 +265,12 @@ fn parse_node(text: &str, from: usize, expected: Option<&str>) -> Option<(XmlNod
         let open = text[i..].find('<')? + i;
         if text[open..].starts_with("<!--") {
             let end = text[open + 4..].find("-->").map(|e| open + 4 + e + 3)?;
+            i = end;
+            continue;
+        }
+        if text[open..].starts_with("<![CDATA[") {
+            // CDATA 内可能出现 `>` 和 `<`，必须整体跳过到结束标记。
+            let end = text[open + 9..].find("]]>").map(|e| open + 9 + e + 3)?;
             i = end;
             continue;
         }

@@ -1,5 +1,5 @@
 //! 项目级 MyBatis 关联：Mapper 接口与 XML 的互相查找、实体属性解析。
-use openidea_plugin::{Location, Project, TextQuery};
+use openidea_plugin::{ConnectedDataSource, Location, Project, TextQuery};
 
 use crate::java::{JavaType, Method, Param, parse_java};
 use crate::xml::{MapperXml, parse_mapper};
@@ -7,6 +7,8 @@ use crate::xml::{MapperXml, parse_mapper};
 #[derive(Clone, Debug)]
 pub struct MapperFile {
     pub java_path: String,
+    /// Java 原文，用于把解析得到的字节偏移转换成页面需要的行列。
+    pub java_text: String,
     pub java: JavaType,
     pub xml_path: Option<String>,
     pub xml: Option<MapperXml>,
@@ -25,6 +27,75 @@ impl MapperFile {
     }
 }
 
+/// 当前工程可用的数据源。
+///
+/// OpenIDEA 某些版本已经建立数据库连接，但插件 API 的
+/// `connected_data_sources` 仍返回空列表。此时回退读取 `.openidea` 中的
+/// 非敏感配置，至少让代码生成能够发起连接并读取表结构；密码不在该文件里。
+pub fn connected_data_sources(project: &Project) -> Vec<ConnectedDataSource> {
+    let sources = project.connected_data_sources().unwrap_or_default();
+    if !sources.is_empty() {
+        return sources;
+    }
+    let Ok(text) = project.read_file(".openidea/data-sources.toml") else {
+        return Vec::new();
+    };
+    parse_data_sources(&text)
+}
+
+fn parse_data_sources(text: &str) -> Vec<ConnectedDataSource> {
+    let mut sources = Vec::new();
+    let mut current = ConnectedDataSource::default();
+    for line in text.lines() {
+        let line = line.trim();
+        if line == "[[data-source]]" {
+            push_source(&mut sources, std::mem::take(&mut current));
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = toml_string(value.trim());
+        match key.trim() {
+            "id" => current.source_id = value,
+            "name" => current.name = value,
+            "driver" => current.driver = value,
+            "database" => current.database = (!value.is_empty()).then_some(value),
+            _ => {}
+        }
+    }
+    push_source(&mut sources, current);
+    sources
+}
+
+fn push_source(sources: &mut Vec<ConnectedDataSource>, source: ConnectedDataSource) {
+    // 自定义 JDBC（例如达梦）不在宿主数据库 API 的支持范围内，避免给出必然失败的选项。
+    if !source.source_id.is_empty()
+        && matches!(
+            source.driver.as_str(),
+            "mysql"
+                | "mariadb"
+                | "postgres"
+                | "postgresql"
+                | "oracle"
+                | "sqlserver"
+                | "clickhouse"
+                | "sqlite"
+        )
+    {
+        sources.push(source);
+    }
+}
+
+fn toml_string(value: &str) -> String {
+    value
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .unwrap_or(value)
+        .replace("\\\"", "\"")
+        .replace("\\\\", "\\")
+}
+
 /// 读取一个 Mapper 接口及其 XML。
 pub fn load_mapper(project: &Project, java_path: &str) -> Option<MapperFile> {
     let java_text = project.read_file(java_path).ok()?;
@@ -39,6 +110,7 @@ pub fn load_mapper(project: &Project, java_path: &str) -> Option<MapperFile> {
         .unwrap_or_default();
     Some(MapperFile {
         java_path: java_path.to_owned(),
+        java_text,
         java,
         xml_path,
         xml,
@@ -316,6 +388,7 @@ pub fn id_field(entity: &JavaType) -> Option<&crate::java::Field> {
 }
 
 /// 项目里是否像 MyBatis 项目（用于视图空状态）。
+#[allow(dead_code)]
 pub fn looks_like_mybatis(project: &Project) -> bool {
     if project.exists("pom.xml").unwrap_or(false) || project.exists("build.gradle").unwrap_or(false)
     {

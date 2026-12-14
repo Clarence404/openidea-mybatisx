@@ -1,9 +1,13 @@
 //! 代码生成：Mapper XML、SQL 语句、@Param、MyBatis-Plus CRUD、数据库代码。
+use std::collections::{BTreeMap, BTreeSet};
+
 use openidea_plugin::{DatabaseColumn, Error, Invocation, Project, TextEdit, host};
+use serde_json::{Value, json};
 
 use crate::java::{JavaType, Method, parse_java};
 use crate::naming::{Op, parse_method_name, where_clause};
 use crate::project::{find_xml, id_field, table_of};
+use crate::templates;
 use crate::text::{camel_to_snake, snake_to_camel};
 use crate::xml::property_to_column;
 
@@ -39,6 +43,55 @@ impl GenSettings {
             table_prefix: host::setting_string("tablePrefix").unwrap_or_default(),
             logic_delete: host::setting_string("logicDeleteColumn").unwrap_or_default(),
         }
+    }
+
+    /// 面板里的临时设置覆盖 IDE 设置；不写回设置，避免页面操作意外改动全局配置。
+    pub fn from_json(value: &Value) -> Self {
+        let mut settings = Self::load();
+        if let Some(text) = value.get("mapperDir").and_then(Value::as_str) {
+            settings.mapper_dir = if text.trim().is_empty() {
+                "src/main/resources/mapper".into()
+            } else {
+                text.trim().to_owned()
+            };
+        }
+        if let Some(text) = value.get("basePackage").and_then(Value::as_str)
+            && !text.trim().is_empty()
+        {
+            settings.base_package = text.trim().to_owned();
+        }
+        if let Some(text) = value.get("author").and_then(Value::as_str) {
+            settings.author = text.trim().to_owned();
+        }
+        if let Some(value) = value.get("useLombok").and_then(Value::as_bool) {
+            settings.lombok = value;
+        }
+        if let Some(value) = value.get("generateComments").and_then(Value::as_bool) {
+            settings.comments = value;
+        }
+        if let Some(text) = value.get("entitySuffix").and_then(Value::as_str) {
+            settings.entity_suffix = text.trim().to_owned();
+        }
+        if let Some(text) = value.get("tablePrefix").and_then(Value::as_str) {
+            settings.table_prefix = text.trim().to_owned();
+        }
+        if let Some(text) = value.get("logicDeleteColumn").and_then(Value::as_str) {
+            settings.logic_delete = text.trim().to_owned();
+        }
+        settings
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "mapperDir": self.mapper_dir,
+            "basePackage": self.base_package,
+            "author": self.author,
+            "useLombok": self.lombok,
+            "generateComments": self.comments,
+            "entitySuffix": self.entity_suffix,
+            "tablePrefix": self.table_prefix,
+            "logicDeleteColumn": self.logic_delete,
+        })
     }
 }
 
@@ -307,18 +360,47 @@ pub fn crud_methods(entity: &JavaType) -> String {
     out
 }
 
-/// 数据库表生成实体源码。
-pub fn entity_source(
+fn entity_source_with_template(
     table: &str,
     columns: &[DatabaseColumn],
     settings: &GenSettings,
+    template: &str,
 ) -> (String, String) {
+    let class_name = entity_class_name(table, settings);
+    let values = entity_values(table, columns, settings, &class_name);
+    (class_name, templates::render(template, &values))
+}
+
+fn entity_class_name(table: &str, settings: &GenSettings) -> String {
     let mut class_name = snake_to_camel(strip_prefix(table, &settings.table_prefix), true);
     if !settings.entity_suffix.is_empty() {
         class_name.push_str(&settings.entity_suffix);
     }
+    class_name
+}
+
+fn entity_values(
+    table: &str,
+    columns: &[DatabaseColumn],
+    settings: &GenSettings,
+    class_name: &str,
+) -> BTreeMap<String, String> {
+    let mut values = base_values(class_name, settings);
+    values.insert("table".into(), table.to_owned());
+    values.insert("imports".into(), entity_imports(columns, settings));
+    values.insert("annotations".into(), entity_annotations(table, settings));
+    values.insert(
+        "fields".into(),
+        columns
+            .iter()
+            .map(|column| entity_field(column, settings))
+            .collect(),
+    );
+    values
+}
+
+fn entity_imports(columns: &[DatabaseColumn], settings: &GenSettings) -> String {
     let mut out = String::new();
-    out.push_str(&format!("package {}.entity;\n\n", settings.base_package));
     out.push_str("import com.baomidou.mybatisplus.annotation.IdType;\n");
     out.push_str("import com.baomidou.mybatisplus.annotation.TableId;\n");
     out.push_str("import com.baomidou.mybatisplus.annotation.TableName;\n");
@@ -342,6 +424,11 @@ pub fn entity_source(
         out.push_str("import lombok.Data;\n");
     }
     out.push('\n');
+    out
+}
+
+fn entity_annotations(table: &str, settings: &GenSettings) -> String {
+    let mut out = String::new();
     if settings.comments {
         out.push_str("/**\n * 数据表 ");
         out.push_str(table);
@@ -355,27 +442,42 @@ pub fn entity_source(
         out.push_str("@Data\n");
     }
     out.push_str(&format!("@TableName(\"{table}\")\n"));
-    out.push_str(&format!("public class {class_name} {{\n"));
-    for column in columns {
-        if settings.comments
-            && let Some(comment) = column.comment.as_deref().filter(|c| !c.trim().is_empty())
-        {
-            out.push_str(&format!("    /** {} */\n", comment.trim()));
-        }
-        if column.primary_key {
-            out.push_str("    @TableId(type = IdType.AUTO)\n");
-        }
-        if column.name == settings.logic_delete && !settings.logic_delete.is_empty() {
-            out.push_str("    @TableLogic\n");
-        }
-        let ty = java_type(&column.data_type);
-        out.push_str(&format!(
-            "    private {ty} {};\n\n",
-            snake_to_camel(&column.name, false)
-        ));
+    out
+}
+
+fn entity_field(column: &DatabaseColumn, settings: &GenSettings) -> String {
+    let mut out = String::new();
+    if settings.comments
+        && let Some(comment) = column.comment.as_deref().filter(|c| !c.trim().is_empty())
+    {
+        out.push_str(&format!("    /** {} */\n", comment.trim()));
     }
-    out.push_str("}\n");
-    (class_name, out)
+    if column.primary_key {
+        out.push_str("    @TableId(type = IdType.AUTO)\n");
+    }
+    if column.name == settings.logic_delete && !settings.logic_delete.is_empty() {
+        out.push_str("    @TableLogic\n");
+    }
+    out.push_str(&format!(
+        "    private {} {};\n\n",
+        java_type(&column.data_type),
+        snake_to_camel(&column.name, false)
+    ));
+    out
+}
+
+fn base_values(class_name: &str, settings: &GenSettings) -> BTreeMap<String, String> {
+    let mut values = BTreeMap::new();
+    values.insert("basePackage".into(), settings.base_package.clone());
+    values.insert("class".into(), class_name.to_owned());
+    values.insert("entity".into(), class_name.to_owned());
+    values.insert("author".into(), settings.author.clone());
+    values.insert("route".into(), camel_to_snake(class_name));
+    values.insert("imports".into(), String::new());
+    values.insert("annotations".into(), String::new());
+    values.insert("fields".into(), String::new());
+    values.insert("body".into(), String::new());
+    values
 }
 
 fn strip_prefix<'a>(name: &'a str, prefixes: &str) -> &'a str {
@@ -406,57 +508,6 @@ fn java_type(db: &str) -> &'static str {
     }
 }
 
-/// 生成 Mapper 接口源码。
-pub fn mapper_source(class_name: &str, entity: &str, settings: &GenSettings) -> String {
-    format!(
-        "package {}.mapper;\n\nimport com.baomidou.mybatisplus.core.mapper.BaseMapper;\nimport {}.entity.{};\nimport org.apache.ibatis.annotations.Mapper;\n\n/**\n * {} 数据访问接口。\n */\n@Mapper\npublic interface {}Mapper extends BaseMapper<{}> {{\n}}\n",
-        settings.base_package, settings.base_package, entity, entity, class_name, entity
-    )
-}
-
-pub fn service_source(class_name: &str, entity: &str, settings: &GenSettings) -> String {
-    format!(
-        "package {}.service;\n\nimport com.baomidou.mybatisplus.extension.service.IService;\nimport {}.entity.{};\n\n/**\n * {} 业务接口。\n */\npublic interface {}Service extends IService<{}> {{\n}}\n",
-        settings.base_package, settings.base_package, entity, entity, class_name, entity
-    )
-}
-
-pub fn service_impl_source(class_name: &str, entity: &str, settings: &GenSettings) -> String {
-    format!(
-        "package {}.service.impl;\n\nimport com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;\nimport {}.entity.{};\nimport {}.mapper.{}Mapper;\nimport {}.service.{}Service;\nimport org.springframework.stereotype.Service;\n\n/**\n * {} 业务实现。\n */\n@Service\npublic class {}ServiceImpl extends ServiceImpl<{}Mapper, {}> implements {}Service {{\n}}\n",
-        settings.base_package,
-        settings.base_package,
-        entity,
-        settings.base_package,
-        class_name,
-        settings.base_package,
-        class_name,
-        entity,
-        class_name,
-        class_name,
-        entity,
-        class_name
-    )
-}
-
-pub fn controller_source(class_name: &str, entity: &str, settings: &GenSettings) -> String {
-    let route = camel_to_snake(class_name);
-    format!(
-        "package {}.controller;\n\nimport {}.entity.{};\nimport {}.service.{}Service;\nimport org.springframework.web.bind.annotation.*;\n\n/**\n * {} 接口。\n */\n@RestController\n@RequestMapping(\"/{route}\")\npublic class {}Controller {{\n\n    private final {}Service service;\n\n    public {}Controller({}Service service) {{\n        this.service = service;\n    }}\n\n    @GetMapping(\"/{{id}}\")\n    public {} getById(@PathVariable Long id) {{\n        return service.getById(id);\n    }}\n}}\n",
-        settings.base_package,
-        settings.base_package,
-        entity,
-        settings.base_package,
-        class_name,
-        entity,
-        class_name,
-        class_name,
-        class_name,
-        class_name,
-        entity
-    )
-}
-
 pub fn write_new(project: &Project, path: &str, text: &str) -> Result<(), Error> {
     if project.exists(path)? {
         return Err(Error::Invalid(format!("文件已存在：{path}")));
@@ -464,81 +515,197 @@ pub fn write_new(project: &Project, path: &str, text: &str) -> Result<(), Error>
     project.write_file(path, text)
 }
 
-/// 从数据库生成一套代码，返回生成的文件列表。
+#[derive(Clone, Debug)]
+pub struct GeneratedFile {
+    pub kind: &'static str,
+    pub path: String,
+    pub content: String,
+    /// new：新文件；existing：已存在将跳过；merge：实体可增量补字段。
+    pub status: &'static str,
+}
+
+impl GeneratedFile {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "kind": self.kind,
+            "path": self.path,
+            "content": self.content,
+            "status": self.status,
+        })
+    }
+}
+
+/// 只渲染不落盘，面板预览和写入共用同一份内容，避免预览与实际生成不一致。
+pub fn render_bundle(
+    project: &Project,
+    table: &str,
+    columns: &[DatabaseColumn],
+    settings: &GenSettings,
+) -> Result<Vec<GeneratedFile>, Error> {
+    let class_name = entity_class_name(table, settings);
+    let package_path = settings.base_package.replace('.', "/");
+    let paths = [
+        (
+            "entity",
+            format!("src/main/java/{package_path}/entity/{class_name}.java"),
+        ),
+        (
+            "mapper",
+            format!("src/main/java/{package_path}/mapper/{class_name}Mapper.java"),
+        ),
+        (
+            "xml",
+            format!(
+                "{}/{class_name}.xml",
+                settings.mapper_dir.trim_end_matches('/')
+            ),
+        ),
+        (
+            "service",
+            format!("src/main/java/{package_path}/service/{class_name}Service.java"),
+        ),
+        (
+            "serviceImpl",
+            format!("src/main/java/{package_path}/service/impl/{class_name}ServiceImpl.java"),
+        ),
+        (
+            "controller",
+            format!("src/main/java/{package_path}/controller/{class_name}Controller.java"),
+        ),
+    ];
+
+    let mut values = base_values(&class_name, settings);
+    values.insert("table".into(), table.to_owned());
+    let entity_template = templates::load("entity");
+    let (_, entity) = entity_source_with_template(table, columns, settings, &entity_template);
+    let mapper = templates::render(&templates::load("mapper"), &values);
+    let xml = templates::render(&templates::load("xml"), &values);
+    let service = templates::render(&templates::load("service"), &values);
+    let service_impl = templates::render(&templates::load("serviceImpl"), &values);
+    let controller = templates::render(&templates::load("controller"), &values);
+    let generated = [
+        ("entity", entity),
+        ("mapper", mapper),
+        ("xml", xml),
+        ("service", service),
+        ("serviceImpl", service_impl),
+        ("controller", controller),
+    ];
+
+    let mut files = Vec::new();
+    for ((kind, path), (_, content)) in paths.iter().zip(generated.iter()) {
+        let exists = project.exists(path).unwrap_or(false);
+        let (content, status) = if exists && *kind == "entity" {
+            let current = project.read_file(path)?;
+            match merge_entity_source(&current, table, columns, settings) {
+                Some(merged) if merged != current => (merged, "merge"),
+                _ => (current, "existing"),
+            }
+        } else if exists {
+            (content.clone(), "existing")
+        } else {
+            (content.clone(), "new")
+        };
+        files.push(GeneratedFile {
+            kind,
+            path: path.clone(),
+            content,
+            status,
+        });
+    }
+    Ok(files)
+}
+
+/// 写入预览结果：已有文件默认跳过，实体仅在用户确认后按字段增量追加。
+pub fn apply_bundle(
+    project: &Project,
+    files: &[GeneratedFile],
+    merge_entity: bool,
+) -> Result<Vec<Value>, Error> {
+    let mut results = Vec::new();
+    for file in files {
+        let action = if file.status == "new" {
+            project.write_file(&file.path, &file.content)?;
+            "created"
+        } else if file.kind == "entity" && file.status == "merge" && merge_entity {
+            project.write_file(&file.path, &file.content)?;
+            "merged"
+        } else {
+            "skipped"
+        };
+        results.push(json!({
+            "kind": file.kind,
+            "path": file.path,
+            "status": file.status,
+            "action": action,
+        }));
+    }
+    Ok(results)
+}
+
+/// 只补缺失字段，保留已有字段、方法、注解和手写代码。
+fn merge_entity_source(
+    source: &str,
+    table: &str,
+    columns: &[DatabaseColumn],
+    settings: &GenSettings,
+) -> Option<String> {
+    let ty = parse_java(source)?;
+    let existing: BTreeSet<String> = ty.fields.iter().map(|field| field.name.clone()).collect();
+    let missing: Vec<&DatabaseColumn> = columns
+        .iter()
+        .filter(|column| !existing.contains(&snake_to_camel(&column.name, false)))
+        .collect();
+    if missing.is_empty() {
+        return Some(source.to_owned());
+    }
+    let mut out = source[..ty.body_end].trim_end().to_owned();
+    out.push('\n');
+    for column in &missing {
+        out.push_str(&entity_field(column, settings));
+    }
+    out.push_str(&source[ty.body_end..]);
+    Some(merge_entity_imports(&out, table, columns, settings))
+}
+
+fn merge_entity_imports(
+    source: &str,
+    _table: &str,
+    columns: &[DatabaseColumn],
+    settings: &GenSettings,
+) -> String {
+    let imports = entity_imports(columns, settings);
+    let mut out = source.to_owned();
+    let mut insert_at = out.find(";\n").map_or(0, |at| at + 2);
+    for line in imports.lines() {
+        if line.trim().is_empty() || out.contains(line) {
+            continue;
+        }
+        let addition = format!("{line}\n");
+        out.insert_str(insert_at, &addition);
+        insert_at += addition.len();
+    }
+    out
+}
+
+/// 从数据库生成一套代码，返回生成的文件列表；已有文件时整体报错，避免半套文件。
 pub fn generate_from_table(
     project: &Project,
     table: &str,
     columns: &[DatabaseColumn],
     settings: &GenSettings,
 ) -> Result<Vec<String>, Error> {
-    let (class_name, entity) = entity_source(table, columns, settings);
-    let entity_path = format!(
-        "src/main/java/{}/entity/{}.java",
-        settings.base_package.replace('.', "/"),
-        class_name
-    );
-    let mapper_path = format!(
-        "src/main/java/{}/mapper/{}Mapper.java",
-        settings.base_package.replace('.', "/"),
-        class_name
-    );
-    let xml_path = format!(
-        "{}/{}.xml",
-        settings.mapper_dir.trim_end_matches('/'),
-        class_name
-    );
-    let service_path = format!(
-        "src/main/java/{}/service/{}Service.java",
-        settings.base_package.replace('.', "/"),
-        class_name
-    );
-    let impl_path = format!(
-        "src/main/java/{}/service/impl/{}ServiceImpl.java",
-        settings.base_package.replace('.', "/"),
-        class_name
-    );
-    let controller_path = format!(
-        "src/main/java/{}/controller/{}Controller.java",
-        settings.base_package.replace('.', "/"),
-        class_name
-    );
-    write_new(project, &entity_path, &entity)?;
-    write_new(
-        project,
-        &mapper_path,
-        &mapper_source(&class_name, &class_name, settings),
-    )?;
-    write_new(
-        project,
-        &xml_path,
-        &format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE mapper PUBLIC \"-//mybatis.org//DTD Mapper 3.0//EN\" \"https://mybatis.org/dtd/mybatis-3-mapper.dtd\">\n<mapper namespace=\"{}.mapper.{}Mapper\">\n\n</mapper>\n",
-            settings.base_package, class_name
-        ),
-    )?;
-    write_new(
-        project,
-        &service_path,
-        &service_source(&class_name, &class_name, settings),
-    )?;
-    write_new(
-        project,
-        &impl_path,
-        &service_impl_source(&class_name, &class_name, settings),
-    )?;
-    write_new(
-        project,
-        &controller_path,
-        &controller_source(&class_name, &class_name, settings),
-    )?;
-    Ok(vec![
-        entity_path,
-        mapper_path,
-        xml_path,
-        service_path,
-        impl_path,
-        controller_path,
-    ])
+    let files = render_bundle(project, table, columns, settings)?;
+    if let Some(existing) = files
+        .iter()
+        .find(|file| project.exists(&file.path).unwrap_or(false))
+    {
+        return Err(Error::Invalid(format!("文件已存在：{}", existing.path)));
+    }
+    for file in &files {
+        write_new(project, &file.path, &file.content)?;
+    }
+    Ok(files.into_iter().map(|file| file.path).collect())
 }
 
 /// 从上下文取 Mapper 并补齐 XML。

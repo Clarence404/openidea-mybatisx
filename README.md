@@ -1,6 +1,8 @@
-# OpenIdea-MybatisX
-MyBatisX plugin adapted for OpenIDEA (Rust/WebAssembly). The local IntelliJ MyBatisX 1.8.0
-plugin is the behavior baseline; OpenIDEA interactions may differ.
+# MyBatisX-R
+MyBatisX-R is the Rust/WebAssembly adaptation of MyBatisX for OpenIDEA. The locally
+installed IntelliJ MyBatisX 1.8.0 plugin is the behavior baseline for editor providers;
+the Web panel follows the OpenIDEA MyBatisCodeHelperPro layout. OpenIDEA interactions may
+differ.
 
 ## Mapper XML class-name navigation
 
@@ -27,8 +29,28 @@ Verified in OpenIDEA after rebuilding: `resultType` in `AreaMapper.xml` jumps to
   SQL of `@Select`/`@Insert`/`@Update`/`@Delete` are injected as `sql` for highlighting.
 - Snippets (`snippets/mybatis-xml.json`): `select`, `insert`, `update`, `delete`,
   `resultMap`, `foreach`, `if` for XML.
-- Commands: Mapper tree view, statement/Mapper XML/@Param/CRUD/database code generation,
-  SQL formatting, and a Search Everywhere category.
+- Left-side MyBatisX-R Web panel with five tabs: Mapper navigation, code generation, SQL log,
+  dynamic SQL, and templates. The layout follows MyBatisCodeHelperPro for OpenIDEA;
+  attribution is recorded in `NOTICE`.
+- Mapper navigation tab: left Mapper/method tree with an issues-only filter, and a right
+  method/XML detail pane with parameter, return type, statement body, file paths and jump
+  buttons.
+- SQL log tab: typed parameter restoration, clipboard import, ignored tables, per-statement
+  copy, Output tab export, optional execution against a connected data source, and query
+  results. Reading and execution remain user-triggered.
+- Code generation tab: connected source/schema/table selection, live column metadata,
+  generation settings, file preview, and generation. Existing non-entity files are never
+  overwritten; existing entities are merged field-by-field after confirmation.
+- Dynamic SQL tab: statement selection, JSON parameters, local evaluation of
+  `if`/`choose`/`where`/`set`/`trim`/`foreach`/`include`, SQL copy, Output export and optional
+  execution against a connected source.
+- Templates tab: six persisted templates (Entity, Mapper, XML, Service, Service Impl,
+  Controller), variable reference, rendered preview and reset-to-default. Custom templates
+  apply to newly created files.
+- Commands: statement/Mapper XML/@Param/CRUD/database code generation, SQL formatting, and a
+  Search Everywhere category.
+- `MyBatisX-R: 预览当前静态 SQL` accepts an optional JSON object argument, substitutes scalar
+  `#{}`/`${}` values and copies the result; unsupported OGNL and dynamic tags are rejected.
 - Plugin and `*Mapper.xml` file icons (`icons/`, light and dark variants). The plugin icon is
   a bird mark traced from the approved artwork and kept under the 16 KiB icon limit.
 
@@ -50,21 +72,27 @@ openidea-plugin link .      # load into OpenIDEA for development
 ## Known gaps
 
 - OpenIDEA resolves Go to Definition on a Java method declaration as Find Usages before
-  the plugin is consulted. The equivalent `MyBatisX: 跳转到 Mapper / XML` command has been
+  the plugin is consulted. The equivalent `MyBatisX-R: 跳转到 Mapper / XML` command has been
   verified to open the matching XML statement id (`selectProvince` at `AreaMapper.xml:6`).
   Gutter arrows do not reliably appear on every method line, so clicking them is unverified.
 - Search Everywhere is verified live: `selectProvince` returns the Java method and the XML
   statement, and each opens `AreaMapper.java:21` / `AreaMapper.xml:6`. The earlier 2-second
   timeout came from scanning the whole project; candidates now come from the host index.
 - Completion, diagnostics, `@Param` quick-fix edits, SQL/XML formatting, generated files and
-  existing-XML reuse pass isolated MockHost tests. The MyBatisX tool window and the view icon
-  in the right toolbar are verified in the IDE.
+  existing-XML reuse pass isolated MockHost tests. The earlier native MyBatisX tool window
+  and right-toolbar icon were verified in the IDE.
 - Rename edits are verified by replaying them onto both files in tests (Java→XML and
   XML→Java); the IDE shows the inline rename prompt. Applying a rename through the IDE
   dialog and the new XML snippets were not confirmed, because the dialog and scratch-file
   automation did not take effect in the test window.
+- The five-tab Web panel was rebuilt and reloaded in OpenIDEA. Mapper tree/detail,
+  CodeGen empty-state handling and Template preview were verified live. The Dynamic SQL
+  list and parameter controls render; a full render-button click was not captured by the
+  automated UI run, so that end-to-end click remains unverified. Code generation needs
+  `database.schema`; executing SQL from SQL log or dynamic SQL needs `database.query`.
 - No persistent constant-time class index; definitions resolve at query time.
 - Smart JPA generation is limited to method-name parsing, not the full upstream dialog; the
   host offers no multi-field dialog API for a closer port.
-- `Maven`/`Gradle` integration and live template files are not implemented.
+- `Maven`/`Gradle` integration and on-disk live template files are not implemented; custom
+  templates are stored in plugin storage.
 - Kotlin mapper interfaces are not supported (Java only).
