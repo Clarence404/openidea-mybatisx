@@ -69,6 +69,24 @@ openidea-plugin build .     # wasm32-wasip2 build to dist/
 openidea-plugin link .      # load into OpenIDEA for development
 ```
 
+## Capabilities
+
+- `project.read`, `editor.read`, `editor.write`, and `storage` are required to resolve
+  Mapper/XML symbols, apply quick fixes and renames in the editor, and persist panel
+  settings and templates.
+- `project.write` (optional, high risk) is used only after the user starts Mapper XML or
+  database code generation. It creates the selected generated files and never overwrites
+  existing non-entity files.
+- `database.schema` (optional) reads table and column metadata only for the source the user
+  selects in the Code Generation tab.
+- `database.query` (optional, high risk) is used only when the user clicks Execute SQL in
+  the SQL Log or Dynamic SQL tab. It runs against the selected connected data source; the
+  plugin never executes SQL automatically and never reads database credentials.
+- `run.output` (optional) is used only when the user exports restored or preview SQL to the
+  Output panel.
+- `clipboard` and `clipboard.read` (optional) are used only by the explicit clipboard import
+  and copy actions; the plugin does not poll clipboard contents in the background.
+
 ## Known gaps
 
 - OpenIDEA resolves Go to Definition on a Java method declaration as Find Usages before
