@@ -8,7 +8,7 @@ homepage = "https://github.com/iSaddam/OpenIdea-MybatisX"
 categories = ["frameworks", "tools"]
 engines.openidea = "^1.22"
 wasm = "dist/plugin.wasm"
-activation = ["on-view:mybatis", "on-command:*"]
+activation = ["on-view:mybatis", "on-command:*", "on-language:java", "on-language:xml", "on-language:sql"]
 # 插件市场与设置页展示的图标（SVG，需随包一起打包）。
 icon = "icons/mybatisx.svg"
 icon-dark = "icons/mybatisx_dark.svg"
@@ -22,11 +22,11 @@ optional = ["project.write", "database.schema"]
 "database.schema" = "从已连接的数据源读取表结构，用于生成实体和 CRUD 代码。"
 
 [[contributes.providers]]
-kinds = ["completion", "definition", "code-actions", "diagnostics", "document-symbols"]
+kinds = ["completion", "definition", "code-actions", "diagnostics", "document-symbols", "rename", "injections"]
 languages = ["java"]
 
 [[contributes.providers]]
-kinds = ["completion", "definition", "code-actions", "diagnostics", "formatting", "document-symbols"]
+kinds = ["completion", "definition", "code-actions", "diagnostics", "formatting", "document-symbols", "rename", "injections"]
 languages = ["xml"]
 
 [[contributes.providers]]
@@ -36,10 +36,23 @@ languages = ["sql"]
 [[contributes.documentIndexers]]
 extensions = ["java", "xml"]
 
+[[contributes.markerIcons]]
+id = "to-xml"
+icon = "icons/mapper-xml.svg"
+iconDark = "icons/mapper-xml_dark.svg"
+markers = ["mb-xml#"]
+
+[[contributes.markerIcons]]
+id = "to-java"
+icon = "icons/mybatisx.svg"
+iconDark = "icons/mybatisx_dark.svg"
+markers = ["mb-java#"]
+
 [[contributes.views]]
 id = "mybatis"
 title = "MyBatisX"
-icon = "plugin"
+# 右栏按钮沿用插件小鸟图标；内置 "plugin" 只会显示通用插件图标。
+icon = "icons/mybatisx.svg"
 location = "right"
 detail = true
 
@@ -101,6 +114,11 @@ when = "editorLangId == java"
 
 [[contributes.menus]]
 menu = "editor.context"
+command = "open-counterpart"
+when = "editorLangId == java || editorLangId == xml"
+
+[[contributes.menus]]
+menu = "editor.context"
 command = "generate-param"
 when = "editorLangId == java"
 
@@ -137,6 +155,10 @@ path = "templates/mapper.xml"
 variables = [
     { name = "NAMESPACE", prompt = "Mapper 接口全限定名，例如 com.example.UserMapper" },
 ]
+
+[[contributes.snippets]]
+language = "xml"
+path = "snippets/mybatis-xml.json"
 
 [contributes.settings]
 schema = "settings.schema.json"

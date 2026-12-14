@@ -152,3 +152,43 @@ fn sql_text_blocks(body: &str) -> Vec<(usize, usize, String)> {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openidea_plugin::language_features::{Document, FormatOptions, LanguageFeatures};
+
+    #[test]
+    fn formats_sql_without_rewriting_mapper_tags() {
+        let source = "<mapper namespace=\"example.DemoMapper\"><select id=\"find\">select id from demo where id = #{id}</select></mapper>";
+        let edits = format_mapper(source);
+        assert_eq!(edits.len(), 1);
+        assert!(edits[0].text.contains("SELECT"));
+        assert!(edits[0].text.contains("#{id}"));
+        let start = openidea_plugin::text::offset(source, edits[0].range.start).unwrap();
+        let end = openidea_plugin::text::offset(source, edits[0].range.end).unwrap();
+        assert_eq!(
+            &source[..start],
+            "<mapper namespace=\"example.DemoMapper\"><select id=\"find\">"
+        );
+        assert_eq!(&source[end..], "</select></mapper>");
+    }
+
+    #[test]
+    fn formats_plain_sql_and_keeps_placeholders() {
+        let doc = Document {
+            path: "/project/demo.sql".into(),
+            language: "sql".into(),
+            version: 1,
+            text: "select id from demo where id = #{id}".into(),
+        };
+        let options = FormatOptions {
+            tab_size: 4,
+            insert_spaces: true,
+        };
+        let edits = MybatisLanguage.format(&doc, None, options).unwrap();
+        assert_eq!(edits.len(), 1);
+        assert!(edits[0].text.starts_with("SELECT"));
+        assert!(edits[0].text.contains("#{id}"));
+    }
+}

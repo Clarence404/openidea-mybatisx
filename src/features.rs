@@ -782,6 +782,8 @@ pub fn statement_sql(entity: Option<&JavaType>, method: &Method) -> Option<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openidea_plugin::mock::MockHost;
+    use openidea_plugin::providers::Providers;
 
     #[test]
     fn java_method_word_matches_statement_id() {
@@ -804,5 +806,76 @@ mod tests {
         let xml = "<mapper namespace=\"com.x.AreaMapper\">\n  <select id=\"selectProvince\">x</select>\n</mapper>";
         let parsed = parse_mapper(xml).unwrap();
         assert!(parsed.statement("selectProvince").is_some());
+    }
+
+    #[test]
+    fn mapper_completion_and_missing_statement_diagnostic() {
+        let mock = MockHost::install();
+        let source =
+            "package example;\n@Mapper public interface DemoMapper { void findById(Long id); }";
+        mock.open_editor("/project/DemoMapper.java", "java", source, &[]);
+        let doc = mock.provider_document().unwrap();
+        let completion = FeatureProvider.completion(
+            &doc,
+            crate::text::range(source, source.find("findById").unwrap(), source.len()).start,
+            None,
+        );
+        assert!(completion.iter().any(|item| item.label == "selectById"));
+        let diagnostics = java_diagnostics(&doc);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|item| item.message.contains("findById"))
+        );
+    }
+
+    #[test]
+    fn param_action_resolves_to_editor_edits() {
+        let mock = MockHost::install();
+        let source =
+            "package example;\n@Mapper interface DemoMapper { void find(String name, int age); }";
+        mock.open_editor("/project/DemoMapper.java", "java", source, &[]);
+        let doc = mock.provider_document().unwrap();
+        let caret = crate::text::range(source, source.find("find(").unwrap(), source.len()).start;
+        let actions = FeatureProvider.code_actions(&doc, Range::new(caret, caret));
+        let action = actions
+            .into_iter()
+            .find(|action| action.title.contains("@Param"))
+            .unwrap();
+        let resolved = FeatureProvider.resolve_code_action(&doc, action).unwrap();
+        assert!(!resolved.edits.is_empty());
+    }
+
+    #[test]
+    fn xml_completion_offers_project_class_names() {
+        let mock = MockHost::install();
+        mock.add_file(
+            "/project/ProvincePo.java",
+            "package example; class ProvincePo {}",
+        );
+        mock.add_file(
+            "/project/AreaMapper.java",
+            "package example; @Mapper interface AreaMapper { void find(); }",
+        );
+        let text = "<mapper namespace=\"example.AreaMapper\"><select id=\"find\" resultType=\"";
+        mock.open_editor("/project/AreaMapper.xml", "xml", text, &[]);
+        let doc = mock.provider_document().unwrap();
+        let at = crate::text::range(text, text.len(), text.len()).start;
+        let items = FeatureProvider.completion(&doc, at, None);
+        assert!(items.iter().any(|item| item.label == "ProvincePo"));
+    }
+
+    #[test]
+    fn xml_diagnostics_report_unknown_statement_parameter() {
+        let mock = MockHost::install();
+        mock.add_file(
+            "/project/AreaMapper.java",
+            "package example; @Mapper interface AreaMapper { void find(Long id); }",
+        );
+        let text = "<mapper namespace=\"example.AreaMapper\"><select id=\"find\">SELECT * FROM t WHERE a = #{missing}</select></mapper>";
+        mock.open_editor("/project/AreaMapper.xml", "xml", text, &[]);
+        let doc = mock.provider_document().unwrap();
+        let found = xml_diagnostics(&doc);
+        assert!(found.iter().any(|item| item.message.contains("missing")));
     }
 }

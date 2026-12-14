@@ -4,10 +4,12 @@ mod diagnostics;
 mod features;
 mod format;
 mod index;
+mod injection;
 mod java;
 mod language;
 mod naming;
 mod project;
+mod rename;
 mod search;
 mod text;
 mod view;
@@ -186,6 +188,37 @@ impl openidea_plugin::search::SearchProvider for MybatisX {
     }
 }
 
+impl openidea_plugin::providers::RenameProvider for MybatisX {
+    fn prepare_rename(
+        &mut self,
+        doc: &openidea_plugin::providers::Document,
+        at: openidea_plugin::Position,
+    ) -> Option<openidea_plugin::providers::PrepareRename> {
+        let mut provider = rename::MybatisRename;
+        provider.prepare_rename(doc, at)
+    }
+
+    fn rename(
+        &mut self,
+        doc: &openidea_plugin::providers::Document,
+        at: openidea_plugin::Position,
+        new_name: &str,
+    ) -> Result<Vec<(String, Vec<TextEdit>)>, Error> {
+        let mut provider = rename::MybatisRename;
+        provider.rename(doc, at, new_name)
+    }
+}
+
+impl openidea_plugin::language_features::Injections for MybatisX {
+    fn injections(
+        &mut self,
+        doc: &openidea_plugin::language_features::Document,
+    ) -> Vec<openidea_plugin::language_features::Injection> {
+        let mut provider = injection::MybatisInjections;
+        provider.injections(doc)
+    }
+}
+
 fn counterpart(ctx: &Invocation) -> Result<String, Error> {
     let editor = ctx
         .editor()
@@ -210,10 +243,52 @@ fn counterpart(ctx: &Invocation) -> Result<String, Error> {
     } else {
         let java = java::parse_java(&doc.text)
             .ok_or_else(|| Error::Invalid("当前文件不是 Java 类型".into()))?;
+        if !java.is_mapper() {
+            return Err(Error::Invalid("当前文件不是 Mapper 接口".into()));
+        }
         let (path, _) = project::find_xml(&project, &java);
         let path = path.ok_or_else(|| Error::Invalid("没有找到对应的 Mapper XML".into()))?;
-        host::open_location(&path, 0, 0)?;
+        let xml_text = project.read_file(&path)?;
+        let position = editor
+            .selections()?
+            .first()
+            .and_then(|selection| text::byte_at(&doc.text, selection.start));
+        let target = position.and_then(|byte| statement_id_at(&java, &xml_text, byte));
+        let line = target.map_or(0, |byte| text::range(&xml_text, byte, byte).start.line);
+        let column = target.map_or(0, |byte| text::range(&xml_text, byte, byte).start.character);
+        host::open_location(&path, line, column)?;
         Ok(path)
+    }
+}
+
+fn statement_id_at(java: &java::JavaType, xml_text: &str, byte: usize) -> Option<usize> {
+    let method = java
+        .methods
+        .iter()
+        .find(|method| byte >= method.name_start && byte < method.name_end)?;
+    xml::parse_mapper(xml_text)?
+        .statement(&method.name)?
+        .attr("id")
+        .map(|id| id.value_start)
+}
+
+#[cfg(test)]
+mod counterpart_tests {
+    use super::*;
+
+    #[test]
+    fn mapper_method_targets_matching_xml_id() {
+        let source =
+            "package com.example;\n@Mapper public interface AreaMapper { void selectProvince(); }";
+        let xml = "<mapper namespace=\"com.example.AreaMapper\">\n<select id=\"selectProvince\">SELECT 1</select>\n</mapper>";
+        let java = java::parse_java(source).unwrap();
+        let byte = source.find("selectProvince").unwrap() + 2;
+        let target = statement_id_at(&java, xml, byte).unwrap();
+        assert_eq!(
+            &xml[target..target + "selectProvince".len()],
+            "selectProvince"
+        );
+        assert!(statement_id_at(&java, xml, 0).is_none());
     }
 }
 
@@ -359,5 +434,7 @@ register_plugin!(
     indexing,
     diagnostics,
     language_features,
-    search
+    search,
+    rename,
+    injections
 );

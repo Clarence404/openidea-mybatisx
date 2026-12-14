@@ -638,3 +638,43 @@ pub fn generate_crud_command(ctx: &Invocation) -> Result<String, Error> {
     )?;
     Ok("已生成 MyBatis-Plus CRUD 方法".into())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openidea_plugin::mock::MockHost;
+
+    #[test]
+    fn generates_files_without_overwriting_existing_sources() {
+        let mock = MockHost::install();
+        let project = mock.invocation().project().unwrap();
+        let settings = GenSettings::load();
+        let columns = [DatabaseColumn {
+            name: "id".into(),
+            data_type: "BIGINT".into(),
+            primary_key: true,
+            ..Default::default()
+        }];
+        let paths = generate_from_table(&project, "demo", &columns, &settings).unwrap();
+        assert_eq!(paths.len(), 6);
+        assert!(paths.iter().all(|path| project.exists(path).unwrap()));
+        assert!(generate_from_table(&project, "demo", &columns, &settings).is_err());
+    }
+
+    #[test]
+    fn existing_mapper_xml_is_reused_instead_of_overwritten() {
+        let mock = MockHost::install();
+        let project = mock.invocation().project().unwrap();
+        let java =
+            parse_java("package example; @Mapper interface DemoMapper { void find(); }").unwrap();
+        mock.add_file(
+            "mapper/DemoMapper.xml",
+            "<mapper namespace=\"example.DemoMapper\"></mapper>",
+        );
+        let path = ensure_mapper_xml(&project, "src/DemoMapper.java", &java).unwrap();
+        assert_eq!(
+            project.read_file(&path).unwrap(),
+            "<mapper namespace=\"example.DemoMapper\"></mapper>"
+        );
+    }
+}

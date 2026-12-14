@@ -27,21 +27,29 @@ fn java_edges(doc: &Document) -> Edges {
         return Edges::default();
     }
     let mut edges = Edges::default();
-    let ns = &java.fqn;
     for method in &java.methods {
-        let key = format!("{ns}#{}", method.name);
+        // 宿主优先使用索引跳转：Java 定义与 XML 语句使用不同的键，避免跳回自身。
+        let key = method_key(&java.fqn, &method.name);
         edges.definitions.push(Anchor {
-            key: key.clone(),
+            key,
+            range: crate::text::range(&doc.text, method.name_start, method.name_end),
+        });
+        edges.definitions.push(Anchor {
+            key: marker_key("mb-java", &java.fqn, &method.name),
             range: crate::text::range(&doc.text, method.name_start, method.name_end),
         });
         edges.references.push(Anchor {
-            key,
+            key: statement_key(&java.fqn, &method.name),
+            range: crate::text::range(&doc.text, method.name_start, method.name_end),
+        });
+        edges.markers.push(Anchor {
+            key: marker_key("mb-xml", &java.fqn, &method.name),
             range: crate::text::range(&doc.text, method.name_start, method.name_end),
         });
     }
     edges.aliases.push(openidea_plugin::indexing::Alias {
         prefix: format!("{}#", java.name),
-        target: format!("{ns}#"),
+        target: format!("{}#", java.fqn),
     });
     edges
 }
@@ -56,13 +64,21 @@ fn xml_edges(doc: &Document) -> Edges {
     let mut edges = Edges::default();
     for stmt in &xml.statements {
         let Some(id) = stmt.attr("id") else { continue };
-        let key = format!("{ns}#{}", id.value);
+        let key = statement_key(ns, &id.value);
         edges.definitions.push(Anchor {
-            key: key.clone(),
+            key,
+            range: crate::text::range(&doc.text, id.value_start, id.value_end),
+        });
+        edges.definitions.push(Anchor {
+            key: marker_key("mb-xml", ns, &id.value),
             range: crate::text::range(&doc.text, id.value_start, id.value_end),
         });
         edges.references.push(Anchor {
-            key,
+            key: method_key(ns, &id.value),
+            range: crate::text::range(&doc.text, id.value_start, id.value_end),
+        });
+        edges.markers.push(Anchor {
+            key: marker_key("mb-java", ns, &id.value),
             range: crate::text::range(&doc.text, id.value_start, id.value_end),
         });
         let body = &doc.text[stmt.start..stmt.end];
@@ -82,4 +98,64 @@ fn xml_edges(doc: &Document) -> Edges {
         }
     }
     edges
+}
+
+/// Java 与 XML 分别占用独立的定义键，使双方的引用只指向对端。
+fn method_key(namespace: &str, name: &str) -> String {
+    format!("{namespace}#method:{name}")
+}
+
+fn statement_key(namespace: &str, name: &str) -> String {
+    format!("{namespace}#stmt:{name}")
+}
+
+fn marker_key(direction: &str, namespace: &str, name: &str) -> String {
+    format!("{direction}#{namespace}:{name}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn java_method_references_xml_statement_definition() {
+        let java = "@Mapper interface AreaMapper { void selectProvince(); }";
+        let doc = Document {
+            path: "/project/AreaMapper.java".into(),
+            text: java.into(),
+            symbols: vec![],
+        };
+        let edges = MybatisIndexer.index(&doc);
+        let key = statement_key("AreaMapper", "selectProvince");
+        assert_eq!(edges.references.len(), 1);
+        assert_eq!(edges.references[0].key, key);
+        assert_eq!(
+            edges.markers[0].key,
+            marker_key("mb-xml", "AreaMapper", "selectProvince")
+        );
+        // 同一键若在 Java 侧也有定义，宿主导航会优先返回 Java 自身而非 XML。
+        assert!(edges.definitions.iter().all(|a| a.key != key));
+    }
+
+    #[test]
+    fn xml_statement_references_java_method_definition() {
+        let xml = r#"<mapper namespace="AreaMapper"><select id="selectProvince">SELECT 1</select></mapper>"#;
+        let doc = Document {
+            path: "/project/AreaMapper.xml".into(),
+            text: xml.into(),
+            symbols: vec![],
+        };
+        let edges = MybatisIndexer.index(&doc);
+        let key = statement_key("AreaMapper", "selectProvince");
+        assert_eq!(edges.definitions[0].key, key);
+        assert_eq!(
+            edges.references[0].key,
+            method_key("AreaMapper", "selectProvince")
+        );
+        assert_eq!(
+            edges.markers[0].key,
+            marker_key("mb-java", "AreaMapper", "selectProvince")
+        );
+        assert!(edges.references[0].key != edges.definitions[0].key);
+    }
 }

@@ -1,0 +1,71 @@
+{
+  "select": {
+    "prefix": ["select", "mybatis-select"],
+    "body": [
+      "<select id=\"${1:selectById}\" resultType=\"${2:com.example.Po}\">",
+      "    SELECT ${3:* }",
+      "    FROM ${4:table_name}",
+      "    WHERE ${5:id} = #{${6:id}}",
+      "</select>"
+    ],
+    "description": "MyBatis select statement"
+  },
+  "insert": {
+    "prefix": ["insert", "mybatis-insert"],
+    "body": [
+      "<insert id=\"${1:insert}\">",
+      "    INSERT INTO ${2:table_name} (${3:columns})",
+      "    VALUES (${4:values})",
+      "</insert>"
+    ],
+    "description": "MyBatis insert statement"
+  },
+  "update": {
+    "prefix": ["update", "mybatis-update"],
+    "body": [
+      "<update id=\"${1:updateById}\">",
+      "    UPDATE ${2:table_name}",
+      "    SET ${3:column} = #{${4:value}}",
+      "    WHERE ${5:id} = #{${6:id}}",
+      "</update>"
+    ],
+    "description": "MyBatis update statement"
+  },
+  "delete": {
+    "prefix": ["delete", "mybatis-delete"],
+    "body": [
+      "<delete id=\"${1:deleteById}\">",
+      "    DELETE FROM ${2:table_name}",
+      "    WHERE ${3:id} = #{${4:id}}",
+      "</delete>"
+    ],
+    "description": "MyBatis delete statement"
+  },
+  "resultMap": {
+    "prefix": ["resultMap", "mybatis-resultmap"],
+    "body": [
+      "<resultMap id=\"${1:BaseResultMap}\" type=\"${2:com.example.Po}\">",
+      "    <id column=\"${3:id}\" property=\"${4:id}\"/>",
+      "</resultMap>"
+    ],
+    "description": "MyBatis resultMap"
+  },
+  "foreach": {
+    "prefix": ["foreach", "mybatis-foreach"],
+    "body": [
+      "<foreach collection=\"${1:list}\" item=\"${2:item}\" separator=\",\" open=\"(\" close=\")\">",
+      "    #{${2:item}}",
+      "</foreach>"
+    ],
+    "description": "MyBatis foreach block"
+  },
+  "if": {
+    "prefix": ["if", "mybatis-if"],
+    "body": [
+      "<if test=\"${1:condition} != null\">",
+      "    ${2:AND column = #{value}}",
+      "</if>"
+    ],
+    "description": "MyBatis if block"
+  }
+}
