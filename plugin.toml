@@ -1,6 +1,6 @@
 id = "isaddam.mybatisx"
 name = "MyBatisX-R"
-version = "0.3.0"
+version = "0.4.0"
 description = "MyBatis / MyBatis-Plus support for OpenIDEA: five-tab Web panel with Mapper navigation, code generation, MyBatis SQL log restoration, dynamic SQL and templates, plus Java/XML completion, inspections and statement generation."
 authors = ["iSaddam"]
 license = "Apache-2.0"
@@ -19,6 +19,7 @@ optional = [
     "project.write",
     "database.schema",
     "database.query",
+    "database.sources",
     "run.output",
     "clipboard.read",
     "clipboard",
@@ -26,8 +27,9 @@ optional = [
 
 [capabilities.reasons]
 "project.write" = "生成 Mapper XML、实体、Service、Controller 等代码文件。"
-"database.schema" = "从已连接的数据源读取表结构，用于生成实体和 CRUD 代码。"
-"database.query" = "仅在用户点击 SQL 日志的“执行 SQL”时，对已连接数据源执行还原后的只读或调试 SQL。"
+"database.schema" = "读取已连接数据源的非敏感标识，通过连接前后差集解析 Mapper SQL 执行所需的宿主连接 ID，并读取表结构生成代码。"
+"database.query" = "仅在用户点击 SQL 日志/动态 SQL 面板的“执行 SQL”或 Mapper XML 的“运行 SQL”时，对用户选择的数据源执行 SQL（Mapper XML 入口按方言校验后仅限只读 SELECT/WITH 查询）。"
+"database.sources" = "读取用户选择的非生产项目配置，并在宿主安全存储中创建数据库连接用于执行 Mapper XML SQL；不会直接改写 .openidea/data-sources.toml。"
 "run.output" = "将还原后的 SQL 输出到 Output 面板。"
 "clipboard.read" = "仅在用户运行日志还原命令时读取剪贴板中的 MyBatis SQL 日志。"
 "clipboard" = "将还原后的 SQL 复制到剪贴板，不执行 SQL。"
@@ -37,7 +39,7 @@ kinds = ["completion", "definition", "code-actions", "diagnostics", "document-sy
 languages = ["java"]
 
 [[contributes.providers]]
-kinds = ["completion", "definition", "code-actions", "diagnostics", "formatting", "document-symbols", "rename", "injections"]
+kinds = ["completion", "definition", "code-actions", "diagnostics", "formatting", "document-symbols", "rename", "injections", "gutter-actions"]
 languages = ["xml"]
 
 [[contributes.providers]]
@@ -69,6 +71,22 @@ secondary = true
 web = "web/index.html"
 header = "none"
 
+[[contributes.dialogs]]
+id = "sql-params"
+title = "运行 MyBatis SQL"
+web = "web/sql-params.html"
+width = 560
+height = 460
+popup = true
+
+[[contributes.dialogs]]
+id = "sql-results"
+title = "MyBatis SQL 结果"
+web = "web/sql-results.html"
+width = 1080
+height = 700
+popup = true
+
 [[contributes.fileIcons]]
 id = "mybatisx-mapper-xml"
 patterns = ["*Mapper.xml"]
@@ -89,6 +107,13 @@ category = "MyBatisX-R"
 id = "preview-statement"
 title = "MyBatisX-R: 预览当前静态 SQL"
 category = "MyBatisX-R"
+
+[[contributes.commands]]
+id = "run-sql-statement"
+title = "MyBatisX-R: 运行当前 SQL"
+category = "MyBatisX-R"
+icon = "run"
+hidden = true
 
 [[contributes.menus]]
 menu = "editor.context"

@@ -13,6 +13,7 @@ mod rename;
 mod search;
 mod sql_log;
 mod sql_preview;
+mod sql_run;
 mod templates;
 mod text;
 mod view;
@@ -22,12 +23,15 @@ use openidea_plugin::views::Views;
 use openidea_plugin::{
     Error, Invocation, NotificationLevel, Plugin, Project, TextEdit, host, register_plugin,
 };
+use serde_json::{Value, json};
 
 use crate::codegen::GenSettings;
 
 #[derive(Default)]
 struct MybatisX {
     view: view::PanelView,
+    pending_sql: Option<sql_run::PendingSqlRun>,
+    last_sql_result: Option<Value>,
 }
 
 impl Plugin for MybatisX {
@@ -57,6 +61,19 @@ impl Plugin for MybatisX {
             "open-source" => open_source(ctx, arg).map(Some),
             "convert-clipboard-log" => sql_log::convert_clipboard().map(Some),
             "preview-statement" => sql_preview::preview_at_caret(ctx, arg).map(Some),
+            "run-sql-statement" => {
+                let pending = sql_run::start_at_caret(ctx, arg)?;
+                let has_parameters = pending.has_parameters();
+                let payload = sql_run::dialog_payload(&pending);
+                self.pending_sql = Some(pending);
+                host::reveal_view("sql-params")?;
+                let _ = host::post_view_message("sql-params", &payload.to_string());
+                Ok(Some(if has_parameters {
+                    "等待填写 SQL 参数".into()
+                } else {
+                    "等待选择 SQL 连接配置".into()
+                }))
+            }
             _ => Err(Error::NotFound(id.into())),
         }
     }
@@ -78,7 +95,108 @@ impl Views for MybatisX {
         event: openidea_plugin::views::ViewEvent,
         ctx: &Invocation,
     ) -> Result<(), Error> {
+        if view == "sql-params" {
+            return self.handle_sql_params(event, ctx);
+        }
+        if view == "sql-results" {
+            return self.handle_sql_results(event);
+        }
         self.view.handle(view, event, ctx)
+    }
+}
+
+impl MybatisX {
+    /// 处理 SQL 参数网页表单，并在提交后继续执行挂起的查询。
+    fn handle_sql_params(
+        &mut self,
+        event: openidea_plugin::views::ViewEvent,
+        ctx: &Invocation,
+    ) -> Result<(), Error> {
+        if event.closed() {
+            self.pending_sql = None;
+            return Ok(());
+        }
+        let openidea_plugin::views::ViewEvent::Message(raw) = event else {
+            return Ok(());
+        };
+        let Ok(message) = serde_json::from_str::<Value>(&raw) else {
+            return Ok(());
+        };
+        match message["op"].as_str().unwrap_or("") {
+            "ready" => {
+                if let Some(pending) = self.pending_sql.as_ref() {
+                    let _ = host::post_view_message(
+                        "sql-params",
+                        &sql_run::dialog_payload(pending).to_string(),
+                    );
+                }
+            }
+            "submit" => {
+                let Some(pending) = self.pending_sql.as_ref() else {
+                    return Ok(());
+                };
+                let config = message["config"].as_str().unwrap_or("");
+                let fields = message.get("params").cloned().unwrap_or(Value::Null);
+                match sql_run::execute_pending(ctx, pending, config, &fields) {
+                    Ok(execution) => {
+                        let result = execution.message.clone();
+                        self.pending_sql = None;
+                        let _ = host::post_view_message(
+                            "sql-params",
+                            &json!({"op": "success", "message": result}).to_string(),
+                        );
+                        self.show_sql_result(&execution)?;
+                    }
+                    Err(error) => {
+                        let _ = host::post_view_message(
+                            "sql-params",
+                            &json!({"op": "error", "message": error.to_string()}).to_string(),
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// 处理结果对话框消息，并支持重新发送结果或复制 SQL。
+    fn handle_sql_results(
+        &mut self,
+        event: openidea_plugin::views::ViewEvent,
+    ) -> Result<(), Error> {
+        if event.closed() {
+            self.last_sql_result = None;
+            return Ok(());
+        }
+        let openidea_plugin::views::ViewEvent::Message(raw) = event else {
+            return Ok(());
+        };
+        let Ok(message) = serde_json::from_str::<Value>(&raw) else {
+            return Ok(());
+        };
+        match message["op"].as_str().unwrap_or("") {
+            "ready" => {
+                if let Some(result) = self.last_sql_result.as_ref() {
+                    let _ = host::post_view_message("sql-results", &result.to_string());
+                }
+            }
+            "copy-sql" => {
+                if let Some(sql) = message["sql"].as_str() {
+                    let _ = host::copy_to_clipboard(sql);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// 打开结果表格并缓存数据，确保网页初始化较慢时仍能收到结果。
+    fn show_sql_result(&mut self, execution: &sql_run::SqlExecution) -> Result<(), Error> {
+        self.last_sql_result = Some(execution.payload.clone());
+        host::reveal_view("sql-results")?;
+        let _ = host::post_view_message("sql-results", &execution.payload.to_string());
+        Ok(())
     }
 }
 
@@ -158,6 +276,13 @@ impl openidea_plugin::language_features::LanguageFeatures for MybatisX {
     ) -> Result<Vec<TextEdit>, Error> {
         let mut language = language::MybatisLanguage;
         language.format(doc, range, options)
+    }
+
+    fn gutter_actions(
+        &mut self,
+        doc: &openidea_plugin::language_features::Document,
+    ) -> Vec<openidea_plugin::language_features::GutterAction> {
+        features::xml_gutter_actions(doc)
     }
 
     fn document_symbols(

@@ -72,7 +72,7 @@ fn push_source(sources: &mut Vec<ConnectedDataSource>, source: ConnectedDataSour
     // 自定义 JDBC（例如达梦）不在宿主数据库 API 的支持范围内，避免给出必然失败的选项。
     if !source.source_id.is_empty()
         && matches!(
-            source.driver.as_str(),
+            source.driver.to_ascii_lowercase().as_str(),
             "mysql"
                 | "mariadb"
                 | "postgres"
@@ -412,4 +412,24 @@ pub fn looks_like_mybatis(project: &Project) -> bool {
         .find_files("**/*Mapper.java", 1)
         .unwrap_or_default()
         .is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_data_sources;
+
+    #[test]
+    fn parses_data_sources_driver_case_insensitively() {
+        let toml = concat!(
+            "[[data-source]]\n",
+            "id = \"s1\"\n",
+            "name = \"mssql-dev\"\n",
+            "driver = \"sqlServer\"\n",
+            "database = \"app\"\n",
+        );
+        let sources = parse_data_sources(toml);
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].source_id, "s1");
+        assert_eq!(sources[0].driver, "sqlServer");
+    }
 }
