@@ -51,6 +51,17 @@ pub fn render_with_mapper(
     statement: &XmlNode,
     params: &Value,
 ) -> Result<String, Error> {
+    render_with_mapper_for_dialect(source, mapper, statement, params, SqlDialect::Standard)
+}
+
+/// 按目标数据库方言渲染参数，避免不同方言的反斜杠与引号规则造成 SQL 注入。
+pub fn render_with_mapper_for_dialect(
+    source: &str,
+    mapper: &MapperXml,
+    statement: &XmlNode,
+    params: &Value,
+    dialect: SqlDialect,
+) -> Result<String, Error> {
     if !params.is_object() {
         return Err(Error::Invalid("参数必须是 JSON 对象".into()));
     }
@@ -58,6 +69,7 @@ pub fn render_with_mapper(
         source,
         mapper,
         params,
+        dialect,
     };
     let sql = ctx.render(statement, &BTreeMap::new(), 0)?;
     let sql = sql.trim();
@@ -67,10 +79,36 @@ pub fn render_with_mapper(
     Ok(sql.to_owned())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SqlDialect {
+    Standard,
+    MySql,
+    Postgres,
+    SqlServer,
+    Oracle,
+    ClickHouse,
+    Sqlite,
+}
+
+impl SqlDialect {
+    pub fn from_driver(driver: &str) -> Self {
+        match driver.to_ascii_lowercase().as_str() {
+            "mysql" | "mariadb" => Self::MySql,
+            "postgres" | "postgresql" => Self::Postgres,
+            "sqlserver" | "mssql" => Self::SqlServer,
+            "oracle" => Self::Oracle,
+            "clickhouse" => Self::ClickHouse,
+            "sqlite" | "sqlite3" => Self::Sqlite,
+            _ => Self::Standard,
+        }
+    }
+}
+
 struct RenderContext<'a> {
     source: &'a str,
     mapper: &'a MapperXml,
     params: &'a Value,
+    dialect: SqlDialect,
 }
 
 impl RenderContext<'_> {
@@ -231,7 +269,7 @@ impl RenderContext<'_> {
                 .resolve(expr, locals)
                 .ok_or_else(|| Error::Invalid(format!("缺少参数：{expr}")))?;
             if kind == '#' {
-                out.push_str(&literal(&value)?);
+                out.push_str(&literal_for_dialect(&value, self.dialect)?);
             } else {
                 out.push_str(&raw_value(&value)?);
             }
@@ -328,13 +366,58 @@ fn truthy(value: &Value) -> bool {
     }
 }
 
-fn literal(value: &Value) -> Result<String, Error> {
+fn literal_for_dialect(value: &Value, dialect: SqlDialect) -> Result<String, Error> {
     match value {
         Value::Null => Ok("NULL".into()),
-        Value::Bool(value) => Ok(if *value { "TRUE" } else { "FALSE" }.into()),
+        Value::Bool(value) => {
+            // SQL Server 与旧版 Oracle 没有布尔字面量，用 1/0 保持可执行。
+            let literal = match dialect {
+                SqlDialect::SqlServer | SqlDialect::Oracle => {
+                    if *value {
+                        "1"
+                    } else {
+                        "0"
+                    }
+                }
+                _ => {
+                    if *value {
+                        "TRUE"
+                    } else {
+                        "FALSE"
+                    }
+                }
+            };
+            Ok(literal.into())
+        }
         Value::Number(value) => Ok(value.to_string()),
-        Value::String(value) => Ok(format!("'{}'", value.replace('\'', "''"))),
+        Value::String(value) => {
+            if value.contains('\0') {
+                return Err(Error::Invalid("参数值不能包含 NUL 字符".into()));
+            }
+            Ok(quote_string(value, dialect))
+        }
         _ => Err(Error::Invalid("参数仅支持标量值".into())),
+    }
+}
+
+fn quote_string(value: &str, dialect: SqlDialect) -> String {
+    match dialect {
+        // MySQL/MariaDB 默认把反斜杠当转义符；同时转义反斜杠和单引号，
+        // 使 NO_BACKSLASH_ESCAPES 模式下也不会改变引号边界。
+        SqlDialect::MySql | SqlDialect::ClickHouse => {
+            let escaped = value.replace('\\', "\\\\").replace('\'', "''");
+            format!("'{escaped}'")
+        }
+        // E'' 显式启用反斜杠转义，不受 standard_conforming_strings 设置影响。
+        SqlDialect::Postgres => {
+            let escaped = value.replace('\\', "\\\\").replace('\'', "''");
+            format!("E'{escaped}'")
+        }
+        // N'' 保留 SQL Server 的 Unicode 字符。
+        SqlDialect::SqlServer => format!("N'{}'", value.replace('\'', "''")),
+        SqlDialect::Oracle | SqlDialect::Sqlite | SqlDialect::Standard => {
+            format!("'{}'", value.replace('\'', "''"))
+        }
     }
 }
 

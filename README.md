@@ -62,15 +62,24 @@ Every `<select>` statement in a Mapper XML file receives a `run` gutter action. 
 1. Place the caret inside a `<select>` statement or click its gutter action.
 2. Choose one of the discovered non-production Spring/MyBatis configuration files in the
    parameter dialog. The runner checks `application*` and `bootstrap*` files with `yml`,
-   `yaml`, `properties`, or `toml` extensions. Any path component containing `prod`, in any
-   letter case, is excluded.
+   `yaml`, `properties`, or `toml` extensions, skips build/dependency directories, and
+   excludes production profiles (`prod`, `production`, `prd`, `release`, `uat`) from
+   filenames, path segments, active profiles, and multi-document `on-profile` sections.
+   Base `application.yml`/`bootstrap.yml` values are merged with the selected profile file.
+   `${VAR:default}` placeholders are expanded; unresolved URL or username placeholders skip
+   that config. Non-secret JDBC options such as `useSSL`, `serverTimezone`, `encrypt`, or
+   SQLite `mode` are preserved, while credentials and credential-like options are dropped.
 3. Fill the collected `#{...}` and dynamic-test parameters. The form supports text, number,
    boolean, `NULL`, and JSON array values. `foreach` collection parameters are recognized as
    arrays, while loop-local `item` and `index` names are not shown as external parameters.
 4. Confirm the run. The runner renders supported `if`, `choose`, `where`, `set`, `trim`,
-   `foreach`, and `include` nodes, creates or reuses a host data source, and opens a result
-   table. The result view shows columns, up to 100 rows, execution time, the active config,
-   and a copy-SQL action.
+   `foreach`, and `include` nodes, creates or updates a host data source named
+   `MyBatisX-R / ...`, matches only the newly connected source ID from before/after
+   snapshots, and opens a result table. The plugin never edits
+   `.openidea/data-sources.toml` directly; if the host rejects an empty
+   `data-source = []`, the runner stops and asks the user to repair the data source in the
+   Database tool window. The result view shows columns, up to 100 rows, execution time, the
+   active config, and a copy-SQL action.
 
 The runner accepts common JDBC URLs for MySQL/MariaDB, PostgreSQL, Oracle, SQL Server,
 ClickHouse, and SQLite. Usernames and passwords are passed to the host's secure credential
@@ -78,8 +87,13 @@ store. Credentials are not written to ordinary plugin settings or log messages.
 
 Only a single read-only `SELECT` or `WITH` query can run from this Mapper XML entry. `${...}`
 text interpolation, write and DDL keywords, multiple statements, executable SQL comments, and
-row-lock clauses such as `FOR UPDATE` are rejected before the host query API is called. SQL
-execution is always started by an explicit user action.
+row-lock clauses such as `FOR UPDATE` are rejected before the host query API is called.
+Validation follows the target dialect for MySQL/MariaDB, PostgreSQL, SQL Server, Oracle,
+ClickHouse, and SQLite, including quoted identifiers, line/block comments, nested comments,
+dollar quotes/heredocs, and Oracle q-quotes. Parameter literals use dialect-safe escaping
+(`\\` and `''` for MySQL/ClickHouse, `E''` for PostgreSQL, `N''` for SQL Server); ambiguous
+MySQL/PostgreSQL backslash-escape forms are rejected if either interpretation could execute
+another statement. SQL execution is always started by an explicit user action.
 
 ## Commands and resources
 
@@ -120,18 +134,18 @@ manifest engine range, confirm that `openidea-plugin --version` reports plugin A
   Mapper/XML symbols, apply quick fixes and renames in the editor, and persist panel
   settings and templates.
 - `project.write` (optional, high risk) is used when generating Mapper XML or database code
-  (creating missing files and merging existing entities without overwriting non-entity files),
-  and only to strip a leftover empty `data-source = []` entry in `.openidea/data-sources.toml`
-  when rebuilding a plugin data source fails with the host empty-array validation error.
+  (creating missing files and merging existing entities without overwriting non-entity files).
 - `database.schema` (optional) reads table and column metadata for the source selected in the
   Code Generation tab and resolves non-sensitive connected data source IDs for Mapper XML SQL
-  execution.
+  execution using before/after connection snapshots.
 - `database.query` (optional, high risk) is used only when the user clicks Execute SQL in the
   SQL Log / Dynamic SQL tabs or runs a `<select>` statement from Mapper XML. The plugin never
-  executes SQL automatically; the Mapper XML runner is restricted to `SELECT` statements.
+  executes SQL automatically; the Mapper XML runner is restricted to dialect-validated
+  read-only `SELECT`/`WITH` statements.
 - `database.sources` (optional) is used only when the user runs a `<select>` statement from
-  Mapper XML. It reads user-selected non-`prod` `application*`/`bootstrap*` project configs and
-  stores credentials in the host's secure credential storage rather than plain settings.
+  Mapper XML. It reads user-selected non-production `application*`/`bootstrap*` project
+  configs and stores credentials in the host's secure credential storage rather than plain
+  settings. It does not write `.openidea/data-sources.toml`.
 - `run.output` (optional) is used only when the user exports restored or preview SQL to the
   Output panel.
 - `clipboard` and `clipboard.read` (optional) are used only by the explicit clipboard import
@@ -158,9 +172,16 @@ manifest engine range, confirm that `openidea-plugin --version` reports plugin A
   list and parameter controls render; a full render-button click was not captured by the
   automated UI run, so that end-to-end click remains unverified. Code generation needs
   `database.schema`; executing SQL from SQL log or dynamic SQL needs `database.query`.
-- The new Mapper XML `<select>` gutter action, parameter dialog, non-production config
-  discovery, and result dialog have unit coverage. A complete live click-through against a
-  connected database still needs verification in OpenIDEA.
+- The Mapper XML `<select>` gutter action, parameter dialog, non-production config discovery,
+  dialect-aware SQL validation and result dialog are verified live against a real MySQL 8
+  database (127.0.0.1:3306, schema `navitrip`): a constant query returned one row, a
+  `#{username}` query returned the matching `user_account` row through the parameter form, and
+  a count query returned the real row count. A statement using `${}` text interpolation is
+  rejected with a safety message, and `<update>` statements expose no run action.
+- JDBC-only URL parameters (`useSSL`, `serverTimezone`, `characterEncoding`, …) are dropped
+  before a plugin data source is registered, because the host turns any extra data source
+  property into a `SET SESSION` statement, which MySQL rejects with
+  `Unknown system variable 'useSSL'`.
 - No persistent constant-time class index; definitions resolve at query time.
 - Smart JPA generation is limited to method-name parsing, not the full upstream dialog; the
   host offers no multi-field dialog API for a closer port.

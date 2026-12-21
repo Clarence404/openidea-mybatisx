@@ -55,20 +55,32 @@ Mapper XML 中的每个 `<select>` 语句都会获得一个 `run` 行号槽操�
 1. 将光标放在 `<select>` 语句内，或者点击该语句的行号槽操作。
 2. 在参数对话框中选择一个发现到的非生产 Spring/MyBatis 配置文件。运行器会检查
    `application*` 和 `bootstrap*` 文件，支持 `yml`、`yaml`、`properties` 和 `toml`
-   扩展名。路径中任意部分包含 `prod` 的文件都会被排除，大小写不敏感。
+   扩展名，跳过构建/依赖目录，并从文件名、路径段、激活 profile 和多文档 `on-profile`
+   中排除生产环境标记（`prod`、`production`、`prd`、`release`、`uat`）。同目录的
+   `application.yml`/`bootstrap.yml` 基础配置会与选中的 profile 文件合并。
+   `${VAR:default}` 占位符会展开；URL 或用户名中无法解析的占位符会跳过该配置。保留
+   `useSSL`、`serverTimezone`、`encrypt`、SQLite `mode` 等非敏感 JDBC 参数，丢弃凭据
+   以及名称类似凭据的参数。
 3. 填写收集到的 `#{...}` 参数和动态测试参数。表单支持文本、数字、布尔值、`NULL`
    和 JSON 数组。`foreach` 集合参数会识别为数组，循环局部变量 `item` 和 `index` 不会
    作为外部参数显示。
 4. 确认运行。运行器会渲染支持的 `if`、`choose`、`where`、`set`、`trim`、`foreach` 和
-   `include` 节点，创建或复用宿主数据源，并打开结果表。结果视图显示列、最多 100 行、
-   执行耗时、当前配置和复制 SQL 操作。
+   `include` 节点，创建或更新名为 `MyBatisX-R / ...` 的宿主数据源，只按连接前后快照
+   匹配本次新增的宿主连接 ID，并打开结果表。插件不会直接改写
+   `.openidea/data-sources.toml`；如果宿主拒绝空数组 `data-source = []`，会停止并提示
+   用户在数据库工具窗口修复数据源。结果视图显示列、最多 100 行、执行耗时、当前配置和
+   复制 SQL 操作。
 
 运行器接受 MySQL/MariaDB、PostgreSQL、Oracle、SQL Server、ClickHouse 和 SQLite 的常见
 JDBC URL。用户名和密码会传递给宿主的安全凭据存储，不会写入普通插件设置或日志消息。
 
 Mapper XML 入口只允许执行单条只读 `SELECT` 或 `WITH` 查询。`${...}` 文本插值、写入和
 DDL 关键字、多语句、可执行 SQL 注释以及 `FOR UPDATE` 等行锁子句会在调用宿主查询 API
-之前被拒绝。SQL 执行始终由用户主动发起。
+之前被拒绝。校验按目标方言处理 MySQL/MariaDB、PostgreSQL、SQL Server、Oracle、
+ClickHouse 和 SQLite，包括引号标识符、行注释/块注释、嵌套注释、美元引号/heredoc 和
+Oracle q-quote。参数按方言安全转义（MySQL/ClickHouse 使用 `\\` 和 `''`，PostgreSQL
+使用 `E''`，SQL Server 使用 `N''`）；MySQL/PostgreSQL 中反斜杠转义存在歧义且任一解释
+可能执行额外语句时会被拒绝。SQL 执行始终由用户主动发起。
 
 ## 命令和资源
 
@@ -109,16 +121,15 @@ openidea-plugin link .      # 在 OpenIDEA 中重新加载当前目录进行开�
 - `project.read`、`editor.read`、`editor.write` 和 `storage` 是必需权限，用于解析
   Mapper/XML 符号、在编辑器中应用快速修复和重命名，以及保存面板设置和模板。
 - `project.write` 是可选高风险权限，用于生成 Mapper XML 或数据库代码，包括创建缺失文件、
-  合并已有实体且不覆盖非实体文件。当宿主重建插件数据源因空数组校验失败时，也只会用它
-  清理 `.openidea/data-sources.toml` 中残留的空 `data-source = []` 条目。
+  合并已有实体且不覆盖非实体文件。
 - `database.schema` 是可选权限，用于读取代码生成标签页所选数据源的表和列元数据，并为
-  Mapper XML SQL 执行解析非敏感的已连接数据源 id。
+  Mapper XML SQL 执行通过连接前后快照解析非敏感的宿主连接 id。
 - `database.query` 是可选高风险权限，仅在用户点击 SQL 日志或动态 SQL 标签页的执行按钮，
   或运行 Mapper XML 的 `<select>` 时使用。插件不会自动执行 SQL，Mapper XML 运行器仅允许
-  `SELECT` 查询。
+  经过方言校验的只读 `SELECT`/`WITH` 查询。
 - `database.sources` 是可选权限，仅在用户运行 Mapper XML 的 `<select>` 时使用。它读取
-  用户选择的非 `prod` `application*` 或 `bootstrap*` 项目配置，并将凭据保存到宿主安全
-  凭据存储，而不是普通设置。
+  用户选择的非生产 `application*` 或 `bootstrap*` 项目配置，并将凭据保存到宿主安全
+  凭据存储，而不是普通设置；不会直接写入 `.openidea/data-sources.toml`。
 - `run.output` 是可选权限，仅在用户将还原 SQL 或预览 SQL 导出到 Output 面板时使用。
 - `clipboard` 和 `clipboard.read` 仅用于用户主动执行的剪贴板导入和复制操作。插件不会在
   后台轮询剪贴板内容。
@@ -141,8 +152,13 @@ openidea-plugin link .      # 在 OpenIDEA 中重新加载当前目录进行开�
   模板预览已现场验证。动态 SQL 列表和参数控件可以渲染，自动化 UI 没有捕获完整的渲染
   按钮点击，因此端到端点击仍未验证。代码生成需要 `database.schema`，SQL 日志或动态
   SQL 的执行需要 `database.query`。
-- 新增的 Mapper XML `<select>` 行号槽操作、参数对话框、非生产配置发现和结果对话框均有
-  单元测试覆盖。连接真实数据库的完整现场点击流程仍需在 OpenIDEA 中验证。
+- Mapper XML `<select>` 行号槽操作、参数对话框、非生产配置发现和结果对话框已用真实
+  MySQL 8（127.0.0.1:3306，`navitrip` 库）完成现场验证：常量查询返回 1 行，带
+  `#{username}` 的语句通过参数表单返回真实 `user_account` 记录，统计语句返回真实行数。
+  含 `${}` 文本拼接的语句被安全限制拒绝，`<update>` 语句不提供运行入口。
+- 写入插件数据源前会丢弃 JDBC 专有参数（`useSSL`、`serverTimezone`、`characterEncoding`
+  等）：宿主会把数据源的额外属性当成 `SET SESSION` 语句执行，MySQL 会直接报
+  `Unknown system variable 'useSSL'` 导致连接失败。
 - 没有持久化的常量时间类索引，定义会在查询时解析。
 - Smart JPA 生成仅支持方法名解析，尚未实现完整的上游对话框。宿主没有提供多字段对话框
   API，无法进行更接近的移植。
