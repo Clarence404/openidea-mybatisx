@@ -1,0 +1,497 @@
+const host = window.openidea || null;
+const app = document.querySelector("#app");
+
+const DRIVER_LABELS = {
+  mysql: "MySQL",
+  postgres: "PostgreSQL",
+  oracle: "Oracle",
+  sqlServer: "SQL Server",
+  clickhouse: "ClickHouse",
+  sqlite: "SQLite",
+};
+
+const PARAM_TYPE_OPTIONS = [
+  { value: "string", label: "文本" },
+  { value: "number", label: "数字" },
+  { value: "boolean", label: "布尔" },
+  { value: "array", label: "数组" },
+  { value: "null", label: "NULL" },
+];
+
+const PLAY_ICON = `
+  <svg class="btn-icon" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+    <path d="M4.25 3.1a.75.75 0 0 1 1.13-.65l7.5 4.4a.75.75 0 0 1 0 1.3l-7.5 4.4A.75.75 0 0 1 4.25 11.9V3.1Z"/>
+  </svg>
+`;
+
+const CHEVRON_ICON = `
+  <svg class="dropdown-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M4.5 6.25 8 9.75l3.5-3.5"/>
+  </svg>
+`;
+
+const CHECK_ICON = `
+  <svg class="dropdown-check" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M3.5 8.2 6.6 11.3 12.6 4.8"/>
+  </svg>
+`;
+
+let activeDropdown = null;
+
+function send(message) {
+  host?.postMessage?.(JSON.stringify(message));
+}
+
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function configName(path) {
+  const parts = String(path ?? "").split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || String(path ?? "");
+}
+
+function formatEndpoint(config) {
+  if (!config) return "";
+  const driver = DRIVER_LABELS[config.driver] || config.driver || "Database";
+  const hostPart = config.host
+    ? `${config.host}${config.port ? `:${config.port}` : ""}`
+    : "";
+  const segments = [
+    `<span class="summary-chip"><span class="summary-dot"></span><span class="summary-strong">${escapeHtml(driver)}</span></span>`,
+  ];
+  if (hostPart) {
+    segments.push(`<span class="summary-sep">·</span><span class="summary-mono">${escapeHtml(hostPart)}</span>`);
+  }
+  if (config.database) {
+    const sep = hostPart ? "/" : "·";
+    segments.push(`<span class="summary-sep">${sep}</span><span class="summary-strong summary-mono">${escapeHtml(config.database)}</span>`);
+  }
+  return segments.join("");
+}
+
+function closeActiveDropdown(restoreFocus = false) {
+  if (!activeDropdown) return;
+  const { trigger, menu } = activeDropdown;
+  trigger.setAttribute("aria-expanded", "false");
+  menu.remove();
+  activeDropdown = null;
+  if (restoreFocus) trigger.focus();
+}
+
+function positionMenu(trigger, menu) {
+  const rect = trigger.getBoundingClientRect();
+  const gap = 4;
+  const padding = 8;
+  const width = Math.max(rect.width, 110);
+  menu.style.width = `${width}px`;
+  menu.style.left = `${Math.min(rect.left, window.innerWidth - width - padding)}px`;
+
+  const menuHeight = Math.min(menu.scrollHeight, 220);
+  const spaceBelow = window.innerHeight - rect.bottom - padding;
+  const spaceAbove = rect.top - padding;
+  if (spaceBelow < menuHeight && spaceAbove > spaceBelow) {
+    menu.style.top = `${Math.max(padding, rect.top - menuHeight - gap)}px`;
+  } else {
+    menu.style.top = `${rect.bottom + gap}px`;
+  }
+}
+
+function attachDropdown(trigger, options, initialValue, onChange) {
+  let currentValue = initialValue;
+
+  const syncTrigger = () => {
+    const selected = options.find((item) => item.value === currentValue) || options[0];
+    if (!selected) return;
+    currentValue = selected.value;
+    trigger.dataset.value = selected.value;
+    trigger.title = selected.title || selected.label;
+    const textEl = trigger.querySelector(".dropdown-trigger-text");
+    if (textEl) textEl.textContent = selected.label;
+  };
+
+  const selectValue = (value) => {
+    const changed = value !== currentValue;
+    currentValue = value;
+    syncTrigger();
+    closeActiveDropdown(true);
+    if (changed) onChange?.(currentValue);
+  };
+
+  const openMenu = () => {
+    if (activeDropdown?.trigger === trigger) {
+      closeActiveDropdown(false);
+      return;
+    }
+    closeActiveDropdown(false);
+
+    const menu = document.createElement("div");
+    menu.className = "dropdown-menu";
+    menu.setAttribute("role", "listbox");
+
+    let activeIndex = Math.max(
+      0,
+      options.findIndex((item) => item.value === currentValue),
+    );
+
+    const renderOptions = () => {
+      menu.innerHTML = options
+        .map(
+          (item, index) => `
+            <button
+              type="button"
+              class="dropdown-option${item.value === currentValue ? " is-selected" : ""}${index === activeIndex ? " is-active" : ""}"
+              role="option"
+              aria-selected="${item.value === currentValue ? "true" : "false"}"
+              data-index="${index}"
+              title="${escapeHtml(item.title || item.label)}"
+            >
+              <span class="dropdown-option-main">
+                <span class="dropdown-option-label">${escapeHtml(item.label)}</span>
+                ${item.meta ? `<span class="dropdown-option-meta">${escapeHtml(item.meta)}</span>` : ""}
+              </span>
+              ${CHECK_ICON}
+            </button>
+          `,
+        )
+        .join("");
+    };
+
+    const setActive = (nextIndex) => {
+      if (!options.length) return;
+      activeIndex = (nextIndex + options.length) % options.length;
+      menu.querySelectorAll(".dropdown-option").forEach((el, idx) => {
+        el.classList.toggle("is-active", idx === activeIndex);
+      });
+      const activeEl = menu.querySelector(`[data-index="${activeIndex}"]`);
+      activeEl?.scrollIntoView({ block: "nearest" });
+    };
+
+    renderOptions();
+    document.body.append(menu);
+    positionMenu(trigger, menu);
+    trigger.setAttribute("aria-expanded", "true");
+
+    const selectedEl = menu.querySelector(".dropdown-option.is-selected");
+    selectedEl?.scrollIntoView({ block: "nearest" });
+
+    menu.addEventListener("pointermove", (event) => {
+      const optionEl = event.target.closest(".dropdown-option");
+      if (!optionEl) return;
+      const idx = Number(optionEl.dataset.index);
+      if (Number.isInteger(idx) && idx !== activeIndex) setActive(idx);
+    });
+
+    menu.addEventListener("pointerdown", (event) => {
+      // 阻止点击选项时先触发失焦或关闭逻辑。
+      event.preventDefault();
+      const optionEl = event.target.closest(".dropdown-option");
+      if (!optionEl) return;
+      const idx = Number(optionEl.dataset.index);
+      if (options[idx]) selectValue(options[idx].value);
+    });
+
+    activeDropdown = {
+      trigger,
+      menu,
+      move: (delta) => setActive(activeIndex + delta),
+      commit: () => {
+        if (options[activeIndex]) selectValue(options[activeIndex].value);
+      },
+    };
+  };
+
+  syncTrigger();
+  trigger.addEventListener("click", openMenu);
+  trigger.addEventListener("keydown", (event) => {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      if (activeDropdown?.trigger !== trigger) {
+        openMenu();
+      } else {
+        activeDropdown.move(event.key === "ArrowDown" ? 1 : -1);
+      }
+      return;
+    }
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      if (activeDropdown?.trigger === trigger) {
+        activeDropdown.commit();
+      } else {
+        openMenu();
+      }
+    }
+  });
+
+  return {
+    get value() {
+      return currentValue;
+    },
+  };
+}
+
+function setSubmitting(submitting) {
+  const submit = document.querySelector("#submit");
+  if (!submit) return;
+  submit.disabled = submitting;
+  submit.innerHTML = submitting
+    ? '<span class="spinner" aria-hidden="true"></span><span>执行中…</span>'
+    : `${PLAY_ICON}<span>运行 SQL</span>`;
+}
+
+function render(payload) {
+  closeActiveDropdown(false);
+  const configs = payload.configs || [];
+  const params = payload.params || [];
+  const hasParams = params.length > 0;
+  const tag = String(payload.statementTag || "sql").toLowerCase();
+  const sqlPreview = String(payload.sqlPreview || "").trim();
+  const isMac = /mac/i.test(navigator.platform || navigator.userAgent || "");
+
+  const paramsSection = hasParams
+    ? `
+      <section class="section">
+        <div class="section-header">
+          <span class="label">SQL 参数</span>
+          <span class="sub-label">${params.length} 项</span>
+        </div>
+        <div class="params-card">
+          <div class="params-head">
+            <span>参数名</span>
+            <span>类型</span>
+            <span>参数值</span>
+          </div>
+          <div class="params-list">
+            ${params.map((item) => `
+              <div class="param-row" data-name="${escapeHtml(item.name)}" data-type="${escapeHtml(item.type || "string")}">
+                <span class="param-name" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</span>
+                <button
+                  type="button"
+                  class="dropdown-trigger param-type"
+                  role="combobox"
+                  aria-haspopup="listbox"
+                  aria-expanded="false"
+                  aria-label="${escapeHtml(item.name)} 类型"
+                >
+                  <span class="dropdown-trigger-text">文本</span>
+                  ${CHEVRON_ICON}
+                </button>
+                <input class="input param-value" autocomplete="off" placeholder="请输入值" value="${escapeHtml(item.value || "")}" />
+              </div>
+            `).join("")}
+          </div>
+        </div>
+      </section>
+    `
+    : "";
+
+  const sqlSection = sqlPreview
+    ? `
+      <section class="section sql-section">
+        <div class="section-header">
+          <span class="label">SQL 预览</span>
+          <span class="sub-label">${hasParams ? "执行时按参数渲染" : "直接执行"}</span>
+        </div>
+        <pre class="sql-preview">${escapeHtml(sqlPreview)}</pre>
+      </section>
+    `
+    : "";
+
+  app.innerHTML = `
+    <form class="form" id="form">
+      <header class="topbar">
+        <div class="statement-meta">
+          <span class="method-badge badge-${escapeHtml(tag)}">${escapeHtml(tag)}</span>
+          <h1 class="statement-id" title="${escapeHtml(payload.statementId || "SQL")}">${escapeHtml(payload.statementId || "SQL")}</h1>
+        </div>
+        <span class="param-pill">${hasParams ? `${params.length} 个参数` : "无参数"}</span>
+      </header>
+
+      <div class="body" id="body">
+        <section class="section">
+          <div class="section-header">
+            <label class="label" for="config">连接配置</label>
+            <span class="sub-label">默认优先 dev</span>
+          </div>
+          <button
+            type="button"
+            class="dropdown-trigger"
+            id="config"
+            role="combobox"
+            aria-haspopup="listbox"
+            aria-expanded="false"
+          >
+            <span class="dropdown-trigger-text"></span>
+            ${CHEVRON_ICON}
+          </button>
+          <div class="config-summary" id="config-summary"></div>
+        </section>
+
+        ${paramsSection}
+        ${sqlSection}
+
+        <div class="notice notice-error" id="error" hidden></div>
+      </div>
+
+      <footer class="footer">
+        <span class="shortcut">
+          <kbd class="kbd">${isMac ? "⌘" : "Ctrl"}</kbd>
+          <kbd class="kbd">↵</kbd>
+          <span>运行</span>
+        </span>
+        <div class="actions">
+          <button class="button" type="button" id="cancel">取消</button>
+          <button class="button primary" type="submit" id="submit">${PLAY_ICON}<span>运行 SQL</span></button>
+        </div>
+      </footer>
+    </form>
+  `;
+
+  const form = document.querySelector("#form");
+  const body = document.querySelector("#body");
+  const configTrigger = document.querySelector("#config");
+  const summary = document.querySelector("#config-summary");
+  const error = document.querySelector("#error");
+
+  const defaultConfig = configs.find((item) => item.default) || configs[0];
+  const configOptions = configs.map((item) => ({
+    value: item.path,
+    label: item.name || configName(item.path),
+    meta: item.database || "",
+    title: item.path,
+  }));
+
+  const updateSummary = (path) => {
+    const selected = configs.find((item) => item.path === path) || configs[0];
+    if (!selected) {
+      summary.hidden = true;
+      return;
+    }
+    summary.hidden = false;
+    summary.title = selected.path || "";
+    summary.innerHTML = formatEndpoint(selected);
+  };
+
+  const configDropdown = attachDropdown(
+    configTrigger,
+    configOptions,
+    defaultConfig?.path || "",
+    updateSummary,
+  );
+  updateSummary(configDropdown.value);
+
+  const paramControls = [];
+  const validParamTypes = new Set(PARAM_TYPE_OPTIONS.map((item) => item.value));
+  document.querySelectorAll(".param-row").forEach((row) => {
+    const typeTrigger = row.querySelector(".param-type");
+    const valueInput = row.querySelector(".param-value");
+    const syncType = (kind) => {
+      const isNull = kind === "null";
+      valueInput.disabled = isNull;
+      if (isNull) {
+        valueInput.placeholder = "NULL";
+      } else if (kind === "boolean") {
+        valueInput.placeholder = "true / false";
+      } else if (kind === "array") {
+        valueInput.placeholder = 'JSON 数组，如 [1, 2] 或 ["a", "b"]';
+      } else if (kind === "number") {
+        valueInput.placeholder = "请输入数字";
+      } else {
+        valueInput.placeholder = "请输入值";
+      }
+    };
+    const initialType = validParamTypes.has(row.dataset.type) ? row.dataset.type : "string";
+    const typeDropdown = attachDropdown(
+      typeTrigger,
+      PARAM_TYPE_OPTIONS,
+      initialType,
+      syncType,
+    );
+    syncType(typeDropdown.value);
+    paramControls.push({ name: row.dataset.name, typeDropdown, valueInput });
+  });
+
+  body.addEventListener("scroll", () => closeActiveDropdown(false), { passive: true });
+  document.querySelector(".params-list")?.addEventListener("scroll", () => closeActiveDropdown(false), { passive: true });
+  document.querySelector("#cancel").onclick = () => window.openidea?.dialog?.close?.();
+
+  if (hasParams) {
+    document.querySelector(".param-value")?.focus();
+  } else {
+    document.querySelector("#submit")?.focus();
+  }
+
+  form.onsubmit = (event) => {
+    event.preventDefault();
+    closeActiveDropdown(false);
+    error.hidden = true;
+    setSubmitting(true);
+    const values = {};
+    for (const control of paramControls) {
+      values[control.name] = {
+        type: control.typeDropdown.value,
+        value: control.valueInput.value,
+      };
+    }
+    send({ op: "submit", config: configDropdown.value, params: values });
+  };
+}
+
+document.addEventListener("pointerdown", (event) => {
+  if (!activeDropdown) return;
+  if (
+    activeDropdown.trigger.contains(event.target) ||
+    activeDropdown.menu.contains(event.target)
+  ) {
+    return;
+  }
+  closeActiveDropdown(false);
+});
+
+window.addEventListener("resize", () => closeActiveDropdown(false));
+
+window.addEventListener("keydown", (event) => {
+  if (activeDropdown) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      closeActiveDropdown(true);
+      return;
+    }
+    if (event.key === "Tab") {
+      closeActiveDropdown(false);
+    }
+  }
+  if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+    const form = document.querySelector("#form");
+    if (form) {
+      event.preventDefault();
+      form.requestSubmit();
+    }
+  }
+});
+
+host?.onMessage?.((raw) => {
+  let message;
+  try { message = JSON.parse(raw); } catch { return; }
+  if (message.op === "init") render(message);
+  if (message.op === "error") {
+    const error = document.querySelector("#error");
+    if (error) {
+      error.textContent = message.message || "执行失败";
+      error.hidden = false;
+      error.scrollIntoView({ block: "nearest" });
+    }
+    setSubmitting(false);
+  }
+  if (message.op === "success") {
+    window.openidea?.dialog?.close?.();
+  }
+});
+
+send({ op: "ready" });

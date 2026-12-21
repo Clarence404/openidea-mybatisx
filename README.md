@@ -1,8 +1,9 @@
 # MyBatisX-R
-MyBatisX-R is the Rust/WebAssembly adaptation of MyBatisX for OpenIDEA. The locally
-installed IntelliJ MyBatisX 1.8.0 plugin is the behavior baseline for editor providers;
-the Web panel follows the OpenIDEA MyBatisCodeHelperPro layout. OpenIDEA interactions may
-differ.
+
+MyBatisX-R is a Rust/WebAssembly adaptation of MyBatisX for OpenIDEA. The locally installed
+IntelliJ MyBatisX 1.8.0 plugin is the behavior baseline for editor providers. The Web panel
+follows the OpenIDEA MyBatisCodeHelperPro layout, with the attribution recorded in `NOTICE`.
+Some OpenIDEA interactions differ from IntelliJ.
 
 ## Mapper XML class-name navigation
 
@@ -15,7 +16,7 @@ classes return no target.
 Verified in OpenIDEA after rebuilding: `resultType` in `AreaMapper.xml` jumps to the
 `ProvincePo.java` class declaration; the `selectProvince` statement id jumps to the Java method.
 
-## Other features
+## Editor features
 
 - Mapper interface ↔ XML navigation, gutter line markers, and statement-id jumps.
 - `#{param}` in XML jumps to the Java parameter or entity field; `column=` jumps to the
@@ -29,9 +30,11 @@ Verified in OpenIDEA after rebuilding: `resultType` in `AreaMapper.xml` jumps to
   SQL of `@Select`/`@Insert`/`@Update`/`@Delete` are injected as `sql` for highlighting.
 - Snippets (`snippets/mybatis-xml.json`): `select`, `insert`, `update`, `delete`,
   `resultMap`, `foreach`, `if` for XML.
-- Left-side MyBatisX-R Web panel with five tabs: Mapper navigation, code generation, SQL log,
-  dynamic SQL, and templates. The layout follows MyBatisCodeHelperPro for OpenIDEA;
-  attribution is recorded in `NOTICE`.
+
+## Web panel
+
+The left-side MyBatisX-R Web panel has five tabs.
+
 - Mapper navigation tab: left Mapper/method tree with an issues-only filter, and a right
   method/XML detail pane with parameter, return type, statement body, file paths and jump
   buttons.
@@ -47,12 +50,48 @@ Verified in OpenIDEA after rebuilding: `resultType` in `AreaMapper.xml` jumps to
 - Templates tab: six persisted templates (Entity, Mapper, XML, Service, Service Impl,
   Controller), variable reference, rendered preview and reset-to-default. Custom templates
   apply to newly created files.
-- Commands: statement/Mapper XML/@Param/CRUD/database code generation, SQL formatting, and a
-  Search Everywhere category.
-- `MyBatisX-R: 预览当前静态 SQL` accepts an optional JSON object argument, substitutes scalar
-  `#{}`/`${}` values and copies the result; unsupported OGNL and dynamic tags are rejected.
-- Plugin and `*Mapper.xml` file icons (`icons/`, light and dark variants). The plugin icon is
-  a bird mark traced from the approved artwork and kept under the 16 KiB icon limit.
+
+The panel stores settings and templates through the plugin storage capability. Database
+metadata is loaded only after a source, schema, or table is selected.
+
+## Mapper XML SQL runner
+
+Every `<select>` statement in a Mapper XML file receives a `run` gutter action. The hidden
+`MyBatisX-R: 运行当前 SQL` command provides the same flow when invoked with a statement id.
+
+1. Place the caret inside a `<select>` statement or click its gutter action.
+2. Choose one of the discovered non-production Spring/MyBatis configuration files in the
+   parameter dialog. The runner checks `application*` and `bootstrap*` files with `yml`,
+   `yaml`, `properties`, or `toml` extensions. Any path component containing `prod`, in any
+   letter case, is excluded.
+3. Fill the collected `#{...}` and dynamic-test parameters. The form supports text, number,
+   boolean, `NULL`, and JSON array values. `foreach` collection parameters are recognized as
+   arrays, while loop-local `item` and `index` names are not shown as external parameters.
+4. Confirm the run. The runner renders supported `if`, `choose`, `where`, `set`, `trim`,
+   `foreach`, and `include` nodes, creates or reuses a host data source, and opens a result
+   table. The result view shows columns, up to 100 rows, execution time, the active config,
+   and a copy-SQL action.
+
+The runner accepts common JDBC URLs for MySQL/MariaDB, PostgreSQL, Oracle, SQL Server,
+ClickHouse, and SQLite. Usernames and passwords are passed to the host's secure credential
+store. Credentials are not written to ordinary plugin settings or log messages.
+
+Only a single read-only `SELECT` or `WITH` query can run from this Mapper XML entry. `${...}`
+text interpolation, write and DDL keywords, multiple statements, executable SQL comments, and
+row-lock clauses such as `FOR UPDATE` are rejected before the host query API is called. SQL
+execution is always started by an explicit user action.
+
+## Commands and resources
+
+Commands include statement/Mapper XML/@Param/CRUD/database code generation, SQL formatting,
+clipboard SQL-log restoration, static SQL preview, Mapper/XML counterpart navigation, and an
+OpenIDEA Search Everywhere category. `MyBatisX-R: 预览当前静态 SQL` accepts an optional JSON
+object argument, substitutes scalar `#{}`/`${}` values, and copies the result. Unsupported
+OGNL and dynamic tags are rejected.
+
+XML snippets are defined in `snippets/mybatis-xml.json` for `select`, `insert`, `update`,
+`delete`, `resultMap`, `foreach`, and `if`. Plugin and `*Mapper.xml` file icons are provided
+in light and dark variants under `icons/`.
 
 ## Performance notes
 
@@ -64,24 +103,35 @@ byte-length preserving, so multi-byte comments never shift offsets.
 ## Build
 
 ```sh
-cargo test                  # unit tests
-openidea-plugin build .     # wasm32-wasip2 build to dist/
-openidea-plugin link .      # load into OpenIDEA for development
+cargo fmt --check
+cargo test
+cargo clippy --all-targets -- -D warnings
+openidea-plugin check .     # validate manifest and capabilities
+openidea-plugin build .     # compile wasm32-wasip2 into dist/
+openidea-plugin link .      # reload this folder in OpenIDEA for development
 ```
+
+`dist/` is generated by the build command and must not be committed. Before changing the
+manifest engine range, confirm that `openidea-plugin --version` reports plugin API 1.22.
 
 ## Capabilities
 
 - `project.read`, `editor.read`, `editor.write`, and `storage` are required to resolve
   Mapper/XML symbols, apply quick fixes and renames in the editor, and persist panel
   settings and templates.
-- `project.write` (optional, high risk) is used only after the user starts Mapper XML or
-  database code generation. It creates the selected generated files and never overwrites
-  existing non-entity files.
-- `database.schema` (optional) reads table and column metadata only for the source the user
-  selects in the Code Generation tab.
-- `database.query` (optional, high risk) is used only when the user clicks Execute SQL in
-  the SQL Log or Dynamic SQL tab. It runs against the selected connected data source; the
-  plugin never executes SQL automatically and never reads database credentials.
+- `project.write` (optional, high risk) is used when generating Mapper XML or database code
+  (creating missing files and merging existing entities without overwriting non-entity files),
+  and only to strip a leftover empty `data-source = []` entry in `.openidea/data-sources.toml`
+  when rebuilding a plugin data source fails with the host empty-array validation error.
+- `database.schema` (optional) reads table and column metadata for the source selected in the
+  Code Generation tab and resolves non-sensitive connected data source IDs for Mapper XML SQL
+  execution.
+- `database.query` (optional, high risk) is used only when the user clicks Execute SQL in the
+  SQL Log / Dynamic SQL tabs or runs a `<select>` statement from Mapper XML. The plugin never
+  executes SQL automatically; the Mapper XML runner is restricted to `SELECT` statements.
+- `database.sources` (optional) is used only when the user runs a `<select>` statement from
+  Mapper XML. It reads user-selected non-`prod` `application*`/`bootstrap*` project configs and
+  stores credentials in the host's secure credential storage rather than plain settings.
 - `run.output` (optional) is used only when the user exports restored or preview SQL to the
   Output panel.
 - `clipboard` and `clipboard.read` (optional) are used only by the explicit clipboard import
@@ -108,6 +158,9 @@ openidea-plugin link .      # load into OpenIDEA for development
   list and parameter controls render; a full render-button click was not captured by the
   automated UI run, so that end-to-end click remains unverified. Code generation needs
   `database.schema`; executing SQL from SQL log or dynamic SQL needs `database.query`.
+- The new Mapper XML `<select>` gutter action, parameter dialog, non-production config
+  discovery, and result dialog have unit coverage. A complete live click-through against a
+  connected database still needs verification in OpenIDEA.
 - No persistent constant-time class index; definitions resolve at query time.
 - Smart JPA generation is limited to method-name parsing, not the full upstream dialog; the
   host offers no multi-field dialog API for a closer port.

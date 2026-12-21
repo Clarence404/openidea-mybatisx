@@ -1,6 +1,7 @@
 //! 编辑器功能：定义跳转、补全、诊断、代码操作与行标记。
 use std::collections::BTreeSet;
 
+use openidea_plugin::language_features::{Document as LanguageDocument, GutterAction};
 use openidea_plugin::providers::{
     CodeAction, CompletionItem, CompletionKind, Document, LineMarker, Providers,
 };
@@ -561,6 +562,31 @@ fn xml_line_markers(doc: &Document) -> Vec<LineMarker> {
     out
 }
 
+/// 仅为可运行的 Mapper XML SELECT 语句提供行号槽动作。
+pub fn xml_gutter_actions(doc: &LanguageDocument) -> Vec<GutterAction> {
+    if doc.language != "xml" {
+        return Vec::new();
+    }
+    let Some(mapper) = parse_mapper(&doc.text) else {
+        return Vec::new();
+    };
+    mapper
+        .statements
+        .iter()
+        .filter(|statement| statement.tag.eq_ignore_ascii_case("select"))
+        .filter_map(|statement| {
+            let id = statement.attr_value("id")?;
+            Some(GutterAction {
+                line: line_of(&doc.text, statement.start),
+                icon: Some("run".into()),
+                tooltip: format!("运行 SQL：{id}"),
+                command: "run-sql-statement".into(),
+                argument: Some(id.to_owned()),
+            })
+        })
+        .collect()
+}
+
 /// XML 诊断：namespace 是否能对应到接口、语句是否有同名方法、占位符是否能解析。
 pub fn xml_diagnostics(doc: &Document) -> Vec<Diagnostic> {
     let Some(xml) = parse_mapper(&doc.text) else {
@@ -877,5 +903,27 @@ mod tests {
         let doc = mock.provider_document().unwrap();
         let found = xml_diagnostics(&doc);
         assert!(found.iter().any(|item| item.message.contains("missing")));
+    }
+
+    #[test]
+    fn xml_gutter_actions_only_attach_to_select_statements() {
+        let text = concat!(
+            "<mapper namespace=\"example.DemoMapper\">\n",
+            "  <select id=\"findUser\">SELECT 1</select>\n",
+            "  <insert id=\"insertUser\">INSERT INTO t VALUES (1)</insert>\n",
+            "  <update id=\"updateUser\">UPDATE t SET a = 1</update>\n",
+            "  <delete id=\"deleteUser\">DELETE FROM t</delete>\n",
+            "</mapper>"
+        );
+        let doc = LanguageDocument {
+            path: "/project/DemoMapper.xml".into(),
+            language: "xml".into(),
+            version: 1,
+            text: text.into(),
+        };
+        let actions = xml_gutter_actions(&doc);
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].argument.as_deref(), Some("findUser"));
+        assert_eq!(actions[0].command, "run-sql-statement");
     }
 }
