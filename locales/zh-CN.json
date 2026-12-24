@@ -1,4 +1,5 @@
 {
+  "MyBatis / MyBatis-Plus support for OpenIDEA: six-tab Web panel (Mapper navigation, code generation, SQL log restoration, dynamic SQL, MyBatis-Plus Wrapper to SQL, templates), plus Java/XML navigation, completion, inspections, statement generation and SQL execution.": "用于 OpenIDEA 的 MyBatis / MyBatis-Plus 插件：六标签 Web 面板（Mapper 导航、代码生成、SQL 日志还原、动态 SQL、MyBatis-Plus Wrapper 还原、模板），并提供 Java/XML 导航、补全、检查、语句生成与 SQL 执行。",
   "Generates Mapper XML, entities, services, controllers, and fills missing Mapper XML statements.": "生成 Mapper XML、实体、Service、Controller 等代码文件，并在 Mapper XML 中补齐缺失语句。",
   "Reads non-sensitive identities of connected data sources to resolve host connection IDs for Mapper SQL execution and table structures for code generation.": "读取已连接数据源的非敏感标识，通过连接前后差集解析 Mapper SQL 执行所需的宿主连接 ID，并读取表结构生成代码。",
   "Runs SQL only when the user clicks Run SQL in the SQL log, Dynamic SQL or Wrapper panel or on a Mapper XML SELECT statement (Mapper XML entry allows read-only SELECT/WITH only).": "仅在用户点击 SQL 日志、动态 SQL 或 Wrapper 面板的“执行 SQL”，以及 Mapper XML 的“运行 SQL”时，对用户选择的数据源执行 SQL（Mapper XML 入口按方言校验后仅限只读 SELECT/WITH 查询）。",
@@ -20,5 +21,7 @@
   "MyBatisX-R: Open Declaration": "MyBatisX-R: 打开声明",
   "MyBatisX-R: Wrap as CDATA": "MyBatisX-R: 包裹为 CDATA",
   "MyBatisX-R: Convert to lowerCamelCase & Copy": "MyBatisX-R: 转换为小驼峰并复制",
-  "MyBatisX-R: Convert to UpperCamelCase & Copy": "MyBatisX-R: 转换为大驼峰并复制"
+  "MyBatisX-R: Convert to UpperCamelCase & Copy": "MyBatisX-R: 转换为大驼峰并复制",
+  "Run MyBatis SQL": "运行 MyBatis SQL",
+  "MyBatis SQL Results": "MyBatis SQL 结果"
 }

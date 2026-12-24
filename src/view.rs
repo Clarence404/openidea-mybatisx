@@ -1,4 +1,5 @@
 //! MyBatisX-R Web 面板：JSON 快照和 RPC 桥接，页面资源位于 `web/`。
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::collections::{HashMap, HashSet};
 
@@ -43,7 +44,7 @@ impl Views for PanelView {
                 let payload = json!({
                     "op": "init",
                     "locale": host::locale(),
-                    "snapshot": build_snapshot(ctx),
+                    "snapshot": build_snapshot(ctx, false),
                 });
                 let _ = host::post_view_message(VIEW, &payload.to_string());
             }
@@ -69,7 +70,7 @@ pub fn refresh_panel(ctx: &Invocation) -> Result<(), Error> {
     let payload = json!({
         "op": "init",
         "locale": host::locale(),
-        "snapshot": build_snapshot(ctx),
+        "snapshot": build_snapshot(ctx, true),
     });
     host::reveal_view(VIEW)?;
     // 页面可能尚未 ready；此时 ready 消息会再取一次快照，不应让刷新命令失败。
@@ -79,7 +80,8 @@ pub fn refresh_panel(ctx: &Invocation) -> Result<(), Error> {
 
 fn handle_rpc(method: &str, params: &Value, ctx: &Invocation) -> Result<Value, Error> {
     match method {
-        "getSnapshot" | "refreshIndex" => Ok(build_snapshot(ctx)),
+        "getSnapshot" => Ok(build_snapshot(ctx, false)),
+        "refreshIndex" => Ok(build_snapshot(ctx, true)),
         "openPermissions" => {
             host::open_permissions()?;
             Ok(json!({"opened": true}))
@@ -339,19 +341,29 @@ fn wrapper_sources(params: &Value, ctx: &Invocation) -> Vec<(String, String)> {
     let Some(project) = ctx.project() else {
         return files;
     };
-    for path in project.find_files("**/*.java", 200).unwrap_or_default() {
+    // 用宿主文本搜索先筛出含 Wrapper 的文件，避免逐个读取项目里所有 Java。
+    let mut candidates: Vec<String> = Vec::new();
+    for needle in ["LambdaQueryWrapper", "QueryWrapper", "LambdaUpdateWrapper"] {
+        let query = openidea_plugin::TextQuery {
+            pattern: needle.into(),
+            regex: false,
+            case_sensitive: true,
+            whole_word: false,
+            include: vec!["*.java".into()],
+            exclude: vec![],
+        };
+        if let Ok(found) = project.search_text(&query, 200) {
+            candidates.extend(found.matches.into_iter().map(|m| m.location.path));
+        }
+    }
+    candidates.sort();
+    candidates.dedup();
+    for path in candidates.into_iter().take(80) {
         let Ok(text) = project.read_file(&path) else {
             continue;
         };
-        if text.contains("LambdaQueryWrapper")
-            || text.contains("QueryWrapper")
-            || text.contains("LambdaUpdateWrapper")
-            || text.contains("UpdateWrapper")
-        {
+        if text.contains("QueryWrapper") || text.contains("UpdateWrapper") {
             files.push((path, text));
-        }
-        if files.len() >= 40 {
-            break;
         }
     }
     files
@@ -490,11 +502,26 @@ fn sql_kind(sql: &str) -> &'static str {
     }
 }
 
-fn build_snapshot(ctx: &Invocation) -> Value {
+/// 面板快照缓存：按项目 generation 复用结果，避免每次打开面板都重扫全部 Mapper。
+///
+/// `refresh` 为真时忽略缓存重新扫描（用户点了「刷新索引」）。
+fn build_snapshot(ctx: &Invocation, refresh: bool) -> Value {
     let Some(project) = ctx.project() else {
         return empty_snapshot();
     };
     let root = project.root().unwrap_or_default();
+    let generation = project.generation().unwrap_or(0);
+    if !refresh
+        && let Some(cached) = SNAPSHOT_CACHE
+            .with(|cache| cache.borrow().clone())
+            .as_ref()
+            .filter(|(cached_root, cached_generation, _)| {
+                cached_root == &root && *cached_generation == generation
+            })
+            .map(|(_, _, snapshot)| snapshot.clone())
+    {
+        return cached;
+    }
     let mappers = scan_mappers(&project, 500);
     let mut frameworks = BTreeSet::new();
     let mut mappers_json = Vec::new();
@@ -686,7 +713,7 @@ fn build_snapshot(ctx: &Invocation) -> Value {
         .first()
         .map(|source| dialect_of(&source.driver))
         .unwrap_or("mysql");
-    json!({
+    let snapshot = json!({
         "root": root,
         "detectedFrameworks": frameworks.into_iter().collect::<Vec<_>>(),
         "connectedSources": sources,
@@ -698,7 +725,15 @@ fn build_snapshot(ctx: &Invocation) -> Value {
         "templates": [],
         "defaultFramework": "auto",
         "defaultDialect": default_dialect,
-    })
+    });
+    SNAPSHOT_CACHE.with(|cache| {
+        *cache.borrow_mut() = Some((root.clone(), generation, snapshot.clone()));
+    });
+    snapshot
+}
+
+thread_local! {
+    static SNAPSHOT_CACHE: RefCell<Option<(String, u64, Value)>> = const { RefCell::new(None) };
 }
 
 fn empty_snapshot() -> Value {
@@ -937,5 +972,26 @@ public class UserQueryService {
         let errors = result["errors"].as_array().unwrap();
         assert_eq!(errors.len(), 1);
         assert!(errors[0].as_str().unwrap().contains("第 2 条"));
+    }
+
+    #[test]
+    fn snapshot_lists_mapper_statements_and_is_stable() {
+        let mock = MockHost::install();
+        mock.add_file(
+            "src/main/java/example/UserMapper.java",
+            "package example; @Mapper interface UserMapper { void find(); }",
+        );
+        mock.add_file(
+            "src/main/resources/mapper/UserMapper.xml",
+            "<mapper namespace=\"example.UserMapper\"><select id=\"find\">select 1</select></mapper>",
+        );
+        let ctx = mock.invocation();
+        let snapshot = build_snapshot(&ctx, false);
+        assert_eq!(snapshot["mappers"].as_array().unwrap().len(), 1);
+        assert_eq!(snapshot["xmlMappers"][0]["statements"][0]["id"], "find");
+        let again = build_snapshot(&ctx, false);
+        assert_eq!(snapshot, again, "同一 generation 应复用缓存结果");
+        let refreshed = build_snapshot(&ctx, true);
+        assert_eq!(refreshed["mappers"].as_array().unwrap().len(), 1);
     }
 }

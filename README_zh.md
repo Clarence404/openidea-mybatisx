@@ -106,7 +106,7 @@ Oracle q-quote。参数按方言安全转义（MySQL/ClickHouse 使用 `\\` 和 
 命令包括语句生成、Mapper XML 生成、`@Param` 生成、CRUD 生成、数据库代码生成、SQL
 格式化、剪贴板 SQL 日志还原、静态 SQL 预览、Mapper/XML 对应文件跳转、包裹为 CDATA、
 转换为小驼峰/大驼峰并复制，以及 OpenIDEA Search Everywhere 分类。命令标题与权限说明
-通过 `locales/zh-CN.json`、`locales/en.json` 提供中英文翻译。
+使用英文源文，中文翻译由 `locales/zh-CN.json` 提供。
 
 `MyBatisX-R: 预览当前静态 SQL` 接受可选的 JSON 对象参数，替换标量 `#{}` 和 `${}` 值，
 然后复制结果。不支持 OGNL 和动态标签。
@@ -154,6 +154,11 @@ openidea-plugin link .      # 在 OpenIDEA 中重新加载当前目录进行开�
 - `clipboard` 和 `clipboard.read` 仅用于用户主动执行的剪贴板导入和复制操作。插件不会在
   后台轮询剪贴板内容。
 
+## 更新日志
+
+`CHANGELOG.md` 记录每个版本的变化，插件设置页的「新功能」会展示它（中英双份，
+中文见 `CHANGELOG.zh-CN.md`）。
+
 ## 已知差距
 
 - OpenIDEA 会先将 Java 方法声明上的 Go to Definition 解析为 Find Usages，插件无法优先
@@ -168,7 +173,7 @@ openidea-plugin link .      # 在 OpenIDEA 中重新加载当前目录进行开�
 - 重命名编辑已通过测试验证 Java 到 XML 和 XML 到 Java 两个方向。IDE 会显示内联重命名
   提示。通过 IDE 对话框实际应用重命名，以及新 XML 代码片段尚未确认，因为测试窗口中的
   对话框和临时文件自动化没有生效。
-- 六标签 Web 面板已在 OpenIDEA 中重新构建并加载（0.5.0）。Mapper 树和详情、代码生成
+- 六标签 Web 面板已在 OpenIDEA 中重新构建并加载（0.5.1）。Mapper 树和详情、代码生成
   空状态、模板预览已现场验证。动态 SQL 列表和参数控件可以渲染，自动化 UI 没有捕获完整的
   渲染按钮点击，因此端到端点击仍未验证。新增的 Wrapper 标签页已通过 MockHost 集成测试
   覆盖 RPC 全链路（`wrapperChains` / `renderWrapper`，含开关、实体列名映射与参数来源），

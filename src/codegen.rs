@@ -881,4 +881,59 @@ mod tests {
             "<mapper namespace=\"example.DemoMapper\"></mapper>"
         );
     }
+
+    #[test]
+    fn generate_statement_edits_appends_into_existing_xml() {
+        let mock = MockHost::install();
+        mock.add_file(
+            "src/main/resources/mapper/DemoMapper.xml",
+            "<mapper namespace=\"example.DemoMapper\">\n</mapper>",
+        );
+        let project = mock.invocation().project().unwrap();
+        let java = parse_java(
+            "package example; @Mapper interface DemoMapper { int deleteById(Long id); }",
+        )
+        .unwrap();
+        let method = &java.methods[0];
+        let (path, edits) = generate_statement_edits(
+            &project,
+            "src/main/java/example/DemoMapper.java",
+            &java,
+            method,
+        )
+        .unwrap()
+        .expect("应返回编辑或新建文件");
+        assert!(path.ends_with("DemoMapper.xml"));
+        let edits = edits.expect("已有 XML 时应返回插入编辑而不是重写文件");
+        assert_eq!(edits.len(), 1);
+        assert!(
+            edits[0].text.contains("<delete id=\"deleteById\""),
+            "{}",
+            edits[0].text
+        );
+        assert!(edits[0].text.contains("DELETE FROM"));
+    }
+
+    #[test]
+    fn generate_statement_edits_creates_missing_xml() {
+        let mock = MockHost::install();
+        let project = mock.invocation().project().unwrap();
+        let java = parse_java(
+            "package example; @Mapper interface OrderMapper { Order selectById(Long id); }",
+        )
+        .unwrap();
+        let method = &java.methods[0];
+        let (path, edits) = generate_statement_edits(
+            &project,
+            "src/main/java/example/OrderMapper.java",
+            &java,
+            method,
+        )
+        .unwrap()
+        .expect("应创建 XML");
+        assert!(edits.is_none(), "新建 XML 时内容已写入，不应返回编辑");
+        let text = project.read_file(&path).unwrap();
+        assert!(text.contains("namespace=\"example.OrderMapper\""));
+        assert!(text.contains("id=\"selectById\""));
+    }
 }

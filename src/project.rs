@@ -1,4 +1,7 @@
 //! 项目级 MyBatis 关联：Mapper 接口与 XML 的互相查找、实体属性解析。
+use std::collections::BTreeSet;
+use std::sync::{Mutex, OnceLock};
+
 use openidea_plugin::{ConnectedDataSource, Location, Project, TextQuery};
 
 use crate::java::{JavaType, Method, Param, parse_java};
@@ -268,6 +271,45 @@ pub fn scan_mappers(project: &Project, limit: u32) -> Vec<MapperFile> {
     out
 }
 
+/// 项目里的 Java 类名（按文件名的简单类名去重），用于 `resultType` 等补全。
+///
+/// 结果按项目 generation 缓存：补全在编辑路径上，不能每次都遍历全部 Java 文件。
+pub fn project_class_names(project: &Project) -> Vec<String> {
+    /// 项目根路径 + generation + 类名列表；路径必须参与键，不同项目的 generation 会重复。
+    type ClassNameCache = Mutex<Option<(String, u64, Vec<String>)>>;
+    static CACHE: OnceLock<ClassNameCache> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    let generation = project.generation().unwrap_or(0);
+    let root = project.root().unwrap_or_default();
+    if let Ok(guard) = cache.lock()
+        && let Some((cached_root, cached_generation, names)) = guard.as_ref()
+        && cached_root == &root
+        && *cached_generation == generation
+    {
+        return names.clone();
+    }
+    let mut names = BTreeSet::new();
+    if let Ok(paths) = project.find_files("**/*.java", 400) {
+        for path in paths {
+            let Some(name) = path
+                .rsplit('/')
+                .next()
+                .and_then(|f| f.strip_suffix(".java"))
+            else {
+                continue;
+            };
+            if !name.is_empty() {
+                names.insert(name.to_owned());
+            }
+        }
+    }
+    let names: Vec<String> = names.into_iter().collect();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((root, generation, names.clone()));
+    }
+    names
+}
+
 /// 解析 `#{...}` / `${...}` 表达式指向的 Java 字段。
 pub fn resolve_property(
     project: &Project,
@@ -385,33 +427,6 @@ pub fn id_field(entity: &JavaType) -> Option<&crate::java::Field> {
         .find(|f| f.annotation("TableId").is_some())
         .or_else(|| entity.fields.iter().find(|f| f.name == "id"))
         .or_else(|| entity.fields.first())
-}
-
-/// 项目里是否像 MyBatis 项目（用于视图空状态）。
-#[allow(dead_code)]
-pub fn looks_like_mybatis(project: &Project) -> bool {
-    if project.exists("pom.xml").unwrap_or(false) || project.exists("build.gradle").unwrap_or(false)
-    {
-        let query = TextQuery {
-            pattern: "org.mybatis".into(),
-            regex: false,
-            case_sensitive: false,
-            whole_word: false,
-            include: vec!["pom.xml".into(), "build.gradle*".into()],
-            exclude: vec![],
-        };
-        if project
-            .search_text(&query, 1)
-            .map(|r| !r.matches.is_empty())
-            .unwrap_or(false)
-        {
-            return true;
-        }
-    }
-    !project
-        .find_files("**/*Mapper.java", 1)
-        .unwrap_or_default()
-        .is_empty()
 }
 
 #[cfg(test)]

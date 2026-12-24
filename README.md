@@ -33,7 +33,7 @@ Verified in OpenIDEA after rebuilding: `resultType` in `AreaMapper.xml` jumps to
 
 ## Web panel
 
-The left-side MyBatisX-R Web panel has five tabs.
+The left-side MyBatisX-R Web panel has six tabs.
 
 - Mapper navigation tab: left Mapper/method tree with an issues-only filter, and a right
   method/XML detail pane with parameter, return type, statement body, file paths and jump
@@ -47,6 +47,12 @@ The left-side MyBatisX-R Web panel has five tabs.
 - Dynamic SQL tab: statement selection, JSON parameters, local evaluation of
   `if`/`choose`/`where`/`set`/`trim`/`foreach`/`include`, SQL copy, Output export and optional
   execution against a connected source.
+- Wrapper SQL tab: statically parses Java `LambdaQueryWrapper`, `QueryWrapper`,
+  `LambdaUpdateWrapper` and `UpdateWrapper` chains into `SELECT`/`UPDATE`/`DELETE` previews,
+  turns `if` guards and boolean-first overloads into toggles, maps `@TableName`/`@TableField`
+  to tables and columns, lists the source expression of every `?`, and reports unsupported
+  methods instead of dropping them. No database is used for rendering; running is offered for
+  `SELECT` only.
 - Templates tab: six persisted templates (Entity, Mapper, XML, Service, Service Impl,
   Controller), variable reference, rendered preview and reset-to-default. Custom templates
   apply to newly created files.
@@ -151,6 +157,11 @@ manifest engine range, confirm that `openidea-plugin --version` reports plugin A
 - `clipboard` and `clipboard.read` (optional) are used only by the explicit clipboard import
   and copy actions; the plugin does not poll clipboard contents in the background.
 
+## Changelog
+
+`CHANGELOG.md` lists the release notes; the plugin settings page shows them under
+"What's New" (with a Chinese translation in `CHANGELOG.zh-CN.md`).
+
 ## Known gaps
 
 - OpenIDEA resolves Go to Definition on a Java method declaration as Find Usages before
@@ -167,7 +178,7 @@ manifest engine range, confirm that `openidea-plugin --version` reports plugin A
   XML→Java); the IDE shows the inline rename prompt. Applying a rename through the IDE
   dialog and the new XML snippets were not confirmed, because the dialog and scratch-file
   automation did not take effect in the test window.
-- The six-tab Web panel is rebuilt and reloaded in OpenIDEA (0.5.0). Mapper tree/detail,
+- The six-tab Web panel is rebuilt and reloaded in OpenIDEA (0.5.1). Mapper tree/detail,
   CodeGen empty-state handling and Template preview were verified live. The Dynamic SQL
   list and parameter controls render; a full render-button click was not captured by the
   automated UI run, so that end-to-end click remains unverified. The new Wrapper tab is

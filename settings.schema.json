@@ -47,13 +47,6 @@
       "title": "逻辑删除字段",
       "description": "生成实体时识别为 @TableLogic 的列名，留空表示不生成。",
       "default": "deleted"
-    },
-    "jpaStyle": {
-      "type": "string",
-      "title": "方法名生成风格",
-      "enum": ["mybatis-plus", "jpa"],
-      "description": "生成 SQL 时优先识别的方法名前缀风格。",
-      "default": "mybatis-plus"
     }
   }
 }
