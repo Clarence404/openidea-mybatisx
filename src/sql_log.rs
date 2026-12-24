@@ -1,4 +1,6 @@
-//! 将 MyBatis JDBC 日志还原为可阅读的 SQL；不执行查询。
+//! 将 MyBatis 系列 JDBC 日志还原为可阅读的 SQL；不执行查询。
+use std::collections::BTreeMap;
+
 use openidea_plugin::{Error, host};
 
 #[derive(Clone, Debug)]
@@ -6,6 +8,15 @@ pub struct ParsedStatement {
     pub preparing: String,
     pub parameters: String,
     pub executable_sql: String,
+    /// 识别出的日志格式（mybatis / hibernate / p6spy / log4jdbc / druid）。
+    pub format: &'static str,
+}
+
+/// 批量解析结果：单条失败不会中断整批还原，错误按条目给出。
+#[derive(Clone, Debug, Default)]
+pub struct ParseOutcome {
+    pub entries: Vec<ParsedStatement>,
+    pub errors: Vec<String>,
 }
 
 pub fn convert_clipboard() -> Result<String, Error> {
@@ -31,74 +42,416 @@ pub fn convert_clipboard() -> Result<String, Error> {
 }
 
 pub fn convert(log: &str) -> Result<String, Error> {
-    let entries = parse_entries(log)?;
-    Ok(entries
+    let outcome = parse_entries_detailed(log)?;
+    if let Some(error) = outcome.errors.first() {
+        return Err(Error::Invalid(error.clone()));
+    }
+    Ok(outcome
+        .entries
         .into_iter()
         .map(|entry| entry.executable_sql)
         .collect::<Vec<_>>()
         .join(";\n"))
 }
 
-/// 保留每条 Preparing/Parameters 的原始内容，供面板逐条展示和复制。
+/// 简单调用入口：遇到错误条目时直接失败并返回首条错误。
+#[allow(dead_code)]
 pub fn parse_entries(log: &str) -> Result<Vec<ParsedStatement>, Error> {
-    let mut entries = Vec::new();
-    let mut pending: Option<(String, Option<String>)> = None;
-    for line in log.lines() {
-        if let Some((_, sql)) = line.split_once("Preparing:") {
-            if let Some((previous, parameters)) = pending.take() {
-                entries.push(finish_entry(previous, parameters)?);
-            }
-            pending = Some((sql.trim().to_owned(), None));
-        } else if let Some((_, values)) = line.split_once("Parameters:")
-            && let Some((_, parameters)) = pending.as_mut()
-        {
-            *parameters = Some(values.trim().to_owned());
-        }
+    let outcome = parse_entries_detailed(log)?;
+    if let Some(error) = outcome.errors.first() {
+        return Err(Error::Invalid(error.clone()));
     }
-    if let Some((sql, parameters)) = pending {
-        entries.push(finish_entry(sql, parameters)?);
-    }
-    if entries.is_empty() {
-        return Err(Error::Invalid("没有找到 Preparing/Parameters 日志".into()));
-    }
-    Ok(entries)
+    Ok(outcome.entries)
 }
 
-fn finish_entry(preparing: String, parameters: Option<String>) -> Result<ParsedStatement, Error> {
-    let executable_sql = match parameters.as_deref() {
-        Some(values) => render(&preparing, values)?,
-        None if has_placeholder(&preparing) => {
-            return Err(Error::Invalid(
-                "缺少 Parameters 日志，无法安全还原占位符".into(),
-            ));
+#[derive(Clone, Debug)]
+enum ParamInput {
+    /// MyBatis 风格的 `value(Type), value(Type)` 文本。
+    MyBatis(String),
+    /// Hibernate binding 日志逐条收集到的（原始值, 类型）。
+    Typed(Vec<(String, String)>),
+    /// p6spy / Druid 直接打印的 SQL 字面量列表。
+    Literals(String),
+}
+
+#[derive(Clone, Debug)]
+struct Pending {
+    sql: String,
+    params: Option<ParamInput>,
+    bindings: BTreeMap<usize, (String, String)>,
+    format: &'static str,
+    saw_binding: bool,
+}
+
+impl Pending {
+    fn new(sql: String, format: &'static str) -> Self {
+        Self {
+            sql,
+            params: None,
+            bindings: BTreeMap::new(),
+            format,
+            saw_binding: false,
         }
-        None => preparing.clone(),
+    }
+}
+
+/// 解析日志中的全部语句；失败条目记录在第 N 条错误里而不影响其他条目。
+pub fn parse_entries_detailed(log: &str) -> Result<ParseOutcome, Error> {
+    let mut outcome = ParseOutcome::default();
+    let mut pending: Option<Pending> = None;
+    for line in log.lines() {
+        let raw_line = line;
+        let lower = line.to_ascii_lowercase();
+        if let Some((_, rest)) = line.split_once("Preparing:") {
+            finish(&mut pending, &mut outcome);
+            pending = Some(Pending::new(rest.trim().to_owned(), "mybatis"));
+            continue;
+        }
+        if let Some((_, rest)) = line.split_once("Parameters:") {
+            if let Some(pending) = pending.as_mut() {
+                pending.params = Some(ParamInput::MyBatis(rest.trim().to_owned()));
+            }
+            continue;
+        }
+        // Hibernate 5/6：`Hibernate: select ... ?` 加若干 binding parameter 行。
+        if let Some((_, rest)) = line.split_once("Hibernate:") {
+            finish(&mut pending, &mut outcome);
+            pending = Some(Pending::new(rest.trim().to_owned(), "hibernate"));
+            continue;
+        }
+        if lower.contains("binding parameter") {
+            if let Some(pending) = pending.as_mut()
+                && let Some((index, value, kind)) = parse_binding(raw_line)
+            {
+                pending.bindings.insert(index, (value, kind));
+                pending.saw_binding = true;
+            }
+            continue;
+        }
+        // Druid：`{...} executed sql : select ...` + `{...} parameters : [...]`。
+        if let Some(pos) = lower.find("executed sql")
+            && let Some(colon) = line[pos..].find(':')
+        {
+            finish(&mut pending, &mut outcome);
+            let rest = line[pos + colon + 1..].trim();
+            pending = Some(Pending::new(rest.to_owned(), "druid"));
+            continue;
+        }
+        if let Some(pos) = lower
+            .find("parameters :")
+            .or_else(|| lower.find("parameters:"))
+            .filter(|_| !lower.contains("binding parameter"))
+        {
+            if let Some(pending) = pending.as_mut()
+                && pending.format == "druid"
+            {
+                let rest = line[pos..]
+                    .split_once(':')
+                    .map(|(_, rest)| rest.trim())
+                    .unwrap_or("");
+                pending.params = Some(ParamInput::Literals(rest.to_owned()));
+            }
+            continue;
+        }
+        // log4jdbc：`... | SQL: select ...`。
+        if let Some(pos) = lower.find("sql:")
+            && !lower.contains("statement")
+            && !lower.contains("preparing")
+            && !lower.contains("executed sql")
+        {
+            let rest = line[pos + 4..].trim();
+            if rest
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_alphabetic())
+            {
+                finish(&mut pending, &mut outcome);
+                pending = Some(Pending::new(rest.to_owned(), "log4jdbc"));
+                continue;
+            }
+        }
+        // p6spy：`... | statement | connection N | url ... | SELECT ... | params: ...`。
+        if let Some(rest) = p6spy_statement(line) {
+            finish(&mut pending, &mut outcome);
+            let (sql_part, params) = split_p6spy_params(&rest);
+            let sql = sql_part
+                .rsplit('|')
+                .map(str::trim)
+                .rfind(|part| {
+                    !part.is_empty() && !part.starts_with("connection ") && !part.contains("url ")
+                })
+                .unwrap_or("")
+                .to_owned();
+            if !sql.is_empty() {
+                let mut entry = Pending::new(sql, "p6spy");
+                if let Some(params) = params {
+                    entry.params = Some(ParamInput::Literals(params));
+                }
+                pending = Some(entry);
+            }
+            continue;
+        }
+        // log4jdbc 的 `Parameters:` 后的裸参数行：`value(Type), ...` 已在上面 Parameters 分支处理。
+    }
+    finish(&mut pending, &mut outcome);
+    if outcome.entries.is_empty() && outcome.errors.is_empty() {
+        return Err(Error::Invalid(
+            "没有找到 Preparing/Parameters、Hibernate、p6spy 或 log4jdbc 日志".into(),
+        ));
+    }
+    Ok(outcome)
+}
+
+fn finish(pending: &mut Option<Pending>, outcome: &mut ParseOutcome) {
+    let Some(entry) = pending.take() else {
+        return;
+    };
+    let index = outcome.entries.len() + outcome.errors.len() + 1;
+    let params = if entry.saw_binding {
+        Some(ParamInput::Typed(
+            entry.bindings.into_values().collect::<Vec<_>>(),
+        ))
+    } else {
+        entry.params
+    };
+    match finish_entry(entry.sql.clone(), params, entry.format) {
+        Ok(parsed) => outcome.entries.push(parsed),
+        Err(error) => outcome.errors.push(format!(
+            "第 {index} 条 SQL 还原失败：{error}（{}）",
+            abbreviate(&entry.sql, 80)
+        )),
+    }
+}
+
+fn abbreviate(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        text.to_owned()
+    } else {
+        let mut out: String = text.chars().take(limit).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// 解析 Hibernate binding 行，兼容 5.x 与 6.3 两种格式。
+/// 5.x：`binding parameter [1] as [VARCHAR] - [foo]`
+/// 6.3：`binding parameter (1:VARCHAR) <-[foo]`
+fn parse_binding(line: &str) -> Option<(usize, String, String)> {
+    let pos = line.find("binding parameter")?;
+    let rest = line[pos + "binding parameter".len()..].trim_start();
+    let mut chars = rest.chars();
+    let open = chars.next()?;
+    let close = match open {
+        '[' => ']',
+        '(' => ')',
+        _ => return None,
+    };
+    let first_end = rest.find(close)?;
+    let first = &rest[1..first_end];
+    let (index_part, kind_part) = if open == '(' {
+        let (index, kind) = first.split_once(':')?;
+        (index.trim(), kind.trim())
+    } else {
+        let index = first.trim();
+        let after = rest[first_end + 1..].trim_start();
+        let kind = after
+            .strip_prefix("as ")?
+            .split_once('[')
+            .map(|(_, rest)| rest.split_once(']').map(|(kind, _)| kind))
+            .and_then(|inner| inner)
+            .unwrap_or("");
+        (index, kind)
+    };
+    let index: usize = index_part.parse().ok()?;
+    let value_start = rest.rfind('[')?;
+    let value_end = rest.rfind(']')?;
+    if value_end <= value_start {
+        return None;
+    }
+    let value = rest[value_start + 1..value_end].to_owned();
+    Some((index, value, kind_part.to_owned()))
+}
+
+fn p6spy_statement(line: &str) -> Option<String> {
+    if !line.contains('|') {
+        return None;
+    }
+    let segments: Vec<&str> = line.split('|').collect();
+    let mut statement_at = None;
+    for (index, segment) in segments.iter().enumerate() {
+        let trimmed = segment.trim();
+        // p6spy 3 的 segment 要么是 `statement`，要么带前缀 `took 1ms | statement`。
+        if trimmed.eq_ignore_ascii_case("statement")
+            || trimmed.eq_ignore_ascii_case(" sql")
+            || trimmed.ends_with(" statement")
+        {
+            statement_at = Some(index);
+        }
+    }
+    let index = statement_at?;
+    let rest = segments[index + 1..].join("|");
+    let rest = rest.trim();
+    (!rest.is_empty()).then(|| rest.to_owned())
+}
+
+fn split_p6spy_params(rest: &str) -> (String, Option<String>) {
+    if let Some((sql, params)) = rest.rsplit_once("| params:") {
+        (sql.trim().to_owned(), Some(params.trim().to_owned()))
+    } else if let Some((sql, params)) = rest.split_once("params:") {
+        (sql.trim().to_owned(), Some(params.trim().to_owned()))
+    } else {
+        (rest.trim().to_owned(), None)
+    }
+}
+
+fn finish_entry(
+    preparing: String,
+    params: Option<ParamInput>,
+    format: &'static str,
+) -> Result<ParsedStatement, Error> {
+    let (executable_sql, parameter_text) = match params {
+        Some(params) => {
+            let display = match &params {
+                ParamInput::MyBatis(text) | ParamInput::Literals(text) => text.clone(),
+                ParamInput::Typed(pairs) => pairs
+                    .iter()
+                    .map(|(value, kind)| format!("{value}({kind})"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            };
+            (render(&preparing, &params)?, display)
+        }
+        None if has_placeholder(&preparing) => {
+            return Err(Error::Invalid(format!(
+                "SQL 含占位符但缺少参数日志（{} 个占位符）",
+                placeholder_positions(&preparing).len()
+            )));
+        }
+        None => (preparing.clone(), String::new()),
     };
     Ok(ParsedStatement {
         preparing,
-        parameters: parameters.unwrap_or_default(),
+        parameters: parameter_text,
         executable_sql,
+        format,
     })
 }
 
-fn render(sql: &str, values: &str) -> Result<String, Error> {
-    let params = split_params(values)?;
+fn render(sql: &str, params: &ParamInput) -> Result<String, Error> {
     let positions = placeholder_positions(sql);
-    if params.len() < positions.len() {
-        return Err(Error::Invalid("日志参数少于 SQL 占位符".into()));
-    }
-    if params.len() > positions.len() {
-        return Err(Error::Invalid("日志参数多于 SQL 占位符".into()));
+    let values: Vec<String> = match params {
+        ParamInput::MyBatis(text) => {
+            let params = split_params(text)?;
+            params
+                .iter()
+                .enumerate()
+                .map(|(index, param)| {
+                    format_param(param)
+                        .map_err(|error| Error::Invalid(format!("第 {} 个参数{error}", index + 1)))
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        }
+        ParamInput::Typed(pairs) => pairs
+            .iter()
+            .enumerate()
+            .map(|(index, (raw, kind))| {
+                format_typed(raw, kind)
+                    .map_err(|error| Error::Invalid(format!("第 {} 个参数{error}", index + 1)))
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+        ParamInput::Literals(text) => split_literals(text)?
+            .into_iter()
+            .map(validate_literal)
+            .collect::<Result<Vec<_>, _>>()?,
+    };
+    if values.len() != positions.len() {
+        return Err(Error::Invalid(format!(
+            "参数数量不匹配：SQL 有 {} 个占位符，日志有 {} 个参数",
+            positions.len(),
+            values.len()
+        )));
     }
     let mut out = String::new();
     let mut last = 0;
-    for (position, param) in positions.iter().zip(params.iter()) {
+    for (position, value) in positions.iter().zip(values.iter()) {
         out.push_str(&sql[last..*position]);
-        out.push_str(&format_param(param)?);
+        out.push_str(value);
         last = *position + 1;
     }
     out.push_str(&sql[last..]);
     Ok(out)
+}
+
+/// p6spy / Druid 的字面量列表：`[1, 'x', null]` 或 `1, 'x', null`。
+fn split_literals(text: &str) -> Result<Vec<String>, Error> {
+    let text = text.trim();
+    let text = text
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(text)
+        .trim();
+    if text.is_empty() || text.eq_ignore_ascii_case("null") && text.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(expected) => {
+                current.push(ch);
+                if ch == expected {
+                    if chars.peek() == Some(&expected) {
+                        current.push(chars.next().unwrap());
+                    } else {
+                        quote = None;
+                    }
+                }
+            }
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    current.push(ch);
+                }
+                ',' => {
+                    out.push(current.trim().to_owned());
+                    current.clear();
+                }
+                _ => current.push(ch),
+            },
+        }
+    }
+    if !current.trim().is_empty() {
+        out.push(current.trim().to_owned());
+    }
+    Ok(out)
+}
+
+/// 校验并规范化 SQL 字面量，拒绝无法确定的表达式避免拼出错误 SQL。
+fn validate_literal(value: String) -> Result<String, Error> {
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("null") {
+        return Ok("NULL".into());
+    }
+    if trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("false") {
+        return Ok(trimmed.to_ascii_uppercase());
+    }
+    if trimmed
+        .chars()
+        .all(|ch| ch.is_ascii_digit() || matches!(ch, '-' | '+' | '.' | 'e' | 'E'))
+        && trimmed.chars().any(|ch| ch.is_ascii_digit())
+    {
+        return Ok(trimmed.to_owned());
+    }
+    if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+        return Ok(trimmed.to_owned());
+    }
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = trimmed[1..trimmed.len() - 1].replace('\'', "''");
+        return Ok(format!("'{inner}'"));
+    }
+    Err(Error::Invalid(format!("无法识别的参数值：{trimmed}")))
 }
 
 fn has_placeholder(sql: &str) -> bool {
@@ -265,29 +618,74 @@ fn format_param(value: &str) -> Result<String, Error> {
         .rsplit_once('(')
         .and_then(|(raw, kind)| kind.strip_suffix(')').map(|kind| (raw.trim(), kind.trim())))
         .ok_or_else(|| Error::Invalid(format!("无法解析参数类型：{value}")))?;
+    format_typed(raw, kind)
+}
+
+/// 按参数类型生成 SQL 字面量；不支持的类型直接报错而不是静默拼错。
+pub fn format_typed(raw: &str, kind: &str) -> Result<String, Error> {
+    let raw = raw.trim();
+    let kind = kind.trim();
     if raw.eq_ignore_ascii_case("null") {
         return Ok("NULL".into());
     }
     if kind.ends_with("[]") || matches!(kind, "Blob" | "Clob" | "NClob" | "byte[]") {
-        return Err(Error::Invalid(format!("暂不支持二进制参数：{value}")));
+        return Err(Error::Invalid(format!(
+            "（{kind}）为二进制/大文本参数，暂不支持还原"
+        )));
     }
-    if kind == "Boolean" {
+    let simple = kind.rsplit('.').next().unwrap_or(kind);
+    if simple == "Boolean" || simple == "boolean" {
         return match raw {
-            "true" => Ok("TRUE".into()),
-            "false" => Ok("FALSE".into()),
-            _ => Err(Error::Invalid(format!("无效布尔参数：{value}"))),
+            "true" | "false" => Ok(raw.to_ascii_uppercase()),
+            _ => Err(Error::Invalid(format!("无效布尔参数：{raw}"))),
         };
     }
     if matches!(
-        kind,
-        "Integer" | "Long" | "Short" | "Byte" | "Double" | "Float" | "BigDecimal" | "BigInteger"
+        simple,
+        "Integer"
+            | "int"
+            | "Long"
+            | "long"
+            | "Short"
+            | "short"
+            | "Byte"
+            | "byte"
+            | "Double"
+            | "double"
+            | "Float"
+            | "float"
+            | "BigDecimal"
+            | "BigInteger"
+            | "Number"
+            | "BIGINT"
+            | "INTEGER"
+            | "INT"
+            | "SMALLINT"
+            | "TINYINT"
+            | "DECIMAL"
+            | "NUMERIC"
+            | "DOUBLE"
+            | "FLOAT"
+            | "REAL"
     ) {
-        if raw.parse::<f64>().is_err() || !raw.chars().any(|ch| ch.is_ascii_digit()) {
-            return Err(Error::Invalid(format!("无效数值参数：{value}")));
+        let numeric = raw
+            .chars()
+            .all(|ch| ch.is_ascii_digit() || matches!(ch, '-' | '+' | '.' | 'e' | 'E'));
+        if !numeric || !raw.chars().any(|ch| ch.is_ascii_digit()) {
+            return Err(Error::Invalid(format!("无效数值参数：{raw}")));
         }
         return Ok(raw.to_owned());
     }
-    Ok(format!("'{}'", raw.replace('\'', "''")))
+    let value = if matches!(simple, "LocalDateTime" | "OffsetDateTime" | "ZonedDateTime")
+        && raw.len() >= 16
+        && raw.as_bytes().get(10) == Some(&b'T')
+    {
+        // MyBatis 常把 LocalDateTime 打成 ISO 格式，SQL 里用空格分隔日期与时间。
+        raw.replacen('T', " ", 1)
+    } else {
+        raw.to_owned()
+    };
+    Ok(format!("'{}'", value.replace('\'', "''")))
 }
 
 /// 忽略表按 FROM/JOIN/UPDATE/INTO 后的主表名匹配，避免只在整条 SQL 里做模糊包含。
@@ -386,4 +784,80 @@ fn take_table_token(word: &str, want_table: &mut bool, ignored: &[String]) -> bo
     *want_table = false;
     let table = token.rsplit('.').next().unwrap_or(&token);
     ignored.iter().any(|name| name == &token || name == table)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restores_mybatis_batch_and_isolates_bad_entry() {
+        let log = concat!(
+            "==>  Preparing: SELECT * FROM t_user WHERE name = ? AND age > ?\n",
+            "==> Parameters: alice(String), 18(Integer)\n",
+            "==>  Preparing: UPDATE t_user SET name = ? WHERE id = ?\n",
+            "==> Parameters: only_one(String)\n",
+            "==>  Preparing: SELECT COUNT(*) FROM t_user\n",
+        );
+        let outcome = parse_entries_detailed(log).unwrap();
+        assert_eq!(outcome.entries.len(), 2);
+        assert_eq!(outcome.errors.len(), 1);
+        assert!(outcome.errors[0].contains("第 2 条"));
+        assert_eq!(
+            outcome.entries[0].executable_sql,
+            "SELECT * FROM t_user WHERE name = 'alice' AND age > 18"
+        );
+        assert_eq!(
+            outcome.entries[1].executable_sql,
+            "SELECT COUNT(*) FROM t_user"
+        );
+        assert_eq!(outcome.entries[0].format, "mybatis");
+    }
+
+    #[test]
+    fn quotes_local_datetime_and_null_by_type() {
+        assert_eq!(
+            format_typed("2026-09-29T09:51:43", "LocalDateTime").unwrap(),
+            "'2026-09-29 09:51:43'"
+        );
+        assert_eq!(format_typed("null", "String").unwrap(), "NULL");
+        assert!(format_typed("abc", "Long").is_err());
+    }
+
+    #[test]
+    fn restores_hibernate_binding_parameters() {
+        let log = concat!(
+            "Hibernate: select * from t_order where id = ? and status = ?\n",
+            "binding parameter [1] as [BIGINT] - [42]\n",
+            "binding parameter [2] as [VARCHAR] - [PAID]\n",
+        );
+        let entries = parse_entries(log).unwrap();
+        assert_eq!(
+            entries[0].executable_sql,
+            "select * from t_order where id = 42 and status = 'PAID'"
+        );
+        assert_eq!(entries[0].format, "hibernate");
+    }
+
+    #[test]
+    fn restores_p6spy_and_druid_formats() {
+        let p6 = "#123 | took 1ms | statement | connection 0| url jdbc:mysql://localhost/db | SELECT * FROM t WHERE id = ? AND role = ? | params: 1, 'adm'\n";
+        let entries = parse_entries(p6).unwrap();
+        assert_eq!(
+            entries[0].executable_sql,
+            "SELECT * FROM t WHERE id = 1 AND role = 'adm'"
+        );
+        assert_eq!(entries[0].format, "p6spy");
+
+        let druid = concat!(
+            "{conn-1, pstmt-1} executed sql : SELECT * FROM t WHERE name = ?\n",
+            "{conn-1, pstmt-1} parameters : ['bob']\n",
+        );
+        let entries = parse_entries(druid).unwrap();
+        assert_eq!(
+            entries[0].executable_sql,
+            "SELECT * FROM t WHERE name = 'bob'"
+        );
+        assert_eq!(entries[0].format, "druid");
+    }
 }

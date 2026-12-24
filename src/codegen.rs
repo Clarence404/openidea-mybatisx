@@ -317,6 +317,43 @@ pub fn add_statement(project: &Project, xml_path: &str, snippet: &str) -> Result
     project.write_file(xml_path, &out)
 }
 
+/// 为 Mapper 方法生成 XML 语句：
+/// 已存在 XML 时返回插入编辑（可撤销），XML 不存在时按约定路径创建整个文件并返回 `None` 表示已写入。
+pub type StatementEdit = (String, Option<Vec<TextEdit>>);
+
+pub fn generate_statement_edits(
+    project: &Project,
+    java_path: &str,
+    java: &JavaType,
+    method: &Method,
+) -> Result<Option<StatementEdit>, Error> {
+    let (existing_path, existing_xml) = find_xml(project, java);
+    if let Some(xml) = existing_xml.as_ref()
+        && xml.statement(&method.name).is_some()
+    {
+        return Ok(Some((existing_path.unwrap_or_default(), None)));
+    }
+    let entity = crate::project::entity_for_mapper(project, java);
+    let snippet = statement_snippet(java, method, entity.as_ref());
+    if let (Some(path), Some(_)) = (existing_path, existing_xml) {
+        let text = project.read_file(&path)?;
+        let at = text
+            .rfind("</mapper>")
+            .ok_or_else(|| Error::Invalid("找不到 </mapper>".into()))?;
+        let insert_at = text[..at].trim_end().len();
+        let insert = format!("\n{snippet}\n");
+        return Ok(Some((
+            path,
+            Some(vec![TextEdit {
+                range: crate::text::range(&text, insert_at, insert_at),
+                text: insert,
+            }]),
+        )));
+    }
+    let path = ensure_mapper_xml(project, java_path, java)?;
+    Ok(Some((path, None)))
+}
+
 /// 生成 @Param 注解编辑。
 pub fn param_edits(doc_text: &str, method: &Method) -> Vec<TextEdit> {
     let mut edits = Vec::new();

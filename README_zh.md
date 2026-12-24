@@ -17,10 +17,17 @@ IntelliJ MyBatisX 1.8.0 为行为基线。Web 面板参考 OpenIDEA 的 MyBatisC
 ## 编辑器功能
 
 - Mapper 接口与 XML 之间互相跳转、行号槽标记和语句 id 跳转。
-- XML 中的 `#{param}` 可以跳转到 Java 参数或实体字段，`column=` 可以跳转到实体字段。
+- XML 中的 `#{param}` 可以跳转到 Java 参数或实体字段，`column=` 与 `property=` 可以
+  跳转到实体字段或 getter，`<association select>`/`<collection select>` 可以跳到同命名
+  空间语句 id。
+- 普通类中的 `userMapper.findById(...)` 类型化调用可以直接跳到对应 XML 语句 id，与
+  Mapper 接口内方法跳转一致。
 - 提供 XML 标签、类名、参数名和实体字段补全。
-- 检查缺少 namespace、语句 id 不匹配和无法解析的参数。
-- 快速修复包括为 `@Select` 风格注解生成 SQL，以及生成 `@Param` 注解。
+- 检查缺少 namespace、语句 id 不匹配和无法解析的参数；新增 `${}` 文本拼接注入风险、
+  无 WHERE 的 `<update>`/`<delete>`、数值类型用 `!= ''` 误判 0 为空，以及 Wrapper
+  `eq(col, null)` 等恒假条件提示。
+- 快速修复包括为 `@Select` 风格注解生成 SQL、生成 `@Param` 注解，以及在 Mapper XML
+  中为缺少语句的方法一键生成 XML 语句（XML 不存在时按配置路径创建整个文件）。
 - 重命名 Mapper 方法时同步重命名 XML 语句 id，反向重命名也支持。Java 调用点由 IDE
   自身的重命名能力覆盖。
 - SQL 注入支持 Mapper XML 中的语句正文，包括 `if` 和 `foreach` 分支，也支持
@@ -30,17 +37,27 @@ IntelliJ MyBatisX 1.8.0 为行为基线。Web 面板参考 OpenIDEA 的 MyBatisC
 
 ## Web 面板
 
-左侧的 MyBatisX-R Web 面板包含五个标签页。
+左侧的 MyBatisX-R Web 面板包含六个标签页。
 
 - Mapper 导航。左侧显示 Mapper 和方法树，支持仅显示问题项。右侧显示方法与 XML
   详情，包括参数、返回类型、语句正文、文件路径和跳转按钮。
 - SQL 日志。支持带类型参数还原、剪贴板导入、忽略表、逐条复制、导出到 Output 面板、
-  对已连接数据源执行查询，以及查看查询结果。读取和执行都由用户主动触发。
+  对已连接数据源执行查询，以及查看查询结果。支持 MyBatis `Preparing:`/`Parameters:`、
+  Hibernate 5/6 binding、p6spy、log4jdbc 和 Druid 日志格式；批量还原时单条失败不会
+  中断其他条目，错误会标明“第 N 条 SQL”及原因。读取和执行都由用户主动触发。
 - 代码生成。支持数据源、schema、数据表选择，实时列元数据、生成设置、文件预览和
   生成操作。已有的非实体文件不会被覆盖，已有实体会在确认后逐字段合并。
 - 动态 SQL。支持选择语句、填写 JSON 参数，在本地计算 `if`、`choose`、`where`、`set`、
   `trim`、`foreach` 和 `include`，并支持复制 SQL、导出到 Output 面板和对已连接数据源
   执行查询。
+- Wrapper 还原。静态解析 Java 中的 `LambdaQueryWrapper`、`QueryWrapper`、
+  `LambdaUpdateWrapper` 和 `UpdateWrapper` 链，还原成 `SELECT`/`UPDATE`/`DELETE`
+  预览：支持 `eq/ne/gt/ge/lt/le`、`like` 族、`between`、`in`、`isNull`、`apply`、
+  `exists`、`and/or/nested`、`orderBy*`、`groupBy`、`having`、`set/setSql` 等；
+  `if (...) { wrapper.eq(...) }` 守卫与 `eq(condition, col, val)` 布尔守卫会变成面板
+  开关；实体 `@TableName`/`@TableField` 用于解析表名与列名；每条 `?` 对应参数来源
+  表达式；无法识别的方法会列出而不是静默丢弃。全程不连接数据库，只有 `SELECT` 可选
+  当前数据源执行。
 - 模板。提供 Entity、Mapper、XML、Service、Service Impl、Controller 六个持久化模板，
   支持变量参考、渲染预览和恢复默认值。自定义模板会应用到新创建的文件。
 
@@ -58,9 +75,11 @@ Mapper XML 中的每个 `<select>` 语句都会获得一个 `run` 行号槽操�
    扩展名，跳过构建/依赖目录，并从文件名、路径段、激活 profile 和多文档 `on-profile`
    中排除生产环境标记（`prod`、`production`、`prd`、`release`、`uat`）。同目录的
    `application.yml`/`bootstrap.yml` 基础配置会与选中的 profile 文件合并。
-   `${VAR:default}` 占位符会展开；URL 或用户名中无法解析的占位符会跳过该配置。保留
-   `useSSL`、`serverTimezone`、`encrypt`、SQLite `mode` 等非敏感 JDBC 参数，丢弃凭据
-   以及名称类似凭据的参数。
+   `${VAR:default}` 占位符会展开；URL 或用户名中无法解析的占位符会跳过该配置。只保留
+   宿主数据源认识的连接选项（`statement_cache_capacity`、`connect_timeout`、
+   `application_name`、`timezone`、`charset`、`collation`，SQLite 额外允许 `mode`）；
+   JDBC 专有参数（`useSSL`、`serverTimezone`、`characterEncoding` 等）会被丢弃，因为
+   宿主会把额外属性当会话变量执行，MySQL 会因此连接失败。
 3. 填写收集到的 `#{...}` 参数和动态测试参数。表单支持文本、数字、布尔值、`NULL`
    和 JSON 数组。`foreach` 集合参数会识别为数组，循环局部变量 `item` 和 `index` 不会
    作为外部参数显示。
@@ -85,8 +104,9 @@ Oracle q-quote。参数按方言安全转义（MySQL/ClickHouse 使用 `\\` 和 
 ## 命令和资源
 
 命令包括语句生成、Mapper XML 生成、`@Param` 生成、CRUD 生成、数据库代码生成、SQL
-格式化、剪贴板 SQL 日志还原、静态 SQL 预览、Mapper/XML 对应文件跳转，以及 OpenIDEA
-Search Everywhere 分类。
+格式化、剪贴板 SQL 日志还原、静态 SQL 预览、Mapper/XML 对应文件跳转、包裹为 CDATA、
+转换为小驼峰/大驼峰并复制，以及 OpenIDEA Search Everywhere 分类。命令标题与权限说明
+通过 `locales/zh-CN.json`、`locales/en.json` 提供中英文翻译。
 
 `MyBatisX-R: 预览当前静态 SQL` 接受可选的 JSON 对象参数，替换标量 `#{}` 和 `${}` 值，
 然后复制结果。不支持 OGNL 和动态标签。
@@ -148,10 +168,13 @@ openidea-plugin link .      # 在 OpenIDEA 中重新加载当前目录进行开�
 - 重命名编辑已通过测试验证 Java 到 XML 和 XML 到 Java 两个方向。IDE 会显示内联重命名
   提示。通过 IDE 对话框实际应用重命名，以及新 XML 代码片段尚未确认，因为测试窗口中的
   对话框和临时文件自动化没有生效。
-- 五标签 Web 面板已在 OpenIDEA 中重新构建并加载。Mapper 树和详情、代码生成空状态、
-  模板预览已现场验证。动态 SQL 列表和参数控件可以渲染，自动化 UI 没有捕获完整的渲染
-  按钮点击，因此端到端点击仍未验证。代码生成需要 `database.schema`，SQL 日志或动态
-  SQL 的执行需要 `database.query`。
+- 六标签 Web 面板已在 OpenIDEA 中重新构建并加载（0.5.0）。Mapper 树和详情、代码生成
+  空状态、模板预览已现场验证。动态 SQL 列表和参数控件可以渲染，自动化 UI 没有捕获完整的
+  渲染按钮点击，因此端到端点击仍未验证。新增的 Wrapper 标签页已通过 MockHost 集成测试
+  覆盖 RPC 全链路（`wrapperChains` / `renderWrapper`，含开关、实体列名映射与参数来源），
+  其渲染出的 `SELECT` SQL 已在本地真实 MySQL 8 的 `navitrip.user_account` 上执行成功；
+  新标签页的界面点击流程尚未在 IDE 中实际点过。代码生成需要 `database.schema`，SQL 日志、
+  动态 SQL 或 Wrapper 的执行需要 `database.query`。
 - Mapper XML `<select>` 行号槽操作、参数对话框、非生产配置发现和结果对话框已用真实
   MySQL 8（127.0.0.1:3306，`navitrip` 库）完成现场验证：常量查询返回 1 行，带
   `#{username}` 的语句通过参数表单返回真实 `user_account` 记录，统计语句返回真实行数。

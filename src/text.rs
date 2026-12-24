@@ -101,6 +101,41 @@ pub fn capitalize(name: &str) -> String {
     }
 }
 
+/// 把列名/字段名按非字母数字与驼峰边界切词，再拼成小驼峰或大驼峰。
+pub fn to_camel_case(text: &str, upper_first: bool) -> String {
+    let mut words = Vec::new();
+    for chunk in text.split(|ch: char| !ch.is_alphanumeric()) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let mut current = String::new();
+        let mut prev_lower_or_digit = false;
+        for ch in chunk.chars() {
+            if ch.is_uppercase() && prev_lower_or_digit && !current.is_empty() {
+                words.push(std::mem::take(&mut current));
+            }
+            current.extend(ch.to_lowercase());
+            prev_lower_or_digit = !ch.is_uppercase();
+        }
+        if !current.is_empty() {
+            words.push(current);
+        }
+    }
+    let mut out = String::new();
+    for (index, word) in words.iter().enumerate() {
+        if index == 0 && !upper_first {
+            out.push_str(word);
+        } else {
+            let mut chars = word.chars();
+            if let Some(first) = chars.next() {
+                out.extend(first.to_uppercase());
+                out.push_str(chars.as_str());
+            }
+        }
+    }
+    out
+}
+
 /// 把 Java 注释和字符串内容替换为空格，保持字节长度不变，便于结构扫描。
 pub fn mask_java(text: &str) -> String {
     #[derive(Clone, Copy, PartialEq)]
@@ -315,5 +350,13 @@ mod tests {
         assert_eq!(camel_to_snake("userName"), "user_name");
         assert_eq!(snake_to_camel("user_name", true), "UserName");
         assert_eq!(snake_to_camel("user_name", false), "userName");
+    }
+
+    #[test]
+    fn converts_selection_to_camel_case() {
+        assert_eq!(to_camel_case("PARENT_DEPID", false), "parentDepid");
+        assert_eq!(to_camel_case("PARENT_DEPID", true), "ParentDepid");
+        assert_eq!(to_camel_case("user_id", false), "userId");
+        assert_eq!(to_camel_case("user_id", true), "UserId");
     }
 }
