@@ -44,6 +44,7 @@ export async function renderWrappers(root, appState) {
             "静态解析 LambdaQueryWrapper / QueryWrapper / LambdaUpdateWrapper / UpdateWrapper 链，不连接数据库。",
             "Statically parses LambdaQueryWrapper / QueryWrapper / LambdaUpdateWrapper / UpdateWrapper chains without a database.",
           )}</div>
+          ${state.error && !state.chains.length ? `<div class="mb-error-box">${escapeHtml(state.error)}</div>` : ""}
           ${
             state.chains.length
               ? state.chains

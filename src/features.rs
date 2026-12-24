@@ -266,15 +266,6 @@ impl FeatureProvider {
                 range: range(&xml_text, id.value_start, id.value_end),
             }];
         }
-        for ann in java
-            .annotations
-            .iter()
-            .chain(java.methods.iter().flat_map(|m| m.annotations.iter()))
-        {
-            if byte >= ann.start && byte <= ann.end && ann.name == "Select" {
-                let _ = ann;
-            }
-        }
         Vec::new()
     }
 }
@@ -296,18 +287,19 @@ fn resolve_xml_property_field(
             range: range(&source, field.name_start, field.name_end),
         });
     }
-    let mut getter = String::from("get");
+    // 属性名首字母大写后拼 `get` / `is`，与 JavaBean 命名一致。
+    let mut capitalized = String::new();
     let mut chars = property.chars();
     if let Some(first) = chars.next() {
-        getter.extend(first.to_uppercase());
-        getter.push_str(chars.as_str());
+        capitalized.extend(first.to_uppercase());
+        capitalized.push_str(chars.as_str());
     }
-    let is_getter = format!("is{property}");
-    let method = java.methods.iter().find(|method| {
-        method.name == getter
-            || method.name == getter.to_ascii_lowercase()
-            || method.name == is_getter
-    })?;
+    let getter = format!("get{capitalized}");
+    let is_getter = format!("is{capitalized}");
+    let method = java
+        .methods
+        .iter()
+        .find(|method| method.name == getter || method.name == is_getter)?;
     Some(Location {
         path,
         range: range(&source, method.name_start, method.name_end),
@@ -332,12 +324,16 @@ fn typed_call_targets(
         .find(|part| !part.is_empty())?;
     let declared = declared_type_of(&doc.text, receiver)?;
     let simple = declared.rsplit('.').next().unwrap_or(&declared);
-    let mappers = crate::project::scan_mappers(project, 500);
-    let mapper = mappers.iter().find(|mapper| mapper.java.name == simple)?;
-    let (xml_path, xml) = crate::project::find_xml(project, &mapper.java);
+    // 只按接口名找那一个 Mapper，避免为一次跳转扫描项目里所有 Mapper。
+    let (mapper_path, mapper) = crate::project::find_java_by_name(project, simple)?;
+    if !mapper.is_mapper() {
+        return None;
+    }
+    let (xml_path, xml) = crate::project::find_xml(project, &mapper);
     let (Some(xml_path), Some(xml)) = (xml_path, xml) else {
         return None;
     };
+    let _ = mapper_path;
     let statement = xml.statement(method_name)?;
     let id = statement.attr("id")?;
     let xml_text = project.read_file(&xml_path).ok()?;
@@ -517,24 +513,8 @@ fn xml_completion(doc: &Document, byte: usize) -> Vec<CompletionItem> {
     }
     if line.contains("resultType=\"") || line.contains("parameterType=\"") {
         if let Some(project) = host::project_of(&doc.path) {
-            if let Ok(symbols) = project.symbols("", 0) {
-                let _ = symbols;
-            }
-            if let Ok(paths) = project.find_files("**/*.java", 400) {
-                let mut seen = BTreeSet::new();
-                for path in paths {
-                    let Some(name) = path
-                        .rsplit('/')
-                        .next()
-                        .and_then(|f| f.strip_suffix(".java"))
-                    else {
-                        continue;
-                    };
-                    if !seen.insert(name.to_owned()) {
-                        continue;
-                    }
-                    items.push(CompletionItem::new(name, CompletionKind::Class));
-                }
+            for name in crate::project::project_class_names(&project) {
+                items.push(CompletionItem::new(&name, CompletionKind::Class));
             }
         }
         return items;

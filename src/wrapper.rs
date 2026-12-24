@@ -169,8 +169,15 @@ pub fn analyze(text: &str, path: &str) -> Vec<Chain> {
     let masked = mask_java(text);
     let declarations = find_declarations(&masked);
     let mut chains = Vec::new();
+    // 同一作用域（最近的 `{...}` 块）内同名声明只取首次命中：`new Xxx<>()`
+    // 与 `Wrappers.lambdaQuery()` 两条扫描路径可能指向同一条声明。
+    let mut seen: HashSet<(String, usize)> = HashSet::new();
     for decl in declarations {
-        let calls = collect_calls(text, &masked, &decl.var, decl.at);
+        let (scope_start, scope_end) = enclosing_block(&masked, decl.at);
+        if !seen.insert((decl.var.clone(), scope_start)) {
+            continue;
+        }
+        let calls = collect_calls(text, &masked, &decl.var, decl.at, scope_end);
         let has_consumer = [
             "selectList",
             "selectOne",
@@ -185,7 +192,7 @@ pub fn analyze(text: &str, path: &str) -> Vec<Chain> {
             "delete",
         ]
         .iter()
-        .any(|name| call_contains_var(text, &masked, name, &decl.var));
+        .any(|name| call_contains_var(text, &masked, name, &decl.var, scope_start, scope_end));
         if calls.is_empty() && !has_consumer {
             continue;
         }
@@ -232,8 +239,18 @@ pub fn analyze(text: &str, path: &str) -> Vec<Chain> {
                 toggle,
             });
         }
-        let kind = detect_kind(text, &masked, &decl.var, &decl.kind, &rendered_calls);
-        let id = format!("{path}#{}", decl.var);
+        let kind = detect_kind(
+            text,
+            &masked,
+            &decl.var,
+            &decl.kind,
+            &rendered_calls,
+            scope_start,
+            scope_end,
+        );
+        let line = crate::text::line_of(text, decl.at);
+        // 行号加入 id，避免不同方法里的同名 Wrapper 生成重复键。
+        let id = format!("{path}#{}:{line}", decl.var);
         chains.push(Chain {
             id,
             path: path.to_owned(),
@@ -241,7 +258,7 @@ pub fn analyze(text: &str, path: &str) -> Vec<Chain> {
             wrapper_type: decl.wrapper_type,
             kind,
             entity,
-            line: crate::text::line_of(text, decl.at),
+            line,
             toggles,
             calls: rendered_calls,
         });
@@ -259,7 +276,6 @@ struct Decl {
 
 fn find_declarations(masked: &str) -> Vec<Decl> {
     let mut out: Vec<Decl> = Vec::new();
-    let mut seen = HashSet::new();
     for (type_name, kind) in WRAPPER_TYPES {
         let mut search = 0;
         while let Some(offset) = masked[search..].find(type_name) {
@@ -288,15 +304,13 @@ fn find_declarations(masked: &str) -> Vec<Decl> {
             if !(masked[after..].starts_with('=') || masked[after..].starts_with(';')) {
                 continue;
             }
-            if seen.insert(var.clone()) {
-                out.push(Decl {
-                    var,
-                    wrapper_type: (*type_name).to_owned(),
-                    entity,
-                    kind: (*kind).to_owned(),
-                    at: start,
-                });
-            }
+            out.push(Decl {
+                var,
+                wrapper_type: (*type_name).to_owned(),
+                entity,
+                kind: (*kind).to_owned(),
+                at: start,
+            });
         }
         // `var x = new LambdaQueryWrapper<User>();` 与 `x = new LambdaQueryWrapper<>();`
         let pattern = format!("new {type_name}");
@@ -313,9 +327,7 @@ fn find_declarations(masked: &str) -> Vec<Decl> {
             if !masked[skip_ws(masked, cursor)..].starts_with('(') {
                 continue;
             }
-            if let Some(var) = variable_before_assign(masked, start)
-                && seen.insert(var.clone())
-            {
+            if let Some(var) = variable_before_assign(masked, start) {
                 out.push(Decl {
                     var,
                     wrapper_type: (*type_name).to_owned(),
@@ -351,9 +363,7 @@ fn find_declarations(masked: &str) -> Vec<Decl> {
             let Some((wrapper_type, kind)) = factory_kind else {
                 continue;
             };
-            if let Some(var) = variable_before_assign(masked, start)
-                && seen.insert(var.clone())
-            {
+            if let Some(var) = variable_before_assign(masked, start) {
                 out.push(Decl {
                     var,
                     wrapper_type: wrapper_type.to_owned(),
@@ -445,12 +455,18 @@ fn collect_calls(
     masked: &str,
     var: &str,
     from: usize,
+    to: usize,
 ) -> Vec<(String, Vec<String>, usize)> {
     let mut out = Vec::new();
-    let mut search = from;
-    while let Some(offset) = masked[search..].find(var) {
+    let mut search = from.min(to);
+    while search < to
+        && let Some(offset) = masked[search..to].find(var)
+    {
         let start = search + offset;
         search = start + var.len();
+        if start >= to {
+            break;
+        }
         if start > 0 && joined_before(masked, start) {
             continue;
         }
@@ -481,9 +497,34 @@ fn collect_calls(
             }
             search = close + 1;
             cursor = skip_ws(masked, close + 1);
+            if search >= to {
+                break;
+            }
         }
     }
     out
+}
+
+/// 最近的包裹花括号块 `(open, close)` 字节范围；没有外层块时退回整段文本。
+fn enclosing_block(masked: &str, at: usize) -> (usize, usize) {
+    let bytes = masked.as_bytes();
+    let mut depth = 0i32;
+    let mut index = at.min(bytes.len());
+    while index > 0 {
+        index -= 1;
+        match bytes[index] {
+            b'}' => depth += 1,
+            b'{' => {
+                if depth == 0 {
+                    let end = find_matching(masked, index, '{', '}').unwrap_or(masked.len());
+                    return (index, end);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    (0, masked.len())
 }
 
 /// 按顶层逗号切分实参，保留原始文本（字符串、lambda、嵌套调用）。
@@ -566,7 +607,7 @@ fn base_arity(method: &str) -> Option<usize> {
         "set" => Some(2),
         "setSql" => Some(1),
         "orderByAsc" | "orderByDesc" | "groupBy" | "having" | "last" | "exists" | "notExists"
-        | "apply" | "select" => Some(1),
+        | "apply" => Some(1),
         "distinct" => Some(0),
         _ => None,
     }
@@ -599,7 +640,15 @@ fn normalize_call(method: &str, args: Vec<String>) -> (String, Vec<String>) {
     (method.to_owned(), args)
 }
 
-fn detect_kind(text: &str, masked: &str, var: &str, default_kind: &str, calls: &[Call]) -> String {
+fn detect_kind(
+    text: &str,
+    masked: &str,
+    var: &str,
+    default_kind: &str,
+    calls: &[Call],
+    scope_start: usize,
+    scope_end: usize,
+) -> String {
     if calls
         .iter()
         .any(|call| call.method == "set" || call.method == "setSql")
@@ -617,26 +666,35 @@ fn detect_kind(text: &str, masked: &str, var: &str, default_kind: &str, calls: &
         "exists",
         "select",
     ] {
-        if call_contains_var(text, masked, name, var) {
+        if call_contains_var(text, masked, name, var, scope_start, scope_end) {
             return "select".to_owned();
         }
     }
     for name in ["update", "updateById"] {
-        if call_contains_var(text, masked, name, var) {
+        if call_contains_var(text, masked, name, var, scope_start, scope_end) {
             return "update".to_owned();
         }
     }
     for name in ["delete", "deleteById"] {
-        if call_contains_var(text, masked, name, var) {
+        if call_contains_var(text, masked, name, var, scope_start, scope_end) {
             return "delete".to_owned();
         }
     }
     default_kind.to_owned()
 }
 
-fn call_contains_var(text: &str, masked: &str, method: &str, var: &str) -> bool {
-    let mut search = 0;
-    while let Some(offset) = masked[search..].find(method) {
+fn call_contains_var(
+    text: &str,
+    masked: &str,
+    method: &str,
+    var: &str,
+    scope_start: usize,
+    scope_end: usize,
+) -> bool {
+    let mut search = scope_start.min(scope_end);
+    while search < scope_end
+        && let Some(offset) = masked[search..scope_end].find(method)
+    {
         let start = search + offset;
         search = start + method.len();
         // 消费方通常是 `mapper.delete(qw)` 这种成员调用，因此只排除标识符紧邻的情况。
@@ -1393,5 +1451,83 @@ class UserService {
         let disabled: HashSet<String> = HashSet::from([restored.toggles[0].id.clone()]);
         let result = render(&restored, &entities(), &disabled);
         assert!(!result.sql.contains("status"));
+    }
+
+    #[test]
+    fn same_variable_name_in_two_methods_stays_separate() {
+        let source = r#"
+class UserService {
+    void listA(String name) {
+        LambdaQueryWrapper<User> wrapper = new LambdaQueryWrapper<>();
+        wrapper.eq(User::getName, name);
+        userMapper.selectList(wrapper);
+    }
+    void removeB(Long id) {
+        LambdaQueryWrapper<User> wrapper = new LambdaQueryWrapper<>();
+        wrapper.eq(User::getId, id);
+        userMapper.delete(wrapper);
+    }
+}
+"#;
+        let chains = analyze(source, "/project/UserService.java");
+        assert_eq!(chains.len(), 2, "两个方法里的同名 wrapper 应各成一条链");
+        assert_ne!(chains[0].id, chains[1].id, "链 id 必须带行号区分");
+        assert_eq!(chains[0].kind, "select");
+        assert_eq!(chains[1].kind, "delete");
+        let first: Vec<_> = chains[0].calls.iter().map(|c| c.method.as_str()).collect();
+        let second: Vec<_> = chains[1].calls.iter().map(|c| c.method.as_str()).collect();
+        assert_eq!(first, ["eq"]);
+        assert_eq!(second, ["eq"]);
+        let disabled = HashSet::new();
+        let a = render(&chains[0], &entities(), &disabled);
+        let b = render(&chains[1], &entities(), &disabled);
+        assert!(a.sql.contains("user_name = ?") && !a.sql.contains("age"));
+        assert!(b.sql.contains("id = ?"));
+        assert_eq!(b.statement_kind, "delete");
+    }
+
+    #[test]
+    fn select_with_class_and_predicate_is_not_treated_as_toggle() {
+        let source = r#"
+class UserService {
+    void list() {
+        QueryWrapper<User> wrapper = new QueryWrapper<>();
+        wrapper.select(User.class, i -> true).eq("status", 1);
+        userMapper.selectList(wrapper);
+    }
+}
+"#;
+        let chains = analyze(source, "/project/UserService.java");
+        let chain = &chains[0];
+        assert!(
+            chain.toggles.is_empty(),
+            "select(Class, Predicate) 不应生成条件开关"
+        );
+        let result = render(chain, &entities(), &HashSet::new());
+        assert!(result.sql.starts_with("SELECT *"), "SQL: {}", result.sql);
+        assert!(result.sql.contains("status = ?"));
+    }
+
+    #[test]
+    fn nested_condition_chain_stays_in_its_own_method() {
+        let source = r#"
+class UserService {
+    void one() {
+        LambdaQueryWrapper<User> w = new LambdaQueryWrapper<>();
+        w.eq(User::getName, "a");
+        userMapper.selectList(w);
+    }
+    void two() {
+        LambdaQueryWrapper<User> w = new LambdaQueryWrapper<>();
+        w.ne(User::getName, "b");
+        userMapper.update(null, w);
+    }
+}
+"#;
+        let chains = analyze(source, "/project/UserService.java");
+        assert_eq!(chains.len(), 2);
+        assert_eq!(chains[0].calls.len(), 1);
+        assert_eq!(chains[1].calls.len(), 1);
+        assert_eq!(chains[1].kind, "update");
     }
 }

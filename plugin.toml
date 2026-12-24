@@ -1,7 +1,8 @@
 id = "isaddam.mybatisx"
 name = "MyBatisX-R"
-version = "0.5.0"
-description = "MyBatis / MyBatis-Plus support for OpenIDEA: six-tab Web panel (Mapper navigation, code generation, SQL log restoration, dynamic SQL, MyBatis-Plus Wrapper → SQL, templates), plus Java/XML navigation, completion, inspections, statement generation and SQL execution."
+version = "0.5.1"
+description = "MyBatis / MyBatis-Plus support for OpenIDEA: six-tab Web panel (Mapper navigation, code generation, SQL log restoration, dynamic SQL, MyBatis-Plus Wrapper to SQL, templates), plus Java/XML navigation, completion, inspections, statement generation and SQL execution."
+change-notes-file = "CHANGELOG.md"
 authors = ["iSaddam"]
 license = "Apache-2.0"
 homepage = "https://github.com/iSaddam/OpenIdea-MybatisX"
@@ -73,7 +74,7 @@ header = "none"
 
 [[contributes.dialogs]]
 id = "sql-params"
-title = "运行 MyBatis SQL"
+title = "Run MyBatis SQL"
 web = "web/sql-params.html"
 width = 560
 height = 460
@@ -81,7 +82,7 @@ popup = true
 
 [[contributes.dialogs]]
 id = "sql-results"
-title = "MyBatis SQL 结果"
+title = "MyBatis SQL Results"
 web = "web/sql-results.html"
 width = 1080
 height = 700
@@ -95,22 +96,22 @@ iconDark = "icons/mapper-xml_dark.svg"
 
 [[contributes.commands]]
 id = "refresh"
-title = "MyBatisX-R: 刷新面板"
+title = "MyBatisX-R: Refresh Panel"
 category = "MyBatisX-R"
 
 [[contributes.commands]]
 id = "convert-clipboard-log"
-title = "MyBatisX-R: 还原剪贴板 SQL 日志"
+title = "MyBatisX-R: Restore Clipboard SQL Log"
 category = "MyBatisX-R"
 
 [[contributes.commands]]
 id = "preview-statement"
-title = "MyBatisX-R: 预览当前静态 SQL"
+title = "MyBatisX-R: Preview Current Static SQL"
 category = "MyBatisX-R"
 
 [[contributes.commands]]
 id = "run-sql-statement"
-title = "MyBatisX-R: 运行当前 SQL"
+title = "MyBatisX-R: Run Current SQL"
 category = "MyBatisX-R"
 icon = "run"
 hidden = true
@@ -122,42 +123,42 @@ when = "editorLangId == xml"
 
 [[contributes.commands]]
 id = "open-counterpart"
-title = "MyBatisX-R: 跳转到 Mapper / XML"
+title = "MyBatisX-R: Go to Mapper / XML"
 category = "MyBatisX-R"
 
 [[contributes.commands]]
 id = "generate-mapper-xml"
-title = "MyBatisX-R: 生成 Mapper XML"
+title = "MyBatisX-R: Generate Mapper XML"
 category = "MyBatisX-R"
 
 [[contributes.commands]]
 id = "generate-statement"
-title = "MyBatisX-R: 生成 SQL 语句"
+title = "MyBatisX-R: Generate SQL Statement"
 category = "MyBatisX-R"
 
 [[contributes.commands]]
 id = "generate-param"
-title = "MyBatisX-R: 生成 @Param 注解"
+title = "MyBatisX-R: Generate @Param Annotations"
 category = "MyBatisX-R"
 
 [[contributes.commands]]
 id = "generate-crud"
-title = "MyBatisX-R: 生成 MyBatis-Plus CRUD 方法"
+title = "MyBatisX-R: Generate MyBatis-Plus CRUD Methods"
 category = "MyBatisX-R"
 
 [[contributes.commands]]
 id = "generate-code"
-title = "MyBatisX-R: 从数据库生成代码"
+title = "MyBatisX-R: Generate Code from Database"
 category = "MyBatisX-R"
 
 [[contributes.commands]]
 id = "format-sql"
-title = "MyBatisX-R: 格式化 SQL"
+title = "MyBatisX-R: Format SQL"
 category = "MyBatisX-R"
 
 [[contributes.commands]]
 id = "open-source"
-title = "MyBatisX-R: 打开声明"
+title = "MyBatisX-R: Open Declaration"
 category = "MyBatisX-R"
 
 [[contributes.menus]]
@@ -209,17 +210,17 @@ path = "snippets/mybatis-xml.json"
 
 [[contributes.commands]]
 id = "wrap-cdata"
-title = "MyBatisX-R: 包裹为 CDATA"
+title = "MyBatisX-R: Wrap as CDATA"
 category = "MyBatisX-R"
 
 [[contributes.commands]]
 id = "to-lower-camel"
-title = "MyBatisX-R: 转换为小驼峰并复制"
+title = "MyBatisX-R: Convert to lowerCamelCase & Copy"
 category = "MyBatisX-R"
 
 [[contributes.commands]]
 id = "to-upper-camel"
-title = "MyBatisX-R: 转换为大驼峰并复制"
+title = "MyBatisX-R: Convert to UpperCamelCase & Copy"
 category = "MyBatisX-R"
 
 [[contributes.menus]]
