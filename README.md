@@ -167,11 +167,16 @@ manifest engine range, confirm that `openidea-plugin --version` reports plugin A
   XML→Java); the IDE shows the inline rename prompt. Applying a rename through the IDE
   dialog and the new XML snippets were not confirmed, because the dialog and scratch-file
   automation did not take effect in the test window.
-- The five-tab Web panel was rebuilt and reloaded in OpenIDEA. Mapper tree/detail,
+- The six-tab Web panel is rebuilt and reloaded in OpenIDEA (0.5.0). Mapper tree/detail,
   CodeGen empty-state handling and Template preview were verified live. The Dynamic SQL
   list and parameter controls render; a full render-button click was not captured by the
-  automated UI run, so that end-to-end click remains unverified. Code generation needs
-  `database.schema`; executing SQL from SQL log or dynamic SQL needs `database.query`.
+  automated UI run, so that end-to-end click remains unverified. The new Wrapper tab is
+  covered end to end at the RPC layer by MockHost integration tests (`wrapperChains` /
+  `renderWrapper`, including toggles, entity column mapping and parameter sources), and its
+  rendered `SELECT` SQL was executed successfully against the real local MySQL 8
+  `navitrip.user_account` table; an interactive webview click-through of the new tab is
+  still pending. Code generation needs `database.schema`; executing SQL from SQL log,
+  Dynamic SQL or Wrapper needs `database.query`.
 - The Mapper XML `<select>` gutter action, parameter dialog, non-production config discovery,
   dialect-aware SQL validation and result dialog are verified live against a real MySQL 8
   database (127.0.0.1:3306, schema `navitrip`): a constant query returned one row, a

@@ -259,6 +259,115 @@ pub fn parse_mapper(text: &str) -> Option<MapperXml> {
     })
 }
 
+/// 光标所在的属性值：限制在指定标签与属性名上，避免误跳。
+pub fn attr_value_at<'a>(
+    text: &'a str,
+    byte: usize,
+    tags: &[&str],
+    attr_name: &str,
+) -> Option<&'a str> {
+    if byte >= text.len() || !text.is_char_boundary(byte) {
+        return None;
+    }
+    let open = text[..byte].rfind('<')?;
+    if text[open..byte].contains('>')
+        || text[open..].starts_with("<!--")
+        || text[open..].starts_with("</")
+    {
+        return None;
+    }
+    let fragment = &text[open + 1..];
+    let tag_end = fragment.find(|ch: char| ch.is_whitespace() || ch == '>' || ch == '/')?;
+    let tag = &fragment[..tag_end];
+    if !tags.contains(&tag) {
+        return None;
+    }
+    let mut cursor = open + 1 + tag_end;
+    while cursor < text.len() {
+        cursor += text[cursor..]
+            .chars()
+            .take_while(|ch| ch.is_whitespace())
+            .map(char::len_utf8)
+            .sum::<usize>();
+        if text[cursor..].starts_with('>') || text[cursor..].starts_with('/') {
+            break;
+        }
+        let name_start = cursor;
+        cursor += text[cursor..]
+            .chars()
+            .take_while(|ch| ch.is_alphanumeric() || *ch == '-' || *ch == ':')
+            .map(char::len_utf8)
+            .sum::<usize>();
+        if cursor == name_start {
+            return None;
+        }
+        let name = &text[name_start..cursor];
+        cursor += text[cursor..]
+            .chars()
+            .take_while(|ch| ch.is_whitespace())
+            .map(char::len_utf8)
+            .sum::<usize>();
+        if !text[cursor..].starts_with('=') {
+            continue;
+        }
+        cursor += 1;
+        cursor += text[cursor..]
+            .chars()
+            .take_while(|ch| ch.is_whitespace())
+            .map(char::len_utf8)
+            .sum::<usize>();
+        let quote = text[cursor..].chars().next()?;
+        if quote != '"' && quote != '\'' {
+            return None;
+        }
+        let start = cursor + 1;
+        let end = start + text[start..].find(quote)?;
+        cursor = end + 1;
+        if name != attr_name || byte < start || byte >= end {
+            continue;
+        }
+        return Some(&text[start..end]);
+    }
+    None
+}
+
+/// 光标所在 `property="..."` 属性值（result / id / association / collection）。
+pub fn property_at(text: &str, byte: usize) -> Option<&str> {
+    attr_value_at(
+        text,
+        byte,
+        &["result", "id", "association", "collection"],
+        "property",
+    )
+}
+
+/// 光标所在的嵌套查询引用 `select="..."`（association / collection）。
+pub fn select_ref_at(text: &str, byte: usize) -> Option<&str> {
+    attr_value_at(text, byte, &["association", "collection"], "select")
+}
+
+/// 光标所在 `<resultMap>` 的 `type` 属性，用于把 property 跳到实体字段。
+pub fn enclosing_result_map_type(text: &str, byte: usize) -> Option<String> {
+    let before = &text[..byte.min(text.len())];
+    let start = before.rfind("<resultMap")?;
+    let tag_end = text[start..].find('>')? + start;
+    // 该 resultMap 已在光标前闭合时，说明光标不在其内部。
+    if let Some(close) = before.rfind("</resultMap>")
+        && close > tag_end
+    {
+        return None;
+    }
+    let tag_text = &text[start..=tag_end];
+    let type_pos = tag_text.find("type=")?;
+    let rest = &tag_text[type_pos + 5..];
+    let quote = rest.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let end = rest[1..].find(quote)? + 1;
+    Some(rest[1..end].to_owned())
+}
+
 fn parse_node(text: &str, from: usize, expected: Option<&str>) -> Option<(XmlNode, usize)> {
     let mut i = from;
     while i < text.len() {

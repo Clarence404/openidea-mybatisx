@@ -47,7 +47,7 @@ export function renderSqlLog(root, state) {
   };
 
   const draw = () => {
-    root.querySelector("#sql-summary").innerHTML = summaryHtml(log.summary, zh);
+    root.querySelector("#sql-summary").innerHTML = summaryHtml(log.summary, zh) + parseErrorsHtml(log.parseErrors, zh);
     root.querySelector("#sql-results").innerHTML = entriesHtml(log, zh);
   };
 
@@ -63,6 +63,7 @@ export function renderSqlLog(root, state) {
           });
           log.entries = response.entries || [];
           log.summary = response.summary || null;
+          log.parseErrors = response.errors || [];
           log.results = {};
           log.errors = {};
           draw();
@@ -74,6 +75,7 @@ export function renderSqlLog(root, state) {
           log.raw = response.raw || "";
           log.entries = response.entries || [];
           log.summary = response.summary || null;
+          log.parseErrors = response.errors || [];
           log.results = {};
           log.errors = {};
           input.value = log.raw;
@@ -164,6 +166,11 @@ function sourceOptions(snapshot, current, zh) {
         )
         .join("")}
     </select>`;
+}
+
+function parseErrorsHtml(errors, zh) {
+  if (!errors?.length) return "";
+  return `<div class="mb-error-box">${errors.map((error) => escapeHtml(error)).join("<br>")}</div>`;
 }
 
 function summaryHtml(summary, zh) {

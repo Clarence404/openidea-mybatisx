@@ -5,6 +5,7 @@ import { renderDynamicSql } from "./dynamicsql.js";
 import { renderMappers } from "./mappers.js";
 import { renderSqlLog } from "./sqllog.js";
 import { renderTemplates } from "./templates.js";
+import { renderWrappers } from "./wrappers.js";
 import { errorMessage, escapeHtml } from "./util.js";
 
 const EMPTY_SNAPSHOT = {
@@ -191,6 +192,8 @@ function renderContent() {
     renderCodeGen(content, viewState);
   } else if (state.tab === "dynamicsql") {
     renderDynamicSql(content, viewState);
+  } else if (state.tab === "wrapper") {
+    void renderWrappers(content, viewState);
   } else {
     renderTemplates(content, viewState);
   }

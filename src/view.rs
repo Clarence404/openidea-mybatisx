@@ -1,5 +1,6 @@
 //! MyBatisX-R Web 面板：JSON 快照和 RPC 桥接，页面资源位于 `web/`。
 use std::collections::BTreeSet;
+use std::collections::{HashMap, HashSet};
 
 use openidea_plugin::views::{View, ViewEvent, Viewport, Views};
 use openidea_plugin::{Error, Invocation, host};
@@ -165,6 +166,8 @@ fn handle_rpc(method: &str, params: &Value, ctx: &Invocation) -> Result<Value, E
         "previewCode" => codegen_preview(params, ctx, false),
         "generateCode" => codegen_preview(params, ctx, true),
         "renderDynamicSql" => render_dynamic_sql(params, ctx),
+        "wrapperChains" => analyze_wrappers(params, ctx),
+        "renderWrapper" => render_wrapper(params, ctx),
         "templates" => Ok(json!({"templates": templates::all()})),
         "previewTemplate" => {
             let id = params["id"]
@@ -315,6 +318,115 @@ fn render_dynamic_sql(params: &Value, ctx: &Invocation) -> Result<Value, Error> 
     Ok(json!({"sql": sql, "kind": statement.tag}))
 }
 
+/// 收集 Wrapper 候选源文件：优先当前 Java 编辑器，其次扫描项目内包含 Wrapper 的文件。
+fn wrapper_sources(params: &Value, ctx: &Invocation) -> Vec<(String, String)> {
+    let mut files = Vec::new();
+    if let Some(path) = params["path"].as_str().filter(|path| !path.is_empty())
+        && let Some(project) = ctx.project()
+        && let Ok(text) = project.read_file(path)
+    {
+        files.push((path.to_owned(), text));
+        return files;
+    }
+    if let Some(editor) = ctx.editor()
+        && editor.language() == "java"
+        && let Ok(doc) = editor.document()
+        && doc.text.contains("Wrapper")
+    {
+        files.push((editor.path(), doc.text));
+        return files;
+    }
+    let Some(project) = ctx.project() else {
+        return files;
+    };
+    for path in project.find_files("**/*.java", 200).unwrap_or_default() {
+        let Ok(text) = project.read_file(&path) else {
+            continue;
+        };
+        if text.contains("LambdaQueryWrapper")
+            || text.contains("QueryWrapper")
+            || text.contains("LambdaUpdateWrapper")
+            || text.contains("UpdateWrapper")
+        {
+            files.push((path, text));
+        }
+        if files.len() >= 40 {
+            break;
+        }
+    }
+    files
+}
+
+/// 解析项目里实体类的表名与列映射，供 Wrapper 列名还原使用。
+fn wrapper_entities(
+    project: &openidea_plugin::Project,
+    names: &BTreeSet<String>,
+) -> HashMap<String, crate::wrapper::EntityInfo> {
+    let mut map = HashMap::new();
+    for name in names {
+        if let Some((_, ty)) = crate::project::find_java_by_name(project, name) {
+            map.insert(name.clone(), crate::wrapper::entity_info(&ty));
+        }
+    }
+    map
+}
+
+fn entities_json(entities: &HashMap<String, crate::wrapper::EntityInfo>) -> Value {
+    let mut out = serde_json::Map::new();
+    for (name, info) in entities {
+        out.insert(
+            name.clone(),
+            json!({
+                "table": info.table,
+                "columns": info.columns.iter().map(|(property, column)| json!({
+                    "property": property, "column": column,
+                })).collect::<Vec<_>>(),
+            }),
+        );
+    }
+    Value::Object(out)
+}
+
+fn analyze_wrappers(params: &Value, ctx: &Invocation) -> Result<Value, Error> {
+    let sources = wrapper_sources(params, ctx);
+    let mut chains = Vec::new();
+    for (path, text) in &sources {
+        chains.extend(crate::wrapper::analyze(text, path));
+    }
+    let names: BTreeSet<String> = chains.iter().map(|chain| chain.entity.clone()).collect();
+    let entities = ctx
+        .project()
+        .map(|project| wrapper_entities(&project, &names))
+        .unwrap_or_default();
+    Ok(json!({
+        "chains": chains.iter().map(crate::wrapper::Chain::to_json).collect::<Vec<_>>(),
+        "entities": entities_json(&entities),
+        "files": sources.iter().map(|(path, _)| path).collect::<Vec<_>>(),
+    }))
+}
+
+fn render_wrapper(params: &Value, ctx: &Invocation) -> Result<Value, Error> {
+    let chain = crate::wrapper::Chain::from_json(&params["chain"])
+        .ok_or_else(|| Error::Invalid("缺少 Wrapper 链数据".into()))?;
+    let disabled: HashSet<String> = params["disabled"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut names = BTreeSet::new();
+    names.insert(chain.entity.clone());
+    let entities = ctx
+        .project()
+        .map(|project| wrapper_entities(&project, &names))
+        .unwrap_or_default();
+    let result = crate::wrapper::render(&chain, &entities, &disabled);
+    Ok(result.to_json())
+}
+
 fn convert_log(log: &str, ignored_raw: &str) -> Result<Value, Error> {
     if log.trim().is_empty() {
         return Err(Error::Invalid("请粘贴 MyBatis SQL 日志".into()));
@@ -324,7 +436,14 @@ fn convert_log(log: &str, ignored_raw: &str) -> Result<Value, Error> {
         .map(|item| item.trim().to_owned())
         .filter(|item| !item.is_empty())
         .collect();
-    let entries: Vec<_> = sql_log::parse_entries(log)?
+    let outcome = sql_log::parse_entries_detailed(log)?;
+    let format = outcome
+        .entries
+        .first()
+        .map(|entry| entry.format)
+        .unwrap_or("");
+    let entries: Vec<_> = outcome
+        .entries
         .into_iter()
         .filter(|entry| !sql_log::references_ignored_table(&entry.executable_sql, &ignored))
         .collect();
@@ -343,10 +462,16 @@ fn convert_log(log: &str, ignored_raw: &str) -> Result<Value, Error> {
                 "rawParameters": entry.parameters,
                 "executableSql": entry.executable_sql,
                 "kind": sql_kind(&entry.executable_sql),
+                "format": entry.format,
             })
         })
         .collect();
-    Ok(json!({"entries": entries, "summary": summary}))
+    Ok(json!({
+        "entries": entries,
+        "summary": summary,
+        "errors": outcome.errors,
+        "format": format,
+    }))
 }
 
 fn sql_kind(sql: &str) -> &'static str {
@@ -520,6 +645,37 @@ fn build_snapshot(ctx: &Invocation) -> Value {
                             ));
                         }
                     }
+                    // MB105/MB106：`${}` 注入风险与缺少 WHERE 的写语句。
+                    for statement in &xml.statements {
+                        let body = node_body(&mapper.xml_text, statement);
+                        for r in crate::xml::param_refs(body) {
+                            if r.kind == '$' {
+                                issues.push(issue_json(
+                                    path,
+                                    &mapper.xml_text,
+                                    statement.start + r.start,
+                                    statement.start + r.end,
+                                    "warning",
+                                    "MB105",
+                                    "不建议使用 ${} 文本拼接，存在 SQL 注入风险",
+                                ));
+                            }
+                        }
+                        if matches!(statement.tag.as_str(), "update" | "delete")
+                            && !body.to_ascii_lowercase().contains("where")
+                            && let Some(attr) = statement.attr("id")
+                        {
+                            issues.push(issue_json(
+                                path,
+                                &mapper.xml_text,
+                                attr.value_start,
+                                attr.value_end,
+                                "warning",
+                                "MB106",
+                                "写语句没有 WHERE 条件，会作用到整张表",
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -633,5 +789,153 @@ fn dialect_of(driver: &str) -> &'static str {
         "sqlserver"
     } else {
         "mysql"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openidea_plugin::mock::MockHost;
+    use openidea_plugin::views::{ViewEvent, Views};
+
+    fn rpc(mock: &MockHost, id: u64, method: &str, params: Value) -> Value {
+        let mut view = PanelView;
+        let event = ViewEvent::Message(
+            json!({"op": "rpc", "id": id, "method": method, "params": params}).to_string(),
+        );
+        let ctx = mock.invocation();
+        view.handle("mybatis", event, &ctx).unwrap();
+        let messages = mock.view_messages();
+        let last = messages
+            .iter()
+            .rev()
+            .find(|(name, _)| name == "mybatis")
+            .expect("应回写 RPC 结果");
+        let parsed: Value = serde_json::from_str(&last.1).unwrap();
+        assert_eq!(parsed["ok"], true, "RPC {method} 失败: {parsed}");
+        parsed["data"].clone()
+    }
+
+    #[test]
+    fn wrapper_rpc_returns_chains_and_renders_with_toggles() {
+        let mock = MockHost::install();
+        mock.add_file(
+            "/project/src/main/java/com/example/validate/UserAccount.java",
+            r#"package com.example.validate;
+
+import com.baomidou.mybatisplus.annotation.TableField;
+import com.baomidou.mybatisplus.annotation.TableId;
+import com.baomidou.mybatisplus.annotation.TableName;
+
+@TableName("user_account")
+public class UserAccount {
+    @TableId("id")
+    private Long id;
+    @TableField("user_id")
+    private String userId;
+    private String username;
+    @TableField("real_name")
+    private String realName;
+    private String role;
+    @TableField("user_type")
+    private String userType;
+}
+"#,
+        );
+        let service = r#"package com.example.validate;
+
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.toolkit.Wrappers;
+
+public class UserQueryService {
+    public void list(String username, boolean onlyAdmin) {
+        LambdaQueryWrapper<UserAccount> wrapper = Wrappers.lambdaQuery();
+        wrapper.select(UserAccount::getId, UserAccount::getUserId, UserAccount::getUsername,
+                       UserAccount::getRealName, UserAccount::getRole, UserAccount::getUserType)
+               .eq(onlyAdmin, UserAccount::getRole, "ADMIN")
+               .like(StringUtils.isNotBlank(username), UserAccount::getUsername, username)
+               .orderByAsc(UserAccount::getId)
+               .last("LIMIT 10");
+        userMapper.selectList(wrapper);
+    }
+}
+"#;
+        mock.open_editor(
+            "/project/src/main/java/com/example/validate/UserQueryService.java",
+            "java",
+            service,
+            &[],
+        );
+        let analysis = rpc(&mock, 1, "wrapperChains", json!({}));
+        let chains = analysis["chains"].as_array().unwrap();
+        assert_eq!(chains.len(), 1);
+        let chain = &chains[0];
+        assert_eq!(chain["entity"], "UserAccount");
+        assert_eq!(chain["kind"], "select");
+        assert_eq!(chain["toggles"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            analysis["entities"]["UserAccount"]["columns"][1]["column"],
+            "user_id"
+        );
+
+        let rendered = rpc(
+            &mock,
+            2,
+            "renderWrapper",
+            json!({"chain": chain, "disabled": []}),
+        );
+        let sql = rendered["sql"].as_str().unwrap();
+        assert!(
+            sql.starts_with(
+                "SELECT id, user_id, username, real_name, role, user_type\nFROM user_account"
+            ),
+            "SQL: {sql}"
+        );
+        assert!(sql.contains("role = ?"));
+        assert!(sql.contains("username LIKE ?"));
+        assert!(sql.ends_with("ORDER BY id ASC\nLIMIT 10"));
+        assert_eq!(rendered["params"].as_array().unwrap().len(), 2);
+
+        let toggles: Vec<String> = chain["toggles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].as_str().unwrap().to_owned())
+            .collect();
+        let disabled = rpc(
+            &mock,
+            3,
+            "renderWrapper",
+            json!({"chain": chain, "disabled": toggles}),
+        );
+        let sql = disabled["sql"].as_str().unwrap();
+        assert!(!sql.contains("WHERE"), "关闭所有开关后不应有条件: {sql}");
+    }
+
+    #[test]
+    fn sql_log_rpc_reports_errors_and_formats() {
+        let mock = MockHost::install();
+        let log = concat!(
+            "Hibernate: select * from t_order where id = ? and status = ?\n",
+            "binding parameter [1] as [BIGINT] - [42]\n",
+            "binding parameter [2] as [VARCHAR] - [PAID]\n",
+            "==>  Preparing: UPDATE t_order SET status = ? WHERE id = ?\n",
+            "==> Parameters: only_one(String)\n",
+        );
+        let result = rpc(
+            &mock,
+            1,
+            "convertSqlLog",
+            json!({"log": log, "ignoredTables": ""}),
+        );
+        assert_eq!(result["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            result["entries"][0]["executableSql"],
+            "select * from t_order where id = 42 and status = 'PAID'"
+        );
+        assert_eq!(result["entries"][0]["format"], "hibernate");
+        let errors = result["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].as_str().unwrap().contains("第 2 条"));
     }
 }

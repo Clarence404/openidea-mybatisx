@@ -17,6 +17,7 @@ mod sql_run;
 mod templates;
 mod text;
 mod view;
+mod wrapper;
 mod xml;
 
 use openidea_plugin::views::Views;
@@ -61,6 +62,9 @@ impl Plugin for MybatisX {
             "open-source" => open_source(ctx, arg).map(Some),
             "convert-clipboard-log" => sql_log::convert_clipboard().map(Some),
             "preview-statement" => sql_preview::preview_at_caret(ctx, arg).map(Some),
+            "wrap-cdata" => wrap_cdata(ctx).map(Some),
+            "to-lower-camel" => convert_selection_case(ctx, false).map(Some),
+            "to-upper-camel" => convert_selection_case(ctx, true).map(Some),
             "run-sql-statement" => {
                 let pending = sql_run::start_at_caret(ctx, arg)?;
                 let has_parameters = pending.has_parameters();
@@ -482,6 +486,72 @@ fn format_current(ctx: &Invocation) -> Result<String, Error> {
     }
     editor.apply_edits(doc.version, &edits)?;
     Ok(format!("已格式化 {} 条语句", edits.len()))
+}
+
+/// 用 `<![CDATA[...]]>` 包裹当前选中的 SQL 片段（一次可撤销编辑）。
+fn wrap_cdata(ctx: &Invocation) -> Result<String, Error> {
+    let editor = ctx
+        .editor()
+        .ok_or_else(|| Error::Invalid("请先打开编辑器".into()))?;
+    let doc = editor.document()?;
+    let selection = editor
+        .selections()?
+        .first()
+        .cloned()
+        .ok_or_else(|| Error::Invalid("请先选中要包裹的文本".into()))?;
+    let (Some(start), Some(end)) = (
+        text::byte_at(&doc.text, selection.start),
+        text::byte_at(&doc.text, selection.end),
+    ) else {
+        return Err(Error::Invalid("选区无法定位".into()));
+    };
+    if start == end {
+        return Err(Error::Invalid("请先选中要包裹的文本".into()));
+    }
+    let selected = &doc.text[start..end];
+    if selected.contains("]]>") {
+        return Err(Error::Invalid(
+            "选中的文本包含 ]]>，CDATA 无法安全包裹".into(),
+        ));
+    }
+    let trimmed = selected.trim();
+    if trimmed.starts_with("<![CDATA[") && trimmed.ends_with("]]>") {
+        return Err(Error::Invalid("选中的文本已经是 CDATA 片段".into()));
+    }
+    editor.apply_edits(
+        doc.version,
+        &[TextEdit {
+            range: text::range(&doc.text, start, end),
+            text: format!("<![CDATA[{selected}]]>"),
+        }],
+    )?;
+    Ok("已包裹为 CDATA".into())
+}
+
+/// 把选中的列名/字段名转换为小驼峰或大驼峰并复制到剪贴板。
+fn convert_selection_case(ctx: &Invocation, upper_first: bool) -> Result<String, Error> {
+    let editor = ctx
+        .editor()
+        .ok_or_else(|| Error::Invalid("请先打开编辑器".into()))?;
+    let doc = editor.document()?;
+    let selection = editor
+        .selections()?
+        .first()
+        .cloned()
+        .ok_or_else(|| Error::Invalid("请先选中要转换的文本".into()))?;
+    let (Some(start), Some(end)) = (
+        text::byte_at(&doc.text, selection.start),
+        text::byte_at(&doc.text, selection.end),
+    ) else {
+        return Err(Error::Invalid("选区无法定位".into()));
+    };
+    let selected = doc.text[start..end].trim();
+    if selected.is_empty() {
+        return Err(Error::Invalid("请先选中要转换的文本".into()));
+    }
+    let converted = crate::text::to_camel_case(selected, upper_first);
+    host::copy_to_clipboard(&converted)?;
+    Ok(format!("已复制：{converted}"))
 }
 
 fn open_source(ctx: &Invocation, arg: Option<&str>) -> Result<String, Error> {
