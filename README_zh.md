@@ -5,6 +5,10 @@
 本插件基于 [MyBatisX-R](https://github.com/iSaddam/OpenIdea-MybatisX)（Apache-2.0）修改，图标、方法名规则和测试样例来自
 [MybatisX](https://github.com/baomidou/MybatisX)（Apache-2.0），与这两个项目的作者没有隶属关系。
 
+本插件和 MyBatisX-R 装一个就行：两者功能重叠，同时启用时图标、补全和检查都会出现两份。
+这里不同的地方：图标和方法名规则与 MybatisX 一致，并用它自己的样例核对过；能还原直接写在参数里的 Wrapper 和
+`service.lambdaQuery()` 链；面板在有几百个 Mapper 的项目上试过。
+
 ## 小鸟跳转
 
 - Mapper 方法和接口名旁的红头巾小鸟：跳到 XML 语句或 `<mapper>`。

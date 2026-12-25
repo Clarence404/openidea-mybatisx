@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.9
+
+- First release on the marketplace, as MyBatisX for OpenIDEA.
+
 ## 0.3.8
 
 - The data sources in the project's configuration files, such as `application-dev.yml`, are listed before

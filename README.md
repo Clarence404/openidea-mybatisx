@@ -6,6 +6,11 @@ Based on [MyBatisX-R](https://github.com/iSaddam/OpenIdea-MybatisX) (Apache-2.0)
 method-name rules and the test samples come from [MybatisX](https://github.com/baomidou/MybatisX)
 (Apache-2.0). Not affiliated with either project's authors.
 
+Install either this plugin or MyBatisX-R, not both: they do the same things, so icons, completions and
+inspections would appear twice. What differs here: MybatisX's icons and method-name rules checked against its
+own samples, wrappers written as arguments and `service.lambdaQuery()` chains, and a panel tried on a project
+with several hundred mappers.
+
 - **Birds in the gutter** lead between mapper methods, interfaces and injected mapper fields and
   their XML statements.
 - **SQL from method names**: type `selectByIdAndAgeAfter` in a mapper, completed from the entity's

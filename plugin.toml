@@ -1,6 +1,6 @@
 id = "clarence404.mybatisx"
 name = "MyBatisX for OpenIDEA"
-version = "0.3.8"
+version = "0.3.9"
 description = "MybatisX for OpenIDEA: the bird icons between mapper interfaces and XML, SQL generated from method names (selectByIdAndAgeAfter), code generation from database tables, completion, inspections and SQL log restoration."
 change-notes-file = "CHANGELOG.md"
 authors = ["Clarence404", "iSaddam"]
