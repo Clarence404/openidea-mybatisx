@@ -187,6 +187,7 @@ async function loadSchemas(root, appState) {
     state.table = "";
     state.tableInfo = null;
     state.files = [];
+    state.previewed = false;
     state.error = "";
     if (state.schema) await loadTables(root, appState);
   } catch (error) {
@@ -208,6 +209,7 @@ async function loadTables(root, appState) {
     state.table = state.tables[0]?.name || "";
     state.tableInfo = null;
     state.files = [];
+    state.previewed = false;
     state.error = "";
     if (state.table) await loadTable(root, appState);
   } catch (error) {
@@ -228,6 +230,7 @@ async function loadTable(root, appState) {
     });
     state.tableInfo = response.schema || null;
     state.files = [];
+    state.previewed = false;
     state.activeFile = 0;
     state.error = "";
   } catch (error) {
@@ -398,7 +401,7 @@ function previewCard(zh, appState) {
         <strong>${text(zh, "生成预览", "Generation Preview")}</strong>
         <div class="mb-row">
           <button id="cg-preview" class="mb-btn" ${state.busy || !state.table || noModule ? "disabled" : ""}>${text(zh, "预览", "Preview")}</button>
-          <button id="cg-generate" class="mb-btn primary" ${state.busy || !state.table || noModule || !state.previewed ? "disabled" : ""} title="${escapeHtml(text(zh, "先预览再生成", "Preview first"))}">${text(zh, "生成", "Generate")}</button>
+          <button id="cg-generate" class="mb-btn primary" ${state.busy || !state.table || noModule || !state.previewed || !state.files.length ? "disabled" : ""} title="${escapeHtml(text(zh, "先预览再生成", "Preview first"))}">${text(zh, "生成", "Generate")}</button>
         </div>
       </div>
       <div class="mb-empty">${text(

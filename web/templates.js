@@ -13,6 +13,15 @@ const state = {
   busy: false,
 };
 
+// 内置模板的注释跟随语言；有没保存的修改时不重新读，免得丢掉。
+export function resetTemplates() {
+  const edited = state.items.some((item) => (state.drafts[item.id] ?? item.content) !== item.content);
+  if (!edited) {
+    state.loaded = false;
+    state.preview = "";
+  }
+}
+
 export function renderTemplates(root, appState) {
   if (!state.loaded && !state.loading) {
     loadTemplates(root, appState);

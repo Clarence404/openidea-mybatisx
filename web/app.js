@@ -4,7 +4,7 @@ import { renderCodeGen, resetCodeGen } from "./codegen.js";
 import { renderDynamicSql } from "./dynamicsql.js";
 import { renderMappers } from "./mappers.js";
 import { renderSqlLog } from "./sqllog.js";
-import { renderTemplates } from "./templates.js";
+import { renderTemplates, resetTemplates } from "./templates.js";
 import { renderWrappers, resetWrappers } from "./wrappers.js";
 import { errorMessage, escapeHtml } from "./util.js";
 
@@ -221,6 +221,29 @@ function renderContent() {
   }
 }
 
+const LOCALE_CHECK_MS = 3000;
+let checkingLocale = false;
+
+// 宿主切换语言时不通知插件页面，只能自己问；面板收起或不可见时不问。
+async function followLocale() {
+  if (checkingLocale || state.loading || document.hidden || !window.innerWidth) return;
+  checkingLocale = true;
+  try {
+    const { locale } = await bridge.rpc("locale", {}, 5000);
+    if (!locale || locale === state.locale) return;
+    // 检查结果、警告和内置模板里的文字由后端生成，要一起重新取。
+    const snapshot = await bridge.rpc("getSnapshot");
+    resetCodeGen();
+    resetWrappers();
+    resetTemplates();
+    applyInit({ locale, snapshot });
+  } catch {
+    // 插件正在重启时会失败，下次再问。
+  } finally {
+    checkingLocale = false;
+  }
+}
+
 async function refresh() {
   const button = app.querySelector("#refresh");
   if (button) {
@@ -254,6 +277,8 @@ bridge.onPush((message) => {
 renderShell();
 if (bridge.hosted) {
   load();
+  setInterval(followLocale, LOCALE_CHECK_MS);
+  document.addEventListener("pointerenter", followLocale);
 } else {
   state.snapshot = DEMO_SNAPSHOT;
   state.locale = "zh";

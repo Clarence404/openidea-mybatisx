@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.6
+
+- An open panel follows a change of language within a few seconds. It used to keep the language it was
+  opened with.
+- Generate stays off after a refresh until the files are previewed again.
+
 ## 0.3.4
 
 - Everything follows the language of OpenIDEA. Errors, notifications, inspections, the Run SQL dialog, the

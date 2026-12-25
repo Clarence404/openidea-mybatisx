@@ -102,6 +102,7 @@ pub fn refresh_panel(ctx: &Invocation) -> Result<(), Error> {
 
 fn handle_rpc(method: &str, params: &Value, ctx: &Invocation) -> Result<Value, Error> {
     match method {
+        "locale" => Ok(json!({"locale": host::locale()})),
         "getSnapshot" => Ok(build_snapshot(ctx, false)),
         "refreshIndex" => Ok(build_snapshot(ctx, true)),
         "openPermissions" => {
