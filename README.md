@@ -1,4 +1,4 @@
-# MyBatisX
+# MyBatisX for OpenIDEA
 
 IntelliJ's MybatisX, brought to OpenIDEA: the same birds, the same workflow. [中文说明](README_zh.md)
 
@@ -18,6 +18,24 @@ Updates and deletes without a condition are not generated.
 
 Not done yet: the advanced dialog of the method-name action, Kotlin mappers, choosing batch SQL by
 database dialect.
+
+## Permissions
+
+The plugin has no network, process or file system access outside the project. Reading the project,
+reading and editing the open file, and its own storage are required. The rest is optional and asked for
+when you install it:
+
+| Permission | Used for |
+| --- | --- |
+| `project.write` | Writing mapper XML and generated code. Existing files are not overwritten; an existing entity only gets the fields it lacks. |
+| `database.sources` | Adding a data source from a configuration file such as `application-dev.yml` when you click Connect or Run SQL. Production profiles (`prod`, `production`, `prd`, `release`, `uat`) are never read. Passwords go to the IDE's secure storage. |
+| `database.schema` | Listing schemas, tables and columns for code generation. |
+| `database.query` | Running a statement when you click Run. Only a single read-only `SELECT` / `WITH` is accepted; writes are refused. |
+| `run.output`, `clipboard`, `clipboard.read` | Showing and copying SQL, and reading a log you copied when you ask for it. |
+
+## Build
+
+Load the folder from **Settings › Plugins** as a development plugin after building it:
 
 ```sh
 cargo test

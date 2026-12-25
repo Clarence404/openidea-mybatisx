@@ -1,12 +1,12 @@
 # Repository Guidelines
 
-OpenIdea-MybatisX ports [MyBatisX](https://github.com/baomidou/MybatisX) to OpenIDEA as a
+openidea-mybatisx ports [MyBatisX](https://github.com/baomidou/MybatisX) to OpenIDEA as a
 Rust/WebAssembly plugin. Use the locally installed MyBatisX 1.8.0 as the behavior baseline;
 document equivalent OpenIDEA interactions and remaining gaps explicitly.
 
 ## Project Structure & Module Organization
 
-- `plugin.toml` — manifest: id `isaddam.mybatisx`, `engines.openidea = "^1.22"`, commands,
+- `plugin.toml` — manifest: id `clarence404.mybatisx`, `engines.openidea = "^1.22"`, commands,
   views, capabilities, and `wasm = "dist/plugin.wasm"`.
 - `Cargo.toml` — standalone `cdylib`/`rlib` crate on Rust 2024, depending on the
   `openidea-plugin` SDK pinned to a release tag.
@@ -26,7 +26,7 @@ cargo test                      # unit tests, no IDE required
 openidea-plugin build .         # wasm32-wasip2 build to dist/, then package check
 openidea-plugin check .         # validate manifest, capabilities, component imports
 openidea-plugin link .          # load this folder in OpenIDEA for development
-openidea-plugin pack . --key F --publisher isaddam   # signed .oiplugin
+openidea-plugin pack . --key F --publisher clarence404   # signed .oiplugin
 ```
 
 每次代码改动完成后，必须主动执行 `openidea-plugin build .`，并通过当前开发链接

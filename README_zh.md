@@ -1,4 +1,4 @@
-# MyBatisX
+# MyBatisX for OpenIDEA
 
 把 IntelliJ 的 MybatisX 搬到 OpenIDEA：同样的小鸟图标，同样的用法。
 
@@ -45,7 +45,22 @@ Wrapper 还原。入口在左侧的小鸟面板和编辑器右键菜单。
 - Kotlin 的 Mapper 接口。
 - 批量插入等语句按数据库方言自动选择；Oracle 的写法用 `insertBatchWithAll`、`insertBatchWithUnion`。
 
+## 权限
+
+不访问网络，不启动进程，也不读写项目以外的文件。读取项目、读写当前文件和插件自己的存储是必需的，其余可选，安装时会询问：
+
+| 权限 | 用途 |
+| --- | --- |
+| `project.write` | 写 Mapper XML 和生成的代码。已有文件不覆盖，已有实体只补缺少的字段。 |
+| `database.sources` | 点「连接」或「运行 SQL」时，按 `application-dev.yml` 这类配置文件添加数据源。不读取生产配置（`prod`、`production`、`prd`、`release`、`uat`），密码存入 IDE 的安全存储。 |
+| `database.schema` | 代码生成时读取 Schema、表和字段。 |
+| `database.query` | 点「执行」时运行语句。只接受单条只读的 `SELECT` / `WITH`，写语句会被拒绝。 |
+| `run.output`、`clipboard`、`clipboard.read` | 显示和复制 SQL；只在你要求时读取剪贴板里的日志。 |
+
 ## 构建
+
+构建后在 **设置 › 插件** 里把这个文件夹作为开发中的插件加载。
+
 
 ```sh
 cargo test
