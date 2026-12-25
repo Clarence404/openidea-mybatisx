@@ -10,26 +10,38 @@ use crate::xml::{MapperXml, XmlNode, parse_mapper};
 pub fn preview_at_caret(ctx: &Invocation, arg: Option<&str>) -> Result<String, Error> {
     let editor = ctx
         .editor()
-        .ok_or_else(|| Error::Invalid("请先打开 Mapper XML".into()))?;
+        .ok_or_else(|| Error::Invalid(tr!("请先打开 Mapper XML", "Open a mapper XML first")))?;
     if editor.language() != "xml" {
-        return Err(Error::Invalid("请在 Mapper XML 语句中运行此命令".into()));
+        return Err(Error::Invalid(tr!(
+            "请在 Mapper XML 语句中运行此命令",
+            "Run this command inside a mapper XML statement"
+        )));
     }
     let doc = editor.document()?;
     let caret = editor
         .selections()?
         .first()
         .and_then(|selection| byte_at(&doc.text, selection.start))
-        .ok_or_else(|| Error::Invalid("无法定位光标".into()))?;
-    let mapper = parse_mapper(&doc.text).ok_or_else(|| Error::Invalid("不是 Mapper XML".into()))?;
+        .ok_or_else(|| Error::Invalid(tr!("无法定位光标", "The caret position is unknown")))?;
+    let mapper = parse_mapper(&doc.text)
+        .ok_or_else(|| Error::Invalid(tr!("不是 Mapper XML", "Not a mapper XML")))?;
     let statement = mapper
         .statements
         .iter()
         .find(|statement| statement.start <= caret && caret < statement.end)
-        .ok_or_else(|| Error::Invalid("请将光标放在 SQL 语句内".into()))?;
+        .ok_or_else(|| {
+            Error::Invalid(tr!(
+                "请将光标放在 SQL 语句内",
+                "Put the caret inside a SQL statement"
+            ))
+        })?;
     let params = match arg {
-        Some(json) => {
-            serde_json::from_str(json).map_err(|_| Error::Invalid("参数必须是 JSON 对象".into()))?
-        }
+        Some(json) => serde_json::from_str(json).map_err(|_| {
+            Error::Invalid(tr!(
+                "参数必须是 JSON 对象",
+                "The parameters must be a JSON object"
+            ))
+        })?,
         None => Value::Null,
     };
     let sql = if params.is_null() {
@@ -42,8 +54,17 @@ pub fn preview_at_caret(ctx: &Invocation, arg: Option<&str>) -> Result<String, E
     if host::copy_to_clipboard(&sql).is_ok() {
         return Ok(sql);
     }
-    host::input_multiline("MyBatisX SQL 预览（未授权剪贴板，可手动复制）", Some(&sql))?;
-    Ok("已打开 SQL 预览；剪贴板未授权，未自动复制".into())
+    host::input_multiline(
+        &tr!(
+            "MyBatisX SQL 预览（未授权剪贴板，可手动复制）",
+            "MyBatisX SQL preview (the clipboard is not allowed, copy it by hand)"
+        ),
+        Some(&sql),
+    )?;
+    Ok(tr!(
+        "已打开 SQL 预览；剪贴板未授权，未自动复制",
+        "SQL preview opened. It was not copied because the clipboard is not allowed"
+    ))
 }
 
 /// 没有参数时的预览：所有条件都算成立，`#{…}` 原样保留。
@@ -79,7 +100,10 @@ pub fn render_with_mapper_for_dialect(
     dialect: SqlDialect,
 ) -> Result<String, Error> {
     if !params.is_object() {
-        return Err(Error::Invalid("参数必须是 JSON 对象".into()));
+        return Err(Error::Invalid(tr!(
+            "参数必须是 JSON 对象",
+            "The parameters must be a JSON object"
+        )));
     }
     let ctx = RenderContext {
         source,
@@ -91,7 +115,10 @@ pub fn render_with_mapper_for_dialect(
     let sql = ctx.render(statement, &BTreeMap::new(), 0)?;
     let sql = sql.trim();
     if sql.is_empty() {
-        return Err(Error::Invalid("语句求值结果为空".into()));
+        return Err(Error::Invalid(tr!(
+            "语句求值结果为空",
+            "The statement renders to nothing"
+        )));
     }
     Ok(sql.to_owned())
 }
@@ -137,7 +164,10 @@ impl RenderContext<'_> {
         depth: usize,
     ) -> Result<String, Error> {
         if depth > 16 {
-            return Err(Error::Invalid("include 嵌套超过 16 层".into()));
+            return Err(Error::Invalid(tr!(
+                "include 嵌套超过 16 层",
+                "More than 16 nested includes"
+            )));
         }
         match node.tag.as_str() {
             "select" | "insert" | "update" | "delete" | "sql" => {
@@ -180,7 +210,10 @@ impl RenderContext<'_> {
             "include" => self.render_include(node, locals, depth),
             "bind" => Ok(String::new()),
             "property" | "when" | "otherwise" => self.render_children(node, locals, depth),
-            other => Err(Error::Invalid(format!("暂不支持动态标签 <{other}>"))),
+            other => Err(Error::Invalid(tr!(
+                "暂不支持动态标签 <{other}>",
+                "The tag <{other}> is not supported yet"
+            ))),
         }
     }
 
@@ -194,13 +227,21 @@ impl RenderContext<'_> {
             return Ok(String::new());
         }
         let Some(open_end) = opening_tag_end(self.source, node.start) else {
-            return Err(Error::Invalid(format!("<{}> 开始标签不完整", node.tag)));
+            return Err(Error::Invalid(tr!(
+                "<{}> 开始标签不完整",
+                "The opening tag <{}> is incomplete",
+                node.tag
+            )));
         };
         let Some(close_start) = self.source[open_end..node.end]
             .rfind("</")
             .map(|offset| open_end + offset)
         else {
-            return Err(Error::Invalid(format!("<{}> 结束标签不完整", node.tag)));
+            return Err(Error::Invalid(tr!(
+                "<{}> 结束标签不完整",
+                "The closing tag of <{}> is incomplete",
+                node.tag
+            )));
         };
         let mut out = String::new();
         let mut cursor = open_end;
@@ -228,12 +269,18 @@ impl RenderContext<'_> {
             return Ok(format!("{}{}{}", part("open"), body.trim(), part("close")));
         }
         let collection = node.attr_value("collection").unwrap_or("");
-        let value = self
-            .resolve(collection, locals)
-            .ok_or_else(|| Error::Invalid(format!("foreach 集合不存在：{collection}")))?;
-        let items = value
-            .as_array()
-            .ok_or_else(|| Error::Invalid(format!("foreach 集合不是数组：{collection}")))?;
+        let value = self.resolve(collection, locals).ok_or_else(|| {
+            Error::Invalid(tr!(
+                "foreach 集合不存在：{collection}",
+                "The foreach collection is missing: {collection}"
+            ))
+        })?;
+        let items = value.as_array().ok_or_else(|| {
+            Error::Invalid(tr!(
+                "foreach 集合不是数组：{collection}",
+                "The foreach collection is not an array: {collection}"
+            ))
+        })?;
         let item_name = node.attr_value("item").unwrap_or("item");
         let index_name = node.attr_value("index").unwrap_or("index");
         let separator = node.attr_value("separator").unwrap_or("");
@@ -257,13 +304,18 @@ impl RenderContext<'_> {
     ) -> Result<String, Error> {
         let refid = node
             .attr_value("refid")
-            .ok_or_else(|| Error::Invalid("<include> 缺少 refid".into()))?;
+            .ok_or_else(|| Error::Invalid(tr!("<include> 缺少 refid", "<include> has no refid")))?;
         let fragment = self
             .mapper
             .fragments
             .iter()
             .find(|fragment| fragment.attr_value("id") == Some(refid))
-            .ok_or_else(|| Error::Invalid(format!("找不到 <sql id=\"{refid}\">")))?;
+            .ok_or_else(|| {
+                Error::Invalid(tr!(
+                    "找不到 <sql id=\"{refid}\">",
+                    "<sql id=\"{refid}\"> was not found"
+                ))
+            })?;
         let mut scope = locals.clone();
         for child in &node.children {
             if child.tag != "property" {
@@ -293,9 +345,9 @@ impl RenderContext<'_> {
                 rest = &rest[start + end..];
                 continue;
             }
-            let value = self
-                .resolve(expr, locals)
-                .ok_or_else(|| Error::Invalid(format!("缺少参数：{expr}")))?;
+            let value = self.resolve(expr, locals).ok_or_else(|| {
+                Error::Invalid(tr!("缺少参数：{expr}", "Missing parameter: {expr}"))
+            })?;
             if kind == '#' {
                 out.push_str(&literal_for_dialect(&value, self.dialect)?);
             } else {
@@ -314,7 +366,10 @@ impl RenderContext<'_> {
         let mut parser = ExprParser::new(test, self.params, locals);
         let value = parser.parse_expression()?;
         if !parser.at_end() {
-            return Err(Error::Invalid(format!("无法解析 test 表达式：{test}")));
+            return Err(Error::Invalid(tr!(
+                "无法解析 test 表达式：{test}",
+                "The test expression could not be parsed: {test}"
+            )));
         }
         Ok(truthy(&value))
     }
@@ -334,15 +389,24 @@ fn next_placeholder(text: &str) -> Option<usize> {
 fn parse_placeholder(text: &str) -> Result<(char, &str, usize), Error> {
     let kind = text.chars().next().unwrap_or('#');
     if !matches!(kind, '#' | '$') || !text[kind.len_utf8()..].starts_with('{') {
-        return Err(Error::Invalid("无法识别参数占位符".into()));
+        return Err(Error::Invalid(tr!(
+            "无法识别参数占位符",
+            "Unknown parameter placeholder"
+        )));
     }
     let content = &text[kind.len_utf8() + 1..];
-    let close = content
-        .find('}')
-        .ok_or_else(|| Error::Invalid("参数占位符未闭合".into()))?;
+    let close = content.find('}').ok_or_else(|| {
+        Error::Invalid(tr!(
+            "参数占位符未闭合",
+            "The parameter placeholder is not closed"
+        ))
+    })?;
     let expr = content[..close].split(',').next().unwrap_or("").trim();
     if expr.is_empty() {
-        return Err(Error::Invalid("参数占位符为空".into()));
+        return Err(Error::Invalid(tr!(
+            "参数占位符为空",
+            "The parameter placeholder is empty"
+        )));
     }
     Ok((kind, expr, kind.len_utf8() + close + 2))
 }
@@ -420,11 +484,17 @@ fn literal_for_dialect(value: &Value, dialect: SqlDialect) -> Result<String, Err
         Value::Number(value) => Ok(value.to_string()),
         Value::String(value) => {
             if value.contains('\0') {
-                return Err(Error::Invalid("参数值不能包含 NUL 字符".into()));
+                return Err(Error::Invalid(tr!(
+                    "参数值不能包含 NUL 字符",
+                    "A parameter value cannot contain NUL"
+                )));
             }
             Ok(quote_string(value, dialect))
         }
-        _ => Err(Error::Invalid("参数仅支持标量值".into())),
+        _ => Err(Error::Invalid(tr!(
+            "参数仅支持标量值",
+            "A parameter must be a single value"
+        ))),
     }
 }
 
@@ -456,7 +526,10 @@ fn raw_value(value: &Value) -> Result<String, Error> {
         Value::Bool(value) => Ok(value.to_string()),
         Value::Number(value) => Ok(value.to_string()),
         Value::String(value) => Ok(value.clone()),
-        _ => Err(Error::Invalid("${} 仅支持标量值".into())),
+        _ => Err(Error::Invalid(tr!(
+            "${{}} 仅支持标量值",
+            "${{}} must be a single value"
+        ))),
     }
 }
 
@@ -542,19 +615,22 @@ fn strip_xml_blocks(text: &str) -> Result<String, Error> {
         out.push_str(&rest[..open]);
         let tail = &rest[open..];
         if let Some(content) = tail.strip_prefix("<!--") {
-            let end = content
-                .find("-->")
-                .ok_or_else(|| Error::Invalid("XML 注释未闭合".into()))?;
+            let end = content.find("-->").ok_or_else(|| {
+                Error::Invalid(tr!("XML 注释未闭合", "An XML comment is not closed"))
+            })?;
             rest = &content[end + 3..];
         } else if let Some(content) = tail.strip_prefix("<![CDATA[") {
-            let end = content
-                .find("]]>")
-                .ok_or_else(|| Error::Invalid("CDATA 未闭合".into()))?;
+            let end = content.find("]]>").ok_or_else(|| {
+                Error::Invalid(tr!("CDATA 未闭合", "A CDATA section is not closed"))
+            })?;
             out.push_str(&content[..end]);
             rest = &content[end + 3..];
         } else {
             // 子标签已经在 AST 中单独处理，文本区间里不应再出现可识别标签。
-            return Err(Error::Invalid("文本区间包含未解析的 XML 标签".into()));
+            return Err(Error::Invalid(tr!(
+                "文本区间包含未解析的 XML 标签",
+                "The text contains an XML tag that was not parsed"
+            )));
         }
     }
     Ok(out)
@@ -582,7 +658,7 @@ fn decode_entities(text: &str) -> Result<String, Error> {
         let tail = &rest[amp + 1..];
         let end = tail
             .find(';')
-            .ok_or_else(|| Error::Invalid("XML 实体未闭合".into()))?;
+            .ok_or_else(|| Error::Invalid(tr!("XML 实体未闭合", "An XML entity is not closed")))?;
         let entity = &tail[..end];
         match entity {
             "amp" => out.push('&'),
@@ -594,7 +670,12 @@ fn decode_entities(text: &str) -> Result<String, Error> {
                 let value = u32::from_str_radix(&entity[2..], 16)
                     .ok()
                     .and_then(char::from_u32)
-                    .ok_or_else(|| Error::Invalid(format!("无效 XML 实体：&{entity};")))?;
+                    .ok_or_else(|| {
+                        Error::Invalid(tr!(
+                            "无效 XML 实体：&{entity};",
+                            "Invalid XML entity: &{entity};"
+                        ))
+                    })?;
                 out.push(value);
             }
             _ if entity.starts_with('#') => {
@@ -602,10 +683,20 @@ fn decode_entities(text: &str) -> Result<String, Error> {
                     .parse::<u32>()
                     .ok()
                     .and_then(char::from_u32)
-                    .ok_or_else(|| Error::Invalid(format!("无效 XML 实体：&{entity};")))?;
+                    .ok_or_else(|| {
+                        Error::Invalid(tr!(
+                            "无效 XML 实体：&{entity};",
+                            "Invalid XML entity: &{entity};"
+                        ))
+                    })?;
                 out.push(value);
             }
-            _ => return Err(Error::Invalid(format!("无法解码 XML 实体：&{entity};"))),
+            _ => {
+                return Err(Error::Invalid(tr!(
+                    "无法解码 XML 实体：&{entity};",
+                    "Unknown XML entity: &{entity};"
+                )));
+            }
         }
         rest = &tail[end + 1..];
     }
@@ -707,11 +798,12 @@ impl<'a> ExprParser<'a> {
     }
 
     fn parse_primary(&mut self) -> Result<Value, Error> {
-        let token = self
-            .tokens
-            .get(self.pos)
-            .cloned()
-            .ok_or_else(|| Error::Invalid("test 表达式缺少操作数".into()))?;
+        let token = self.tokens.get(self.pos).cloned().ok_or_else(|| {
+            Error::Invalid(tr!(
+                "test 表达式缺少操作数",
+                "The test expression lacks an operand"
+            ))
+        })?;
         self.pos += 1;
         match token {
             Token::String(value) => Ok(Value::String(value)),
@@ -722,7 +814,10 @@ impl<'a> ExprParser<'a> {
             Token::LParen => {
                 let value = self.parse_expression()?;
                 if !matches!(self.peek(), Some(Token::RParen)) {
-                    return Err(Error::Invalid("test 表达式缺少右括号".into()));
+                    return Err(Error::Invalid(tr!(
+                        "test 表达式缺少右括号",
+                        "The test expression lacks a closing parenthesis"
+                    )));
                 }
                 self.pos += 1;
                 Ok(value)
@@ -732,17 +827,25 @@ impl<'a> ExprParser<'a> {
                     // list.size() / text.isEmpty() 这类常用 OGNL 方法。
                     self.pos += 1;
                     if !matches!(self.peek(), Some(Token::RParen)) {
-                        return Err(Error::Invalid("暂不支持带参数的 OGNL 方法".into()));
+                        return Err(Error::Invalid(tr!(
+                            "暂不支持带参数的 OGNL 方法",
+                            "OGNL methods with arguments are not supported yet"
+                        )));
                     }
                     self.pos += 1;
                     let method = format!("{name}()");
-                    return resolve_path(&method, self.locals, self.params)
-                        .ok_or_else(|| Error::Invalid(format!("无法求值：{method}")));
+                    return resolve_path(&method, self.locals, self.params).ok_or_else(|| {
+                        Error::Invalid(tr!("无法求值：{method}", "Cannot evaluate {method}"))
+                    });
                 }
-                resolve_path(&name, self.locals, self.params)
-                    .ok_or_else(|| Error::Invalid(format!("缺少参数：{name}")))
+                resolve_path(&name, self.locals, self.params).ok_or_else(|| {
+                    Error::Invalid(tr!("缺少参数：{name}", "Missing parameter: {name}"))
+                })
             }
-            _ => Err(Error::Invalid("test 表达式操作符位置错误".into())),
+            _ => Err(Error::Invalid(tr!(
+                "test 表达式操作符位置错误",
+                "An operator in the test expression is misplaced"
+            ))),
         }
     }
 

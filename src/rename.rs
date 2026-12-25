@@ -47,7 +47,10 @@ impl RenameProvider for MybatisRename {
         if new_name.trim().is_empty()
             || new_name.chars().any(|c| !(c.is_alphanumeric() || c == '_'))
         {
-            return Err(Error::Invalid("新名称只能包含字母、数字和下划线".into()));
+            return Err(Error::Invalid(tr!(
+                "新名称只能包含字母、数字和下划线",
+                "The new name can only contain letters, digits and underscores"
+            )));
         }
         let Some(byte) = byte_at(&doc.text, at) else {
             return Ok(Vec::new());

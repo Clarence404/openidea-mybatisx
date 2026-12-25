@@ -1,4 +1,6 @@
 //! MyBatisX for OpenIDEA：Mapper/XML 导航、补全、诊断、代码生成与格式化。
+#[macro_use]
+mod i18n;
 mod codegen;
 mod diagnostics;
 mod features;
@@ -38,7 +40,10 @@ struct MybatisX {
 
 impl Plugin for MybatisX {
     fn activate(&mut self, _ctx: &openidea_plugin::Context) -> Result<(), Error> {
-        host::log(openidea_plugin::LogLevel::Info, "MyBatisX 已激活");
+        host::log(
+            openidea_plugin::LogLevel::Info,
+            &tr!("MyBatisX 已激活", "MyBatisX is active"),
+        );
         let _ = host::schedule(file_icons::TIMER, file_icons::DELAY_MS);
         Ok(())
     }
@@ -59,7 +64,7 @@ impl Plugin for MybatisX {
         match id {
             "refresh" => {
                 view::refresh_panel(ctx)?;
-                Ok(Some("已刷新 MyBatisX".into()))
+                Ok(Some(tr!("已刷新 MyBatisX", "MyBatisX refreshed")))
             }
             "open-counterpart" => counterpart(ctx).map(Some),
             "generate-mapper-xml" => generate_xml(ctx).map(Some),
@@ -75,7 +80,7 @@ impl Plugin for MybatisX {
             "to-upper-camel" => convert_selection_case(ctx, true).map(Some),
             "run-sql-statement" => {
                 // 要读项目里的各个数据源配置；大项目或磁盘慢时会超过普通命令的 5 秒。
-                let task = host::begin_task("准备运行 SQL", false);
+                let task = host::begin_task(&tr!("准备运行 SQL", "Preparing to run SQL"), false);
                 let pending = sql_run::start_at_caret(ctx, arg)?;
                 drop(task);
                 let has_parameters = pending.has_parameters();
@@ -84,9 +89,9 @@ impl Plugin for MybatisX {
                 host::reveal_view("sql-params")?;
                 let _ = host::post_view_message("sql-params", &payload.to_string());
                 Ok(Some(if has_parameters {
-                    "等待填写 SQL 参数".into()
+                    tr!("等待填写 SQL 参数", "Waiting for the SQL parameters")
                 } else {
-                    "等待选择 SQL 连接配置".into()
+                    tr!("等待选择 SQL 连接配置", "Waiting for the connection to use")
                 }))
             }
             _ => Err(Error::NotFound(id.into())),
@@ -152,8 +157,12 @@ impl MybatisX {
                 let path = message["path"].as_str().unwrap_or("");
                 let id = message["statementId"].as_str().unwrap_or("");
                 // 连接和查询可能超过普通调用的 5 秒；任务期间放宽到 60 秒。
-                let task = host::begin_task(&format!("运行 SQL：{id}"), false);
-                task.report(0, None, Some("连接数据库并查询"));
+                let task = host::begin_task(&tr!("运行 SQL：{id}", "Run SQL: {id}"), false);
+                task.report(
+                    0,
+                    None,
+                    Some(&tr!("连接数据库并查询", "Connecting and running the query")),
+                );
                 let executed = sql_run::prepare(ctx, path, id)
                     .and_then(|pending| sql_run::execute_pending(ctx, &pending, config, &fields));
                 drop(task);
@@ -361,23 +370,33 @@ impl openidea_plugin::language_features::Injections for MybatisX {
 }
 
 fn counterpart(ctx: &Invocation) -> Result<String, Error> {
-    let editor = ctx
-        .editor()
-        .ok_or_else(|| Error::Invalid("请先打开 Mapper 接口或 XML".into()))?;
+    let editor = ctx.editor().ok_or_else(|| {
+        Error::Invalid(tr!(
+            "请先打开 Mapper 接口或 XML",
+            "Open a mapper interface or XML first"
+        ))
+    })?;
     let project = ctx
         .project()
-        .ok_or_else(|| Error::Invalid("没有打开的项目".into()))?;
+        .ok_or_else(|| Error::Invalid(tr!("没有打开的项目", "No project is open")))?;
     let doc = editor.document()?;
     if editor.language() == "xml" {
-        let xml =
-            xml::parse_mapper(&doc.text).ok_or_else(|| Error::Invalid("不是 Mapper XML".into()))?;
+        let xml = xml::parse_mapper(&doc.text)
+            .ok_or_else(|| Error::Invalid(tr!("不是 Mapper XML", "Not a mapper XML")))?;
         let namespace = xml
             .namespace
             .as_deref()
-            .ok_or_else(|| Error::Invalid("缺少 namespace".into()))?;
-        let (path, text) = project::find_java_by_namespace(&project, namespace)
-            .ok_or_else(|| Error::Invalid(format!("找不到接口 {namespace}")))?;
-        let java = java::parse_java(&text).ok_or_else(|| Error::Invalid("无法解析接口".into()))?;
+            .ok_or_else(|| Error::Invalid(tr!("缺少 namespace", "The namespace is missing")))?;
+        let (path, text) =
+            project::find_java_by_namespace(&project, namespace).ok_or_else(|| {
+                Error::Invalid(tr!(
+                    "找不到接口 {namespace}",
+                    "The interface {namespace} was not found"
+                ))
+            })?;
+        let java = java::parse_java(&text).ok_or_else(|| {
+            Error::Invalid(tr!("无法解析接口", "The interface could not be parsed"))
+        })?;
         let byte = editor
             .selections()?
             .first()
@@ -390,13 +409,25 @@ fn counterpart(ctx: &Invocation) -> Result<String, Error> {
         host::open_location(&path, range.start.line, range.start.character)?;
         Ok(path)
     } else {
-        let java = java::parse_java(&doc.text)
-            .ok_or_else(|| Error::Invalid("当前文件不是 Java 类型".into()))?;
+        let java = java::parse_java(&doc.text).ok_or_else(|| {
+            Error::Invalid(tr!(
+                "当前文件不是 Java 类型",
+                "This file is not a Java type"
+            ))
+        })?;
         if !java.is_mapper() {
-            return Err(Error::Invalid("当前文件不是 Mapper 接口".into()));
+            return Err(Error::Invalid(tr!(
+                "当前文件不是 Mapper 接口",
+                "This file is not a mapper interface"
+            )));
         }
         let (path, _) = project::find_xml(&project, &java);
-        let path = path.ok_or_else(|| Error::Invalid("没有找到对应的 Mapper XML".into()))?;
+        let path = path.ok_or_else(|| {
+            Error::Invalid(tr!(
+                "没有找到对应的 Mapper XML",
+                "No matching mapper XML was found"
+            ))
+        })?;
         let xml_text = project.read_file(&path)?;
         let position = editor
             .selections()?
@@ -433,6 +464,256 @@ fn statement_id_at(java: &java::JavaType, xml_text: &str, byte: usize) -> Option
         .attr("id")
         .map(|id| id.value_start)
 }
+
+fn generate_xml(ctx: &Invocation) -> Result<String, Error> {
+    let editor = ctx.editor().ok_or_else(|| {
+        Error::Invalid(tr!("请先打开 Mapper 接口", "Open a mapper interface first"))
+    })?;
+    let project = ctx
+        .project()
+        .ok_or_else(|| Error::Invalid(tr!("没有打开的项目", "No project is open")))?;
+    let doc = editor.document()?;
+    let java = java::parse_java(&doc.text).ok_or_else(|| {
+        Error::Invalid(tr!(
+            "当前文件不是 Java 类型",
+            "This file is not a Java type"
+        ))
+    })?;
+    let path = codegen::ensure_mapper_xml(&project, &editor.path(), &java)?;
+    host::open_location(&path, 0, 0)?;
+    Ok(tr!("已生成 {path}", "Generated {path}"))
+}
+
+fn format_current(ctx: &Invocation) -> Result<String, Error> {
+    let editor = ctx
+        .editor()
+        .ok_or_else(|| Error::Invalid(tr!("请先打开编辑器", "Open an editor first")))?;
+    let doc = editor.document()?;
+    if editor.language() == "sql" {
+        let formatted = format::format_sql(&doc.text);
+        let range = text::range(&doc.text, 0, doc.text.len());
+        editor.apply_edits(
+            doc.version,
+            &[TextEdit {
+                range,
+                text: formatted,
+            }],
+        )?;
+        return Ok(tr!("已格式化 SQL", "SQL formatted"));
+    }
+    let edits = language::format_mapper(&doc.text);
+    if edits.is_empty() {
+        return Ok(tr!("无需格式化", "Nothing to format"));
+    }
+    editor.apply_edits(doc.version, &edits)?;
+    Ok(tr!(
+        "已格式化 {} 条语句",
+        "Formatted {} statements",
+        edits.len()
+    ))
+}
+
+/// 用 `<![CDATA[...]]>` 包裹当前选中的 SQL 片段（一次可撤销编辑）。
+fn wrap_cdata(ctx: &Invocation) -> Result<String, Error> {
+    let editor = ctx
+        .editor()
+        .ok_or_else(|| Error::Invalid(tr!("请先打开编辑器", "Open an editor first")))?;
+    let doc = editor.document()?;
+    let selection = editor.selections()?.first().cloned().ok_or_else(|| {
+        Error::Invalid(tr!("请先选中要包裹的文本", "Select the text to wrap first"))
+    })?;
+    let (Some(start), Some(end)) = (
+        text::byte_at(&doc.text, selection.start),
+        text::byte_at(&doc.text, selection.end),
+    ) else {
+        return Err(Error::Invalid(tr!(
+            "选区无法定位",
+            "The selection could not be located"
+        )));
+    };
+    if start == end {
+        return Err(Error::Invalid(tr!(
+            "请先选中要包裹的文本",
+            "Select the text to wrap first"
+        )));
+    }
+    let selected = &doc.text[start..end];
+    if selected.contains("]]>") {
+        return Err(Error::Invalid(tr!(
+            "选中的文本包含 ]]>，CDATA 无法安全包裹",
+            "The selection contains ]]> and cannot be wrapped as CDATA"
+        )));
+    }
+    let trimmed = selected.trim();
+    if trimmed.starts_with("<![CDATA[") && trimmed.ends_with("]]>") {
+        return Err(Error::Invalid(tr!(
+            "选中的文本已经是 CDATA 片段",
+            "The selection is already a CDATA section"
+        )));
+    }
+    editor.apply_edits(
+        doc.version,
+        &[TextEdit {
+            range: text::range(&doc.text, start, end),
+            text: format!("<![CDATA[{selected}]]>"),
+        }],
+    )?;
+    Ok(tr!("已包裹为 CDATA", "Wrapped as CDATA"))
+}
+
+/// 把选中的列名/字段名转换为小驼峰或大驼峰并复制到剪贴板。
+fn convert_selection_case(ctx: &Invocation, upper_first: bool) -> Result<String, Error> {
+    let editor = ctx
+        .editor()
+        .ok_or_else(|| Error::Invalid(tr!("请先打开编辑器", "Open an editor first")))?;
+    let doc = editor.document()?;
+    let selection = editor.selections()?.first().cloned().ok_or_else(|| {
+        Error::Invalid(tr!(
+            "请先选中要转换的文本",
+            "Select the text to convert first"
+        ))
+    })?;
+    let (Some(start), Some(end)) = (
+        text::byte_at(&doc.text, selection.start),
+        text::byte_at(&doc.text, selection.end),
+    ) else {
+        return Err(Error::Invalid(tr!(
+            "选区无法定位",
+            "The selection could not be located"
+        )));
+    };
+    let selected = doc.text[start..end].trim();
+    if selected.is_empty() {
+        return Err(Error::Invalid(tr!(
+            "请先选中要转换的文本",
+            "Select the text to convert first"
+        )));
+    }
+    let converted = crate::text::to_camel_case(selected, upper_first);
+    host::copy_to_clipboard(&converted)?;
+    Ok(tr!("已复制：{converted}", "Copied: {converted}"))
+}
+
+fn open_source(ctx: &Invocation, arg: Option<&str>) -> Result<String, Error> {
+    let project = ctx
+        .project()
+        .ok_or_else(|| Error::Invalid(tr!("没有打开的项目", "No project is open")))?;
+    let Some(arg) = arg else {
+        return counterpart(ctx);
+    };
+    let (namespace, id) = arg.split_once('#').ok_or_else(|| {
+        Error::Invalid(tr!(
+            "参数格式应为 namespace#id",
+            "The argument must look like namespace#id"
+        ))
+    })?;
+    let (path, text) = project::find_java_by_namespace(&project, namespace).ok_or_else(|| {
+        Error::Invalid(tr!(
+            "找不到接口 {namespace}",
+            "The interface {namespace} was not found"
+        ))
+    })?;
+    let java = java::parse_java(&text)
+        .ok_or_else(|| Error::Invalid(tr!("无法解析接口", "The interface could not be parsed")))?;
+    let method = java.methods.iter().find(|m| m.name == id);
+    let range = method.map(|m| text::range(&text, m.name_start, m.name_end));
+    let position = range.map(|r| r.start).unwrap_or_default();
+    host::open_location(&path, position.line, position.character)?;
+    Ok(path)
+}
+
+fn generate_code(ctx: &Invocation, arg: Option<&str>) -> Result<String, Error> {
+    let project = ctx
+        .project()
+        .ok_or_else(|| Error::Invalid(tr!("没有打开的项目", "No project is open")))?;
+    let settings = GenSettings::load();
+    let table = match arg {
+        Some(v) if !v.trim().is_empty() => v.trim().to_owned(),
+        _ => choose_table(&project)?,
+    };
+    let (source_id, schema) = choose_source(&project)?;
+    let schema_info = project.database_table_schema(&openidea_plugin::DatabaseTableRef {
+        source_id,
+        catalog: None,
+        schema,
+        table: table.clone(),
+    })?;
+    let files = codegen::generate_from_table(&project, &table, &schema_info.columns, &settings)?;
+    host::notify(
+        NotificationLevel::Info,
+        &tr!("MyBatisX 代码生成", "MyBatisX code generation"),
+        &tr!("已生成 {} 个文件", "Generated {} files", files.len()),
+    );
+    Ok(files.join("\n"))
+}
+
+fn choose_table(project: &Project) -> Result<String, Error> {
+    let (source_id, schema) = choose_source(project)?;
+    let tables = project.database_tables(&source_id, &schema)?;
+    let items: Vec<openidea_plugin::PickItem> = tables
+        .iter()
+        .map(|t| {
+            let mut item = openidea_plugin::PickItem::new(&t.name, &t.name);
+            if let Some(comment) = &t.comment {
+                item = item.description(comment);
+            }
+            item
+        })
+        .collect();
+    host::pick(
+        &tr!("选择要生成的表", "Choose the table to generate from"),
+        &items,
+    )?
+    .ok_or(Error::Cancelled)
+}
+
+fn choose_source(project: &Project) -> Result<(String, String), Error> {
+    let sources = crate::project::connected_data_sources(project);
+    if sources.is_empty() {
+        return Err(Error::Invalid(tr!(
+            "没有已连接的数据源，请先在 Database 工具窗口连接",
+            "No data source is connected. Connect one in the Database tool window first"
+        )));
+    }
+    let source = if sources.len() == 1 {
+        sources[0].clone()
+    } else {
+        let items: Vec<_> = sources
+            .iter()
+            .map(|s| openidea_plugin::PickItem::new(&s.source_id, &s.name).description(&s.driver))
+            .collect();
+        let id = host::pick(&tr!("选择数据源", "Choose a data source"), &items)?
+            .ok_or(Error::Cancelled)?;
+        sources
+            .into_iter()
+            .find(|s| s.source_id == id)
+            .ok_or(Error::Cancelled)?
+    };
+    let schemas = project.database_schemas(&source.source_id)?;
+    let schema = if schemas.len() == 1 {
+        schemas[0].clone()
+    } else {
+        let items: Vec<_> = schemas
+            .iter()
+            .map(|s| openidea_plugin::PickItem::new(s, s))
+            .collect();
+        host::pick(&tr!("选择 schema", "Choose a schema"), &items)?.ok_or(Error::Cancelled)?
+    };
+    Ok((source.source_id, schema))
+}
+
+register_plugin!(
+    MybatisX,
+    providers,
+    completion_list,
+    views,
+    indexing,
+    diagnostics,
+    language_features,
+    search,
+    rename,
+    injections
+);
 
 #[cfg(test)]
 mod counterpart_tests {
@@ -494,216 +775,3 @@ mod counterpart_tests {
         assert!(method_for_xml_position(&java, &mapper, xml.find("<mapper").unwrap()).is_none());
     }
 }
-
-fn generate_xml(ctx: &Invocation) -> Result<String, Error> {
-    let editor = ctx
-        .editor()
-        .ok_or_else(|| Error::Invalid("请先打开 Mapper 接口".into()))?;
-    let project = ctx
-        .project()
-        .ok_or_else(|| Error::Invalid("没有打开的项目".into()))?;
-    let doc = editor.document()?;
-    let java = java::parse_java(&doc.text)
-        .ok_or_else(|| Error::Invalid("当前文件不是 Java 类型".into()))?;
-    let path = codegen::ensure_mapper_xml(&project, &editor.path(), &java)?;
-    host::open_location(&path, 0, 0)?;
-    Ok(format!("已生成 {path}"))
-}
-
-fn format_current(ctx: &Invocation) -> Result<String, Error> {
-    let editor = ctx
-        .editor()
-        .ok_or_else(|| Error::Invalid("请先打开编辑器".into()))?;
-    let doc = editor.document()?;
-    if editor.language() == "sql" {
-        let formatted = format::format_sql(&doc.text);
-        let range = text::range(&doc.text, 0, doc.text.len());
-        editor.apply_edits(
-            doc.version,
-            &[TextEdit {
-                range,
-                text: formatted,
-            }],
-        )?;
-        return Ok("已格式化 SQL".into());
-    }
-    let edits = language::format_mapper(&doc.text);
-    if edits.is_empty() {
-        return Ok("无需格式化".into());
-    }
-    editor.apply_edits(doc.version, &edits)?;
-    Ok(format!("已格式化 {} 条语句", edits.len()))
-}
-
-/// 用 `<![CDATA[...]]>` 包裹当前选中的 SQL 片段（一次可撤销编辑）。
-fn wrap_cdata(ctx: &Invocation) -> Result<String, Error> {
-    let editor = ctx
-        .editor()
-        .ok_or_else(|| Error::Invalid("请先打开编辑器".into()))?;
-    let doc = editor.document()?;
-    let selection = editor
-        .selections()?
-        .first()
-        .cloned()
-        .ok_or_else(|| Error::Invalid("请先选中要包裹的文本".into()))?;
-    let (Some(start), Some(end)) = (
-        text::byte_at(&doc.text, selection.start),
-        text::byte_at(&doc.text, selection.end),
-    ) else {
-        return Err(Error::Invalid("选区无法定位".into()));
-    };
-    if start == end {
-        return Err(Error::Invalid("请先选中要包裹的文本".into()));
-    }
-    let selected = &doc.text[start..end];
-    if selected.contains("]]>") {
-        return Err(Error::Invalid(
-            "选中的文本包含 ]]>，CDATA 无法安全包裹".into(),
-        ));
-    }
-    let trimmed = selected.trim();
-    if trimmed.starts_with("<![CDATA[") && trimmed.ends_with("]]>") {
-        return Err(Error::Invalid("选中的文本已经是 CDATA 片段".into()));
-    }
-    editor.apply_edits(
-        doc.version,
-        &[TextEdit {
-            range: text::range(&doc.text, start, end),
-            text: format!("<![CDATA[{selected}]]>"),
-        }],
-    )?;
-    Ok("已包裹为 CDATA".into())
-}
-
-/// 把选中的列名/字段名转换为小驼峰或大驼峰并复制到剪贴板。
-fn convert_selection_case(ctx: &Invocation, upper_first: bool) -> Result<String, Error> {
-    let editor = ctx
-        .editor()
-        .ok_or_else(|| Error::Invalid("请先打开编辑器".into()))?;
-    let doc = editor.document()?;
-    let selection = editor
-        .selections()?
-        .first()
-        .cloned()
-        .ok_or_else(|| Error::Invalid("请先选中要转换的文本".into()))?;
-    let (Some(start), Some(end)) = (
-        text::byte_at(&doc.text, selection.start),
-        text::byte_at(&doc.text, selection.end),
-    ) else {
-        return Err(Error::Invalid("选区无法定位".into()));
-    };
-    let selected = doc.text[start..end].trim();
-    if selected.is_empty() {
-        return Err(Error::Invalid("请先选中要转换的文本".into()));
-    }
-    let converted = crate::text::to_camel_case(selected, upper_first);
-    host::copy_to_clipboard(&converted)?;
-    Ok(format!("已复制：{converted}"))
-}
-
-fn open_source(ctx: &Invocation, arg: Option<&str>) -> Result<String, Error> {
-    let project = ctx
-        .project()
-        .ok_or_else(|| Error::Invalid("没有打开的项目".into()))?;
-    let Some(arg) = arg else {
-        return counterpart(ctx);
-    };
-    let (namespace, id) = arg
-        .split_once('#')
-        .ok_or_else(|| Error::Invalid("参数格式应为 namespace#id".into()))?;
-    let (path, text) = project::find_java_by_namespace(&project, namespace)
-        .ok_or_else(|| Error::Invalid(format!("找不到接口 {namespace}")))?;
-    let java = java::parse_java(&text).ok_or_else(|| Error::Invalid("无法解析接口".into()))?;
-    let method = java.methods.iter().find(|m| m.name == id);
-    let range = method.map(|m| text::range(&text, m.name_start, m.name_end));
-    let position = range.map(|r| r.start).unwrap_or_default();
-    host::open_location(&path, position.line, position.character)?;
-    Ok(path)
-}
-
-fn generate_code(ctx: &Invocation, arg: Option<&str>) -> Result<String, Error> {
-    let project = ctx
-        .project()
-        .ok_or_else(|| Error::Invalid("没有打开的项目".into()))?;
-    let settings = GenSettings::load();
-    let table = match arg {
-        Some(v) if !v.trim().is_empty() => v.trim().to_owned(),
-        _ => choose_table(&project)?,
-    };
-    let (source_id, schema) = choose_source(&project)?;
-    let schema_info = project.database_table_schema(&openidea_plugin::DatabaseTableRef {
-        source_id,
-        catalog: None,
-        schema,
-        table: table.clone(),
-    })?;
-    let files = codegen::generate_from_table(&project, &table, &schema_info.columns, &settings)?;
-    host::notify(
-        NotificationLevel::Info,
-        "MyBatisX 代码生成",
-        &format!("已生成 {} 个文件", files.len()),
-    );
-    Ok(files.join("\n"))
-}
-
-fn choose_table(project: &Project) -> Result<String, Error> {
-    let (source_id, schema) = choose_source(project)?;
-    let tables = project.database_tables(&source_id, &schema)?;
-    let items: Vec<openidea_plugin::PickItem> = tables
-        .iter()
-        .map(|t| {
-            let mut item = openidea_plugin::PickItem::new(&t.name, &t.name);
-            if let Some(comment) = &t.comment {
-                item = item.description(comment);
-            }
-            item
-        })
-        .collect();
-    host::pick("选择要生成的表", &items)?.ok_or(Error::Cancelled)
-}
-
-fn choose_source(project: &Project) -> Result<(String, String), Error> {
-    let sources = crate::project::connected_data_sources(project);
-    if sources.is_empty() {
-        return Err(Error::Invalid(
-            "没有已连接的数据源，请先在 Database 工具窗口连接".into(),
-        ));
-    }
-    let source = if sources.len() == 1 {
-        sources[0].clone()
-    } else {
-        let items: Vec<_> = sources
-            .iter()
-            .map(|s| openidea_plugin::PickItem::new(&s.source_id, &s.name).description(&s.driver))
-            .collect();
-        let id = host::pick("选择数据源", &items)?.ok_or(Error::Cancelled)?;
-        sources
-            .into_iter()
-            .find(|s| s.source_id == id)
-            .ok_or(Error::Cancelled)?
-    };
-    let schemas = project.database_schemas(&source.source_id)?;
-    let schema = if schemas.len() == 1 {
-        schemas[0].clone()
-    } else {
-        let items: Vec<_> = schemas
-            .iter()
-            .map(|s| openidea_plugin::PickItem::new(s, s))
-            .collect();
-        host::pick("选择 schema", &items)?.ok_or(Error::Cancelled)?
-    };
-    Ok((source.source_id, schema))
-}
-
-register_plugin!(
-    MybatisX,
-    providers,
-    completion_list,
-    views,
-    indexing,
-    diagnostics,
-    language_features,
-    search,
-    rename,
-    injections
-);

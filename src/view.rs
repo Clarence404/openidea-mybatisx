@@ -41,7 +41,10 @@ impl Views for PanelView {
         };
         match message["op"].as_str().unwrap_or("") {
             "ready" => {
-                let _task = host::begin_task("MyBatisX: 读取 Mapper", false);
+                let _task = host::begin_task(
+                    &tr!("MyBatisX: 读取 Mapper", "MyBatisX: Reading mappers"),
+                    false,
+                );
                 let payload = json!({
                     "op": "init",
                     "locale": host::locale(),
@@ -112,7 +115,7 @@ fn handle_rpc(method: &str, params: &Value, ctx: &Invocation) -> Result<Value, E
         "openLocation" => {
             let path = params["path"]
                 .as_str()
-                .ok_or_else(|| Error::Invalid("缺少文件路径".into()))?;
+                .ok_or_else(|| Error::Invalid(tr!("缺少文件路径", "The file path is missing")))?;
             let line = params["line"].as_u64().unwrap_or(0) as u32;
             let character = params["character"].as_u64().unwrap_or(0) as u32;
             host::open_location(path, line, character)?;
@@ -124,9 +127,9 @@ fn handle_rpc(method: &str, params: &Value, ctx: &Invocation) -> Result<Value, E
         ),
         "readClipboardLog" => {
             let content = host::read_clipboard()?;
-            let raw = content
-                .text
-                .ok_or_else(|| Error::Invalid("剪贴板没有文本".into()))?;
+            let raw = content.text.ok_or_else(|| {
+                Error::Invalid(tr!("剪贴板没有文本", "The clipboard has no text"))
+            })?;
             let mut result = convert_log(&raw, params["ignoredTables"].as_str().unwrap_or(""))?;
             result["raw"] = Value::String(raw);
             Ok(result)
@@ -140,11 +143,11 @@ fn handle_rpc(method: &str, params: &Value, ctx: &Invocation) -> Result<Value, E
             let source_id = params["sourceId"]
                 .as_str()
                 .filter(|value| !value.is_empty())
-                .ok_or_else(|| Error::Invalid("请选择数据源".into()))?;
+                .ok_or_else(|| Error::Invalid(tr!("请选择数据源", "Choose a data source")))?;
             let sql = params["sql"]
                 .as_str()
                 .filter(|value| !value.trim().is_empty())
-                .ok_or_else(|| Error::Invalid("SQL 为空".into()))?;
+                .ok_or_else(|| Error::Invalid(tr!("SQL 为空", "The SQL is empty")))?;
             let max_rows = params["maxRows"].as_u64().unwrap_or(100).min(1000) as u32;
             let result = crate::sql_run::execute_query(ctx, source_id, sql, max_rows)?;
             serde_json::to_value(result).map_err(|error| Error::Invalid(error.to_string()))
@@ -153,7 +156,7 @@ fn handle_rpc(method: &str, params: &Value, ctx: &Invocation) -> Result<Value, E
             let source_id = params["sourceId"]
                 .as_str()
                 .filter(|value| !value.is_empty())
-                .ok_or_else(|| Error::Invalid("请选择数据源".into()))?;
+                .ok_or_else(|| Error::Invalid(tr!("请选择数据源", "Choose a data source")))?;
             crate::sql_run::open_console(ctx, source_id, params["sql"].as_str())?;
             Ok(json!({"opened": true}))
         }
@@ -169,7 +172,7 @@ fn handle_rpc(method: &str, params: &Value, ctx: &Invocation) -> Result<Value, E
         "runCommand" => {
             let command = params["command"]
                 .as_str()
-                .ok_or_else(|| Error::Invalid("缺少命令 id".into()))?;
+                .ok_or_else(|| Error::Invalid(tr!("缺少命令 id", "The command id is missing")))?;
             let value = host::execute_command(command, None)?;
             Ok(json!({"result": value}))
         }
@@ -196,7 +199,7 @@ fn handle_rpc(method: &str, params: &Value, ctx: &Invocation) -> Result<Value, E
         "previewTemplate" => {
             let id = params["id"]
                 .as_str()
-                .ok_or_else(|| Error::Invalid("缺少模板 id".into()))?;
+                .ok_or_else(|| Error::Invalid(tr!("缺少模板 id", "The template id is missing")))?;
             let content = params["content"].as_str();
             let preview = match content {
                 Some(content) => templates::preview_content(id, content)?,
@@ -207,17 +210,17 @@ fn handle_rpc(method: &str, params: &Value, ctx: &Invocation) -> Result<Value, E
         "saveTemplate" => {
             let id = params["id"]
                 .as_str()
-                .ok_or_else(|| Error::Invalid("缺少模板 id".into()))?;
+                .ok_or_else(|| Error::Invalid(tr!("缺少模板 id", "The template id is missing")))?;
             let content = params["content"]
                 .as_str()
-                .ok_or_else(|| Error::Invalid("模板内容为空".into()))?;
+                .ok_or_else(|| Error::Invalid(tr!("模板内容为空", "The template is empty")))?;
             templates::save(id, content)?;
             Ok(json!({"templates": templates::all()}))
         }
         "resetTemplate" => {
             let id = params["id"]
                 .as_str()
-                .ok_or_else(|| Error::Invalid("缺少模板 id".into()))?;
+                .ok_or_else(|| Error::Invalid(tr!("缺少模板 id", "The template id is missing")))?;
             templates::reset(id)?;
             Ok(json!({"templates": templates::all()}))
         }
@@ -228,7 +231,7 @@ fn handle_rpc(method: &str, params: &Value, ctx: &Invocation) -> Result<Value, E
 fn codegen_options(ctx: &Invocation) -> Result<Value, Error> {
     let project = ctx
         .project()
-        .ok_or_else(|| Error::Invalid("没有打开的项目".into()))?;
+        .ok_or_else(|| Error::Invalid(tr!("没有打开的项目", "No project is open")))?;
     let sources: Vec<_> = crate::project::data_source_choices(&project)
         .into_iter()
         .map(|choice| {
@@ -250,22 +253,22 @@ fn codegen_options(ctx: &Invocation) -> Result<Value, Error> {
 fn codegen_schemas(params: &Value, ctx: &Invocation) -> Result<Value, Error> {
     let project = ctx
         .project()
-        .ok_or_else(|| Error::Invalid("没有打开的项目".into()))?;
+        .ok_or_else(|| Error::Invalid(tr!("没有打开的项目", "No project is open")))?;
     let source_id = params["sourceId"]
         .as_str()
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| Error::Invalid("请选择数据源".into()))?;
+        .ok_or_else(|| Error::Invalid(tr!("请选择数据源", "Choose a data source")))?;
     Ok(json!({"schemas": project.database_schemas(source_id)?}))
 }
 
 fn codegen_tables(params: &Value, ctx: &Invocation) -> Result<Value, Error> {
     let project = ctx
         .project()
-        .ok_or_else(|| Error::Invalid("没有打开的项目".into()))?;
+        .ok_or_else(|| Error::Invalid(tr!("没有打开的项目", "No project is open")))?;
     let source_id = params["sourceId"]
         .as_str()
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| Error::Invalid("请选择数据源".into()))?;
+        .ok_or_else(|| Error::Invalid(tr!("请选择数据源", "Choose a data source")))?;
     let schema = params["schema"].as_str().unwrap_or("");
     Ok(json!({"tables": project.database_tables(source_id, schema)?}))
 }
@@ -273,16 +276,16 @@ fn codegen_tables(params: &Value, ctx: &Invocation) -> Result<Value, Error> {
 fn codegen_table(params: &Value, ctx: &Invocation) -> Result<Value, Error> {
     let project = ctx
         .project()
-        .ok_or_else(|| Error::Invalid("没有打开的项目".into()))?;
+        .ok_or_else(|| Error::Invalid(tr!("没有打开的项目", "No project is open")))?;
     let source_id = params["sourceId"]
         .as_str()
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| Error::Invalid("请选择数据源".into()))?;
+        .ok_or_else(|| Error::Invalid(tr!("请选择数据源", "Choose a data source")))?;
     let schema = params["schema"].as_str().unwrap_or("");
     let table = params["table"]
         .as_str()
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| Error::Invalid("请选择数据表".into()))?;
+        .ok_or_else(|| Error::Invalid(tr!("请选择数据表", "Choose a table")))?;
     let info = project.database_table_schema(&openidea_plugin::DatabaseTableRef {
         source_id: source_id.to_owned(),
         catalog: None,
@@ -295,16 +298,16 @@ fn codegen_table(params: &Value, ctx: &Invocation) -> Result<Value, Error> {
 fn codegen_preview(params: &Value, ctx: &Invocation, write: bool) -> Result<Value, Error> {
     let project = ctx
         .project()
-        .ok_or_else(|| Error::Invalid("没有打开的项目".into()))?;
+        .ok_or_else(|| Error::Invalid(tr!("没有打开的项目", "No project is open")))?;
     let source_id = params["sourceId"]
         .as_str()
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| Error::Invalid("请选择数据源".into()))?;
+        .ok_or_else(|| Error::Invalid(tr!("请选择数据源", "Choose a data source")))?;
     let schema = params["schema"].as_str().unwrap_or("");
     let table = params["table"]
         .as_str()
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| Error::Invalid("请选择数据表".into()))?;
+        .ok_or_else(|| Error::Invalid(tr!("请选择数据表", "Choose a table")))?;
     let info = project.database_table_schema(&openidea_plugin::DatabaseTableRef {
         source_id: source_id.to_owned(),
         catalog: None,
@@ -332,21 +335,30 @@ fn codegen_preview(params: &Value, ctx: &Invocation, write: bool) -> Result<Valu
 pub(crate) fn render_dynamic_sql(params: &Value, ctx: &Invocation) -> Result<Value, Error> {
     let project = ctx
         .project()
-        .ok_or_else(|| Error::Invalid("没有打开的项目".into()))?;
+        .ok_or_else(|| Error::Invalid(tr!("没有打开的项目", "No project is open")))?;
     let path = params["path"]
         .as_str()
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| Error::Invalid("缺少 Mapper XML 路径".into()))?;
+        .ok_or_else(|| {
+            Error::Invalid(tr!(
+                "缺少 Mapper XML 路径",
+                "The mapper XML path is missing"
+            ))
+        })?;
     let id = params["id"]
         .as_str()
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| Error::Invalid("缺少语句 id".into()))?;
+        .ok_or_else(|| Error::Invalid(tr!("缺少语句 id", "The statement id is missing")))?;
     let source = project.read_file(path)?;
-    let mapper = crate::xml::parse_mapper(&source)
-        .ok_or_else(|| Error::Invalid("无法解析 Mapper XML".into()))?;
-    let statement = mapper
-        .statement(id)
-        .ok_or_else(|| Error::Invalid(format!("找不到语句 {id}")))?;
+    let mapper = crate::xml::parse_mapper(&source).ok_or_else(|| {
+        Error::Invalid(tr!(
+            "无法解析 Mapper XML",
+            "The mapper XML could not be parsed"
+        ))
+    })?;
+    let statement = mapper.statement(id).ok_or_else(|| {
+        Error::Invalid(tr!("找不到语句 {id}", "The statement {id} was not found"))
+    })?;
     let values = params.get("params").cloned().unwrap_or_else(|| json!({}));
     let sql = sql_preview::render_with_mapper(&source, &mapper, statement, &values)?;
     Ok(json!({"sql": sql, "kind": statement.tag}))
@@ -427,7 +439,7 @@ pub(crate) fn analyze_wrappers(params: &Value, ctx: &Invocation) -> Result<Value
 
 fn render_wrapper(params: &Value, ctx: &Invocation) -> Result<Value, Error> {
     let chain = crate::wrapper::Chain::from_json(&params["chain"])
-        .ok_or_else(|| Error::Invalid("缺少 Wrapper 链数据".into()))?;
+        .ok_or_else(|| Error::Invalid(tr!("缺少 Wrapper 链数据", "The wrapper data is missing")))?;
     let disabled: HashSet<String> = params["disabled"]
         .as_array()
         .map(|items| {
@@ -449,7 +461,10 @@ fn render_wrapper(params: &Value, ctx: &Invocation) -> Result<Value, Error> {
 
 fn convert_log(log: &str, ignored_raw: &str) -> Result<Value, Error> {
     if log.trim().is_empty() {
-        return Err(Error::Invalid("请粘贴 MyBatis SQL 日志".into()));
+        return Err(Error::Invalid(tr!(
+            "请粘贴 MyBatis SQL 日志",
+            "Paste a MyBatis SQL log"
+        )));
     }
     let ignored: Vec<String> = ignored_raw
         .split(',')
@@ -519,12 +534,14 @@ pub(crate) fn build_snapshot(ctx: &Invocation, refresh: bool) -> Value {
     };
     let root = project.root().unwrap_or_default();
     let generation = project.generation().unwrap_or(0);
+    // 检查结果里有文字，换了语言要重新生成。
+    let cache_key = format!("{root}|{}", crate::i18n::is_zh());
     if !refresh
         && let Some(cached) = SNAPSHOT_CACHE
             .with(|cache| cache.borrow().clone())
             .as_ref()
             .filter(|(cached_root, cached_generation, _)| {
-                cached_root == &root && *cached_generation == generation
+                cached_root == &cache_key && *cached_generation == generation
             })
             .map(|(_, _, snapshot)| snapshot.clone())
     {
@@ -619,7 +636,10 @@ pub(crate) fn build_snapshot(ctx: &Invocation, refresh: bool) -> Value {
                     mapper.java.name_end,
                     "warning",
                     "MB101",
-                    "找到同名 XML，但 namespace 与 Mapper 全限定名不匹配",
+                    &tr!(
+                        "找到同名 XML，但 namespace 与 Mapper 全限定名不匹配",
+                        "The XML of the same name has another namespace"
+                    ),
                 ));
             }
             None => {
@@ -636,7 +656,10 @@ pub(crate) fn build_snapshot(ctx: &Invocation, refresh: bool) -> Value {
                         method.name_end,
                         "warning",
                         "MB102",
-                        "缺少 SQL：没有注解 SQL，也没有匹配 namespace 的 XML",
+                        &tr!(
+                            "缺少 SQL：没有注解 SQL，也没有匹配 namespace 的 XML",
+                            "No SQL: no annotation and no XML with this namespace"
+                        ),
                     ));
                 }
             }
@@ -655,7 +678,10 @@ pub(crate) fn build_snapshot(ctx: &Invocation, refresh: bool) -> Value {
                             method.name_end,
                             "warning",
                             "MB103",
-                            "Mapper XML 缺少对应语句",
+                            &tr!(
+                                "Mapper XML 缺少对应语句",
+                                "No statement for this method in the mapper XML"
+                            ),
                         ));
                     }
                 }
@@ -676,7 +702,10 @@ pub(crate) fn build_snapshot(ctx: &Invocation, refresh: bool) -> Value {
                                     .map_or(statement.start, |a| a.value_end),
                                 "warning",
                                 "MB104",
-                                "XML 语句没有对应的 Mapper 方法",
+                                &tr!(
+                                    "XML 语句没有对应的 Mapper 方法",
+                                    "No mapper method for this statement"
+                                ),
                             ));
                         }
                     }
@@ -695,7 +724,10 @@ pub(crate) fn build_snapshot(ctx: &Invocation, refresh: bool) -> Value {
                                     body_at + r.end,
                                     "warning",
                                     "MB105",
-                                    "不建议使用 ${} 文本拼接，存在 SQL 注入风险",
+                                    &tr!(
+                                        "不建议使用 ${{}} 文本拼接，存在 SQL 注入风险",
+                                        "${{}} pastes text into the SQL and allows SQL injection"
+                                    ),
                                 ));
                             }
                         }
@@ -710,7 +742,10 @@ pub(crate) fn build_snapshot(ctx: &Invocation, refresh: bool) -> Value {
                                 attr.value_end,
                                 "warning",
                                 "MB106",
-                                "写语句没有 WHERE 条件，会作用到整张表",
+                                &tr!(
+                                    "写语句没有 WHERE 条件，会作用到整张表",
+                                    "No WHERE: this writes the whole table"
+                                ),
                             ));
                         }
                     }
@@ -741,7 +776,7 @@ pub(crate) fn build_snapshot(ctx: &Invocation, refresh: bool) -> Value {
         "defaultDialect": default_dialect,
     });
     SNAPSHOT_CACHE.with(|cache| {
-        *cache.borrow_mut() = Some((root.clone(), generation, snapshot.clone()));
+        *cache.borrow_mut() = Some((cache_key.clone(), generation, snapshot.clone()));
     });
     snapshot
 }

@@ -2,15 +2,6 @@ import { bridge } from "./bridge.js";
 import { text } from "./i18n.js";
 import { errorMessage, escapeHtml } from "./util.js";
 
-const ISSUES_EN = {
-  MB101: "The XML of the same name has another namespace",
-  MB102: "No SQL: no annotation and no XML with this namespace",
-  MB103: "No statement for this method in the mapper XML",
-  MB104: "No mapper method for this statement",
-  MB105: "${} pastes text into the SQL and allows SQL injection",
-  MB106: "No WHERE: this writes the whole table",
-};
-
 let selectedFqn = "";
 let selectedMethod = "";
 let detailMode = "method";
@@ -273,7 +264,7 @@ function issueList(snapshot, zh) {
           data-path="${escapeHtml(issue.path)}" data-line="${line}" data-character="${character}">
           <div>
             <span class="mb-severity ${escapeHtml(issue.severity)}">[${escapeHtml(issue.code)}]</span>
-            ${escapeHtml(zh ? issue.message : ISSUES_EN[issue.code] || issue.message)}
+            ${escapeHtml(issue.message)}
           </div>
           <button class="mb-btn" data-open="issue"
             data-path="${escapeHtml(issue.path)}" data-line="${line}" data-character="${character}">L${line + 1}</button>

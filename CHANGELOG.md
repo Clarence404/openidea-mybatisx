@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.4
+
+- Everything follows the language of OpenIDEA. Errors, notifications, inspections, the Run SQL dialog, the
+  results and the settings were only in Chinese; they are now in English unless the IDE is in Chinese.
+- Comments in generated code follow the language too. Templates you saved are kept.
+- Choosing a module is asked for in a plain note instead of a red one.
+
 ## 0.3.3
 
 - Running SQL from the panel only accepts a single query. An UPDATE or DELETE from a pasted log used to

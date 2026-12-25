@@ -74,16 +74,20 @@ pub struct SqlExecution {
 pub fn start_at_caret(ctx: &Invocation, argument: Option<&str>) -> Result<PendingSqlRun, Error> {
     let editor = ctx
         .editor()
-        .ok_or_else(|| Error::Invalid("请先打开 Mapper XML".into()))?;
+        .ok_or_else(|| Error::Invalid(tr!("请先打开 Mapper XML", "Open a mapper XML first")))?;
     if editor.language() != "xml" {
-        return Err(Error::Invalid("请在 Mapper XML 语句中运行此命令".into()));
+        return Err(Error::Invalid(tr!(
+            "请在 Mapper XML 语句中运行此命令",
+            "Run this command inside a mapper XML statement"
+        )));
     }
     let doc = editor.document()?;
-    let mapper = parse_mapper(&doc.text).ok_or_else(|| Error::Invalid("不是 Mapper XML".into()))?;
+    let mapper = parse_mapper(&doc.text)
+        .ok_or_else(|| Error::Invalid(tr!("不是 Mapper XML", "Not a mapper XML")))?;
     let statement = select_statement(&doc.text, &mapper, editor.selections()?, argument)?;
     let id = statement
         .attr_value("id")
-        .ok_or_else(|| Error::Invalid("语句缺少 id".into()))?;
+        .ok_or_else(|| Error::Invalid(tr!("语句缺少 id", "The statement has no id")))?;
     prepare(ctx, &editor.path(), id)
 }
 
@@ -92,13 +96,16 @@ pub fn start_at_caret(ctx: &Invocation, argument: Option<&str>) -> Result<Pendin
 pub fn prepare(ctx: &Invocation, path: &str, id: &str) -> Result<PendingSqlRun, Error> {
     let project = ctx
         .project()
-        .ok_or_else(|| Error::Invalid("没有打开的项目".into()))?;
+        .ok_or_else(|| Error::Invalid(tr!("没有打开的项目", "No project is open")))?;
     let source = project.read_file(path)?;
-    let mapper = parse_mapper(&source).ok_or_else(|| Error::Invalid("不是 Mapper XML".into()))?;
-    let statement = mapper
-        .statement(id)
-        .cloned()
-        .ok_or_else(|| Error::Invalid(format!("找不到 SQL 语句：{id}")))?;
+    let mapper = parse_mapper(&source)
+        .ok_or_else(|| Error::Invalid(tr!("不是 Mapper XML", "Not a mapper XML")))?;
+    let statement = mapper.statement(id).cloned().ok_or_else(|| {
+        Error::Invalid(tr!(
+            "找不到 SQL 语句：{id}",
+            "The SQL statement was not found: {id}"
+        ))
+    })?;
     ensure_safe_statement(&source, &mapper, &statement)?;
     let mut params = collect_statement_params(&source, &mapper, &statement);
     apply_java_types(&project, &source, &mapper, &statement, &mut params);
@@ -118,13 +125,16 @@ pub fn prepare(ctx: &Invocation, path: &str, id: &str) -> Result<PendingSqlRun, 
 pub fn sample_params(ctx: &Invocation, path: &str, id: &str) -> Result<Value, Error> {
     let project = ctx
         .project()
-        .ok_or_else(|| Error::Invalid("没有打开的项目".into()))?;
+        .ok_or_else(|| Error::Invalid(tr!("没有打开的项目", "No project is open")))?;
     let source = project.read_file(path)?;
-    let mapper = parse_mapper(&source).ok_or_else(|| Error::Invalid("不是 Mapper XML".into()))?;
-    let statement = mapper
-        .statement(id)
-        .cloned()
-        .ok_or_else(|| Error::Invalid(format!("找不到 SQL 语句：{id}")))?;
+    let mapper = parse_mapper(&source)
+        .ok_or_else(|| Error::Invalid(tr!("不是 Mapper XML", "Not a mapper XML")))?;
+    let statement = mapper.statement(id).cloned().ok_or_else(|| {
+        Error::Invalid(tr!(
+            "找不到 SQL 语句：{id}",
+            "The SQL statement was not found: {id}"
+        ))
+    })?;
     let mut params = collect_statement_params(&source, &mapper, &statement);
     apply_java_types(&project, &source, &mapper, &statement, &mut params);
     let names: Vec<_> = params.iter().map(|p| p.name.clone()).collect();
@@ -233,6 +243,7 @@ fn param_type_of(ty: &str) -> Option<SqlParamType> {
 pub fn dialog_payload(pending: &PendingSqlRun) -> Value {
     json!({
         "op": "init",
+        "locale": host::locale(),
         "path": pending.path,
         "statementId": pending.statement.attr_value("id").unwrap_or("SQL"),
         "statementTag": pending.statement.tag.to_ascii_lowercase(),
@@ -303,7 +314,12 @@ pub fn execute_pending(
         .configs
         .iter()
         .find(|config| config.path == config_path)
-        .ok_or_else(|| Error::Invalid("请选择有效的 SQL 连接配置文件".into()))?;
+        .ok_or_else(|| {
+            Error::Invalid(tr!(
+                "请选择有效的 SQL 连接配置文件",
+                "Choose a valid connection configuration"
+            ))
+        })?;
     let params = form_parameters(&pending.params, fields)?;
     let dialect = SqlDialect::from_driver(&config.source.driver);
     let sql = render_with_mapper_for_dialect(
@@ -324,9 +340,10 @@ fn ensure_safe_statement(
     statement: &XmlNode,
 ) -> Result<(), Error> {
     if !statement.tag.eq_ignore_ascii_case("select") {
-        return Err(Error::Invalid(
-            "当前语句不支持运行，仅支持执行 SELECT 查询语句".into(),
-        ));
+        return Err(Error::Invalid(tr!(
+            "当前语句不支持运行，仅支持执行 SELECT 查询语句",
+            "Only SELECT statements can be run"
+        )));
     }
     ensure_no_raw_interpolation(source, mapper, statement, 0)
 }
@@ -339,7 +356,10 @@ fn ensure_no_raw_interpolation(
     depth: usize,
 ) -> Result<(), Error> {
     if depth > 16 {
-        return Err(Error::Invalid("include 嵌套超过 16 层".into()));
+        return Err(Error::Invalid(tr!(
+            "include 嵌套超过 16 层",
+            "More than 16 nested includes"
+        )));
     }
     if node.tag == "include" {
         for child in &node.children {
@@ -347,10 +367,10 @@ fn ensure_no_raw_interpolation(
                 && let Some(value) = child.attr_value("value")
                 && contains_raw_interpolation(value)
             {
-                return Err(Error::Invalid(
-                    "安全限制：不支持运行包含 ${} 文本拼接占位符的语句，请改用 #{} 参数占位符"
-                        .into(),
-                ));
+                return Err(Error::Invalid(tr!(
+                    "安全限制：不支持运行包含 ${{}} 文本拼接占位符的语句，请改用 #{{}} 参数占位符",
+                    "For safety, statements with ${{}} are not run. Use #{{}} instead"
+                )));
             }
         }
         if let Some(refid) = node.attr_value("refid")
@@ -375,17 +395,19 @@ fn ensure_no_raw_interpolation(
             continue;
         }
         if contains_raw_interpolation(&strip_xml_comments(&source[cursor..child.start])) {
-            return Err(Error::Invalid(
-                "安全限制：不支持运行包含 ${} 文本拼接占位符的语句，请改用 #{} 参数占位符".into(),
-            ));
+            return Err(Error::Invalid(tr!(
+                "安全限制：不支持运行包含 ${{}} 文本拼接占位符的语句，请改用 #{{}} 参数占位符",
+                "For safety, statements with ${{}} are not run. Use #{{}} instead"
+            )));
         }
         ensure_no_raw_interpolation(source, mapper, child, depth)?;
         cursor = child.end;
     }
     if contains_raw_interpolation(&strip_xml_comments(&source[cursor..close_start])) {
-        return Err(Error::Invalid(
-            "安全限制：不支持运行包含 ${} 文本拼接占位符的语句，请改用 #{} 参数占位符".into(),
-        ));
+        return Err(Error::Invalid(tr!(
+            "安全限制：不支持运行包含 ${{}} 文本拼接占位符的语句，请改用 #{{}} 参数占位符",
+            "For safety, statements with ${{}} are not run. Use #{{}} instead"
+        )));
     }
     Ok(())
 }
@@ -409,7 +431,10 @@ enum SqlToken {
 /// 严格校验渲染后的最终 SQL 为单条只读查询语句，阻止写操作、多语句及行锁子句。
 fn ensure_readonly_query(sql: &str, dialect: SqlDialect) -> Result<(), Error> {
     if sql.contains('\0') {
-        return Err(Error::Invalid("SQL 不能包含 NUL 字符".into()));
+        return Err(Error::Invalid(tr!(
+            "SQL 不能包含 NUL 字符",
+            "The SQL cannot contain NUL"
+        )));
     }
     match dialect {
         // MySQL/MariaDB 的反斜杠转义受 sql_mode 影响，PostgreSQL 受
@@ -438,24 +463,27 @@ fn validate_readonly_tokens(tokens: &[SqlToken]) -> Result<(), Error> {
         tokens.pop();
     }
     if tokens.is_empty() {
-        return Err(Error::Invalid("SQL 语句为空".into()));
+        return Err(Error::Invalid(tr!("SQL 语句为空", "The SQL is empty")));
     }
     if tokens.contains(&SqlToken::Semicolon) {
-        return Err(Error::Invalid(
-            "安全限制：仅允许执行单条只读查询，不支持多语句 SQL".into(),
-        ));
+        return Err(Error::Invalid(tr!(
+            "安全限制：仅允许执行单条只读查询，不支持多语句 SQL",
+            "For safety, only one read-only query can be run at a time"
+        )));
     }
     let first_non_paren = tokens
         .iter()
         .find(|token| !matches!(token, SqlToken::LParen));
     let Some(SqlToken::Word(leading)) = first_non_paren else {
-        return Err(Error::Invalid(
-            "安全限制：仅允许执行 SELECT / WITH 只读查询语句".into(),
-        ));
+        return Err(Error::Invalid(tr!(
+            "安全限制：仅允许执行 SELECT / WITH 只读查询语句",
+            "For safety, only read-only SELECT / WITH queries can be run"
+        )));
     };
     if !matches!(leading.as_str(), "SELECT" | "WITH") {
-        return Err(Error::Invalid(format!(
-            "安全限制：仅允许执行 SELECT / WITH 只读查询，已拒绝 {leading} 语句"
+        return Err(Error::Invalid(tr!(
+            "安全限制：仅允许执行 SELECT / WITH 只读查询，已拒绝 {leading} 语句",
+            "For safety, only read-only SELECT / WITH queries can be run. {leading} was refused"
         )));
     }
     if leading == "WITH"
@@ -463,9 +491,10 @@ fn validate_readonly_tokens(tokens: &[SqlToken]) -> Result<(), Error> {
             .iter()
             .any(|token| matches!(token, SqlToken::Word(w) if w == "SELECT"))
     {
-        return Err(Error::Invalid(
-            "安全限制：WITH 查询必须包含只读 SELECT 语句".into(),
-        ));
+        return Err(Error::Invalid(tr!(
+            "安全限制：WITH 查询必须包含只读 SELECT 语句",
+            "For safety, a WITH query must contain a read-only SELECT"
+        )));
     }
     for (index, token) in tokens.iter().enumerate() {
         let SqlToken::Word(word) = token else {
@@ -481,23 +510,26 @@ fn validate_readonly_tokens(tokens: &[SqlToken]) -> Result<(), Error> {
             | "RENAME" | "GRANT" | "REVOKE" | "COMMIT" | "ROLLBACK" | "SAVEPOINT" | "CALL"
             | "EXEC" | "EXECUTE" | "COPY" | "LOAD" | "IMPORT" | "PRAGMA" | "VACUUM" | "ATTACH"
             | "DETACH" | "INTO" | "OUTFILE" | "DUMPFILE" | "LOCK" | "UNLOCK" => {
-                return Err(Error::Invalid(format!(
-                    "安全限制：只读查询中禁止使用 {word} 关键字"
+                return Err(Error::Invalid(tr!(
+                    "安全限制：只读查询中禁止使用 {word} 关键字",
+                    "For safety, {word} is not allowed in a read-only query"
                 )));
             }
             "SET" => {
                 // 允许 CAST(... AS CHAR CHARACTER SET utf8mb4) 中的字符集声明。
                 if !matches!(prev, Some(SqlToken::Word(prev_word)) if prev_word == "CHARACTER") {
-                    return Err(Error::Invalid(
-                        "安全限制：只读查询中禁止使用 SET 关键字".into(),
-                    ));
+                    return Err(Error::Invalid(tr!(
+                        "安全限制：只读查询中禁止使用 SET 关键字",
+                        "For safety, SET is not allowed in a read-only query"
+                    )));
                 }
             }
             "REPLACE" | "TRUNCATE" => {
                 // 允许标量函数调用 REPLACE(...) / TRUNCATE(...)，拦截写操作语句。
                 if !matches!(next, Some(SqlToken::LParen)) {
-                    return Err(Error::Invalid(format!(
-                        "安全限制：只读查询中禁止使用 {word} 语句"
+                    return Err(Error::Invalid(tr!(
+                        "安全限制：只读查询中禁止使用 {word} 语句",
+                        "For safety, {word} statements are not allowed in a read-only query"
                     )));
                 }
             }
@@ -513,9 +545,10 @@ fn validate_readonly_tokens(tokens: &[SqlToken]) -> Result<(), Error> {
                         && matches!(next2, Some(SqlToken::Word(w)) if w == "KEY")
                         && matches!(next3, Some(SqlToken::Word(w)) if w == "UPDATE"));
                 if is_row_lock {
-                    return Err(Error::Invalid(
-                        "安全限制：不支持执行带行锁子句（FOR UPDATE / FOR SHARE）的查询".into(),
-                    ));
+                    return Err(Error::Invalid(tr!(
+                        "安全限制：不支持执行带行锁子句（FOR UPDATE / FOR SHARE）的查询",
+                        "For safety, queries that lock rows (FOR UPDATE / FOR SHARE) are not run"
+                    )));
                 }
             }
             _ => {}
@@ -566,9 +599,10 @@ fn tokenize_sql(
                     || sql[i + 2..].starts_with("M!")
                     || sql[i + 2..].starts_with("m!"))
             {
-                return Err(Error::Invalid(
-                    "安全限制：不支持包含可执行条件注释 /*! ... */ 或 /*M! ... */ 的 SQL".into(),
-                ));
+                return Err(Error::Invalid(tr!(
+                    "安全限制：不支持包含可执行条件注释 /*! ... */ 或 /*M! ... */ 的 SQL",
+                    "For safety, SQL with executable comments /*! ... */ or /*M! ... */ is not run"
+                )));
             }
             let nested = matches!(
                 dialect,
@@ -588,7 +622,10 @@ fn tokenize_sql(
                 }
             }
             if depth > 0 {
-                return Err(Error::Invalid("SQL 块注释未闭合".into()));
+                return Err(Error::Invalid(tr!(
+                    "SQL 块注释未闭合",
+                    "A SQL block comment is not closed"
+                )));
             }
             continue;
         }
@@ -619,14 +656,24 @@ fn tokenize_sql(
                 b'\'',
                 true,
                 allow_backslash,
-                "SQL 字符串字面量未闭合",
+                &tr!("SQL 字符串字面量未闭合", "A SQL string is not closed"),
             )?;
             tokens.push(SqlToken::StringLiteral);
             continue;
         }
         if ch == '"' {
             let allow_backslash = dialect == SqlDialect::ClickHouse;
-            i = consume_quoted(sql, i, b'"', true, allow_backslash, "SQL 引号标识符未闭合")?;
+            i = consume_quoted(
+                sql,
+                i,
+                b'"',
+                true,
+                allow_backslash,
+                &tr!(
+                    "SQL 引号标识符未闭合",
+                    "A quoted SQL identifier is not closed"
+                ),
+            )?;
             tokens.push(SqlToken::QuotedIdent);
             continue;
         }
@@ -643,7 +690,10 @@ fn tokenize_sql(
                 b'`',
                 true,
                 allow_backslash,
-                "SQL 反引号标识符未闭合",
+                &tr!(
+                    "SQL 反引号标识符未闭合",
+                    "A backquoted SQL identifier is not closed"
+                ),
             )?;
             tokens.push(SqlToken::QuotedIdent);
             continue;
@@ -714,13 +764,20 @@ fn consume_prefixed_string(
                     b'\'',
                     true,
                     false,
-                    "SQL 字符串字面量未闭合",
+                    &tr!("SQL 字符串字面量未闭合", "A SQL string is not closed"),
                 )
                 .map(|end| Some((end, SqlToken::StringLiteral)));
             }
             if starts_with_ignore_ascii_case(rest, "e'") {
-                return consume_quoted(sql, start + 1, b'\'', true, true, "SQL 字符串字面量未闭合")
-                    .map(|end| Some((end, SqlToken::StringLiteral)));
+                return consume_quoted(
+                    sql,
+                    start + 1,
+                    b'\'',
+                    true,
+                    true,
+                    &tr!("SQL 字符串字面量未闭合", "A SQL string is not closed"),
+                )
+                .map(|end| Some((end, SqlToken::StringLiteral)));
             }
             if ["n'", "b'", "x'"]
                 .iter()
@@ -732,7 +789,7 @@ fn consume_prefixed_string(
                     b'\'',
                     true,
                     false,
-                    "SQL 字符串字面量未闭合",
+                    &tr!("SQL 字符串字面量未闭合", "A SQL string is not closed"),
                 )
                 .map(|end| Some((end, SqlToken::StringLiteral)));
             }
@@ -745,7 +802,7 @@ fn consume_prefixed_string(
                     b'\'',
                     true,
                     backslash_escapes,
-                    "SQL 字符串字面量未闭合",
+                    &tr!("SQL 字符串字面量未闭合", "A SQL string is not closed"),
                 )
                 .map(|end| Some((end, SqlToken::StringLiteral)));
             }
@@ -758,7 +815,7 @@ fn consume_prefixed_string(
                     b'\'',
                     true,
                     false,
-                    "SQL 字符串字面量未闭合",
+                    &tr!("SQL 字符串字面量未闭合", "A SQL string is not closed"),
                 )
                 .map(|end| Some((end, SqlToken::StringLiteral)));
             }
@@ -830,23 +887,37 @@ fn consume_bracket(sql: &str, start: usize, allow_double: bool) -> Result<usize,
         }
         i += sql[i..].chars().next().map_or(1, char::len_utf8);
     }
-    Err(Error::Invalid("SQL 方括号标识符未闭合".into()))
+    Err(Error::Invalid(tr!(
+        "SQL 方括号标识符未闭合",
+        "A bracketed SQL identifier is not closed"
+    )))
 }
 
 fn consume_oracle_q_quote(sql: &str, delimiter_start: usize) -> Result<usize, Error> {
     let bytes = sql.as_bytes();
     let Some(&delimiter) = bytes.get(delimiter_start) else {
-        return Err(Error::Invalid("Oracle q-quote 字符串未闭合".into()));
+        return Err(Error::Invalid(tr!(
+            "Oracle q-quote 字符串未闭合",
+            "An Oracle q-quote string is not closed"
+        )));
     };
     if delimiter > 0x7f {
-        return Err(Error::Invalid("Oracle q-quote 仅支持 ASCII 分隔符".into()));
+        return Err(Error::Invalid(tr!(
+            "Oracle q-quote 仅支持 ASCII 分隔符",
+            "An Oracle q-quote delimiter must be ASCII"
+        )));
     }
     let closing = match delimiter {
         b'[' => b']',
         b'{' => b'}',
         b'(' => b')',
         b'<' => b'>',
-        b'\'' => return Err(Error::Invalid("Oracle q-quote 分隔符无效".into())),
+        b'\'' => {
+            return Err(Error::Invalid(tr!(
+                "Oracle q-quote 分隔符无效",
+                "Invalid Oracle q-quote delimiter"
+            )));
+        }
         _ => delimiter,
     };
     let mut i = delimiter_start + 1;
@@ -856,7 +927,10 @@ fn consume_oracle_q_quote(sql: &str, delimiter_start: usize) -> Result<usize, Er
         }
         i += sql[i..].chars().next().map_or(1, char::len_utf8);
     }
-    Err(Error::Invalid("Oracle q-quote 字符串未闭合".into()))
+    Err(Error::Invalid(tr!(
+        "Oracle q-quote 字符串未闭合",
+        "An Oracle q-quote string is not closed"
+    )))
 }
 
 /// 识别 PostgreSQL/ClickHouse 的 dollar-quoted 字符串起始标记（`$$` 或 `$tag$`）。
@@ -900,7 +974,10 @@ fn consume_dollar_quote(
         return Ok(Some(content_start + relative_end + tag_len));
     }
     if require_closing {
-        return Err(Error::Invalid("SQL 美元引号字符串未闭合".into()));
+        return Err(Error::Invalid(tr!(
+            "SQL 美元引号字符串未闭合",
+            "A dollar-quoted SQL string is not closed"
+        )));
     }
     Ok(None)
 }
@@ -910,16 +987,19 @@ fn form_parameters(params: &[SqlParamSpec], fields: &Value) -> Result<Value, Err
     if params.is_empty() {
         return Ok(Value::Object(Map::new()));
     }
-    let fields = fields
-        .as_object()
-        .ok_or_else(|| Error::Invalid("SQL 参数表单格式错误".into()))?;
+    let fields = fields.as_object().ok_or_else(|| {
+        Error::Invalid(tr!(
+            "SQL 参数表单格式错误",
+            "The parameter form is malformed"
+        ))
+    })?;
     let mut root = Map::new();
     for spec in params {
         let name = &spec.name;
         let field = fields
             .get(name)
             .and_then(Value::as_object)
-            .ok_or_else(|| Error::Invalid(format!("缺少参数：{name}")))?;
+            .ok_or_else(|| Error::Invalid(tr!("缺少参数：{name}", "Missing parameter: {name}")))?;
         let kind = field
             .get("type")
             .and_then(Value::as_str)
@@ -929,25 +1009,41 @@ fn form_parameters(params: &[SqlParamSpec], fields: &Value) -> Result<Value, Err
         let kind = if raw.trim().is_empty() { "null" } else { kind };
         let value = match kind {
             "number" => {
-                let parsed: Value = serde_json::from_str(raw)
-                    .map_err(|_| Error::Invalid(format!("参数 {name} 必须是数字")))?;
+                let parsed: Value = serde_json::from_str(raw).map_err(|_| {
+                    Error::Invalid(tr!(
+                        "参数 {name} 必须是数字",
+                        "The parameter {name} must be a number"
+                    ))
+                })?;
                 if !parsed.is_number() {
-                    return Err(Error::Invalid(format!("参数 {name} 必须是数字")));
+                    return Err(Error::Invalid(tr!(
+                        "参数 {name} 必须是数字",
+                        "The parameter {name} must be a number"
+                    )));
                 }
                 parsed
             }
             "boolean" => match raw {
                 "true" => Value::Bool(true),
                 "false" => Value::Bool(false),
-                _ => return Err(Error::Invalid(format!("参数 {name} 必须是 true 或 false"))),
+                _ => {
+                    return Err(Error::Invalid(tr!(
+                        "参数 {name} 必须是 true 或 false",
+                        "The parameter {name} must be true or false"
+                    )));
+                }
             },
             "array" => {
                 let parsed: Value = serde_json::from_str(raw).map_err(|_| {
-                    Error::Invalid(format!("参数 {name} 必须是合法的 JSON 数组，例如 [1, 2]"))
+                    Error::Invalid(tr!(
+                        "参数 {name} 必须是合法的 JSON 数组，例如 [1, 2]",
+                        "The parameter {name} must be a valid JSON array such as [1, 2]"
+                    ))
                 })?;
                 if !parsed.is_array() {
-                    return Err(Error::Invalid(format!(
-                        "参数 {name} 必须是 JSON 数组，例如 [1, 2]"
+                    return Err(Error::Invalid(tr!(
+                        "参数 {name} 必须是 JSON 数组，例如 [1, 2]",
+                        "The parameter {name} must be a JSON array such as [1, 2]"
                     )));
                 }
                 parsed
@@ -964,7 +1060,10 @@ fn form_parameters(params: &[SqlParamSpec], fields: &Value) -> Result<Value, Err
 fn insert_parameter(root: &mut Map<String, Value>, name: &str, value: Value) -> Result<(), Error> {
     let mut parts = name.split('.').peekable();
     let Some(first) = parts.next() else {
-        return Err(Error::Invalid("参数名为空".into()));
+        return Err(Error::Invalid(tr!(
+            "参数名为空",
+            "A parameter name is empty"
+        )));
     };
     if parts.peek().is_none() {
         root.insert(first.to_owned(), value);
@@ -976,9 +1075,12 @@ fn insert_parameter(root: &mut Map<String, Value>, name: &str, value: Value) -> 
         let entry = current
             .entry(key.to_owned())
             .or_insert_with(|| Value::Object(Map::new()));
-        current = entry
-            .as_object_mut()
-            .ok_or_else(|| Error::Invalid(format!("参数路径冲突：{name}")))?;
+        current = entry.as_object_mut().ok_or_else(|| {
+            Error::Invalid(tr!(
+                "参数路径冲突：{name}",
+                "Conflicting parameter paths: {name}"
+            ))
+        })?;
         key = parts.next().unwrap();
     }
     current.insert(key.to_owned(), value);
@@ -1168,13 +1270,13 @@ fn execute_rendered(
 ) -> Result<SqlExecution, Error> {
     let project = ctx
         .project()
-        .ok_or_else(|| Error::Invalid("没有打开的项目".into()))?;
+        .ok_or_else(|| Error::Invalid(tr!("没有打开的项目", "No project is open")))?;
     let source_id = match connect_config(&project, config) {
         Ok(source_id) => source_id,
         Err(error) => {
             host::notify(
                 NotificationLevel::Error,
-                "MyBatis SQL 连接失败",
+                &tr!("MyBatis SQL 连接失败", "MyBatis SQL: could not connect"),
                 &error.to_string(),
             );
             return Err(error);
@@ -1185,7 +1287,7 @@ fn execute_rendered(
         Err(error) => {
             host::notify(
                 NotificationLevel::Error,
-                "MyBatis SQL 执行失败",
+                &tr!("MyBatis SQL 执行失败", "MyBatis SQL failed"),
                 &error.to_string(),
             );
             return Err(error);
@@ -1193,21 +1295,24 @@ fn execute_rendered(
     };
     host::notify(
         NotificationLevel::Info,
-        "MyBatis SQL 已执行",
-        &format!(
+        &tr!("MyBatis SQL 已执行", "MyBatis SQL finished"),
+        &tr!(
             "返回 {} 行，耗时 {} ms",
+            "{} rows in {} ms",
             result.rows.len(),
             result.elapsed_ms
         ),
     );
     Ok(SqlExecution {
-        message: format!(
+        message: tr!(
             "已执行 {}，耗时 {} ms",
+            "Ran {} in {} ms",
             statement.attr_value("id").unwrap_or("SQL"),
             result.elapsed_ms
         ),
         payload: json!({
             "op": "init",
+            "locale": host::locale(),
             "statementId": statement.attr_value("id").unwrap_or("SQL"),
             "config": config.path,
             "sql": sql,
@@ -1231,19 +1336,27 @@ fn select_statement<'a>(
     argument: Option<&str>,
 ) -> Result<&'a XmlNode, Error> {
     if let Some(id) = argument.filter(|value| !value.is_empty()) {
-        return mapper
-            .statement(id)
-            .ok_or_else(|| Error::Invalid(format!("找不到 SQL 语句：{id}")));
+        return mapper.statement(id).ok_or_else(|| {
+            Error::Invalid(tr!(
+                "找不到 SQL 语句：{id}",
+                "The SQL statement was not found: {id}"
+            ))
+        });
     }
     let caret = selections
         .first()
         .and_then(|selection| crate::text::byte_at(source, selection.start))
-        .ok_or_else(|| Error::Invalid("无法定位光标".into()))?;
+        .ok_or_else(|| Error::Invalid(tr!("无法定位光标", "The caret position is unknown")))?;
     mapper
         .statements
         .iter()
         .find(|statement| statement.start <= caret && caret < statement.end)
-        .ok_or_else(|| Error::Invalid("请将光标放在 SQL 语句内".into()))
+        .ok_or_else(|| {
+            Error::Invalid(tr!(
+                "请将光标放在 SQL 语句内",
+                "Put the caret inside a SQL statement"
+            ))
+        })
 }
 
 /// 从动态标签的 test 表达式收集外部参数路径，跳过字符串字面量与 `.size()` 等方法段。
@@ -1350,10 +1463,10 @@ fn decode_basic_xml_entities(text: &str) -> String {
 /// 校验配置文件列表，生产配置不会进入候选项。
 fn ensure_configs(configs: &[SqlConfig]) -> Result<(), Error> {
     if configs.is_empty() {
-        return Err(Error::Invalid(
-            "没有找到可用的非生产 Spring/MyBatis 数据源配置（不会读取 prod/prd/release/uat 配置）"
-                .into(),
-        ));
+        return Err(Error::Invalid(tr!(
+            "没有找到可用的非生产 Spring/MyBatis 数据源配置（不会读取 prod/prd/release/uat 配置）",
+            "No non-production Spring/MyBatis data source was found (prod, prd, release and uat are never read)"
+        )));
     }
     Ok(())
 }
@@ -1526,8 +1639,9 @@ fn discover_configs(project: &openidea_plugin::Project) -> Result<Vec<SqlConfig>
     });
     disambiguate_source_names(&mut configs);
     if configs.is_empty() && !skipped.is_empty() {
-        return Err(Error::Invalid(format!(
+        return Err(Error::Invalid(tr!(
             "没有找到可用的非生产数据源配置：{}",
+            "No usable non-production data source was found: {}",
             skipped.into_iter().take(3).collect::<Vec<_>>().join("；")
         )));
     }
@@ -1800,8 +1914,12 @@ fn active_profiles_from_values(values: &BTreeMap<String, String>) -> Result<Vec<
         let Some(value) = values.get(key) else {
             continue;
         };
-        let expanded = expand_placeholders(value)
-            .map_err(|variable| format!("配置中的环境变量 ${{{variable}}} 无法解析"))?;
+        let expanded = expand_placeholders(value).map_err(|variable| {
+            tr!(
+                "配置中的环境变量 ${{{variable}}} 无法解析",
+                "The environment variable ${{{variable}}} in the configuration has no value"
+            )
+        })?;
         for profile in parse_profile_list(&expanded) {
             if !profiles.contains(&profile) {
                 profiles.push(profile);
@@ -1883,10 +2001,18 @@ fn build_sql_config(
     let Some((url_key, raw_url)) = find_datasource_url(values) else {
         return Ok(None);
     };
-    let url = expand_placeholders(&raw_url)
-        .map_err(|variable| format!("{path} 的 JDBC URL 包含无法解析的环境变量 ${{{variable}}}"))?;
-    let endpoint =
-        parse_jdbc_url(&url).ok_or_else(|| format!("{path} 的 JDBC URL 无法识别：{url}"))?;
+    let url = expand_placeholders(&raw_url).map_err(|variable| {
+        tr!(
+            "{path} 的 JDBC URL 包含无法解析的环境变量 ${{{variable}}}",
+            "The JDBC URL in {path} uses ${{{variable}}}, which has no value"
+        )
+    })?;
+    let endpoint = parse_jdbc_url(&url).ok_or_else(|| {
+        tr!(
+            "{path} 的 JDBC URL 无法识别：{url}",
+            "The JDBC URL in {path} is not recognized: {url}"
+        )
+    })?;
     let prefix = url_key
         .strip_suffix(".jdbc-url")
         .or_else(|| url_key.strip_suffix(".url"))
@@ -1906,7 +2032,12 @@ fn build_sql_config(
     )
     .map(|value| expand_placeholders(&value))
     .transpose()
-    .map_err(|variable| format!("{path} 的用户名包含无法解析的环境变量 ${{{variable}}}"))?
+    .map_err(|variable| {
+        tr!(
+            "{path} 的用户名包含无法解析的环境变量 ${{{variable}}}",
+            "The user name in {path} uses ${{{variable}}}, which has no value"
+        )
+    })?
     .filter(|value| !value.is_empty());
     let password = value_with_prefix(
         values,
@@ -2700,8 +2831,9 @@ fn connect_config(project: &openidea_plugin::Project, config: &SqlConfig) -> Res
         match match_connected_source(&before, &after, config) {
             Some(source_id) => return Ok(source_id),
             None => {
-                last_error = Some(Error::Invalid(format!(
+                last_error = Some(Error::Invalid(tr!(
                     "已连接插件数据源，但无法确认当前窗口中的宿主连接 ID：{}；为避免误用其他数据源，已停止执行",
+                    "Connected, but the connection could not be identified in this window: {}. Stopped so that no other data source is used by mistake",
                     config.source.name
                 )));
             }
@@ -2711,7 +2843,9 @@ fn connect_config(project: &openidea_plugin::Project, config: &SqlConfig) -> Res
             continue;
         }
     }
-    Err(last_error.unwrap_or_else(|| Error::Invalid("数据库连接失败".into())))
+    Err(last_error.unwrap_or_else(|| {
+        Error::Invalid(tr!("数据库连接失败", "Could not connect to the database"))
+    }))
 }
 
 /// 面板里点「执行」：只放行单条查询，写语句请用户到查询控制台自己执行。
@@ -2725,7 +2859,7 @@ pub fn execute_query(
 ) -> Result<openidea_plugin::DatabaseQueryResult, Error> {
     let project = ctx
         .project()
-        .ok_or_else(|| Error::Invalid("没有打开的项目".into()))?;
+        .ok_or_else(|| Error::Invalid(tr!("没有打开的项目", "No project is open")))?;
     let choice = find_source(&project, source_id)?;
     ensure_readonly_query(sql, SqlDialect::from_driver(&choice.source.driver))?;
     let source_id = ensure_connected(ctx, &choice)?;
@@ -2736,7 +2870,7 @@ pub fn execute_query(
 pub fn open_console(ctx: &Invocation, source_id: &str, sql: Option<&str>) -> Result<(), Error> {
     let project = ctx
         .project()
-        .ok_or_else(|| Error::Invalid("没有打开的项目".into()))?;
+        .ok_or_else(|| Error::Invalid(tr!("没有打开的项目", "No project is open")))?;
     let choice = find_source(&project, source_id)?;
     let source_id = ensure_connected(ctx, &choice)?;
     project.database_open_console(&source_id, sql, None)
@@ -2749,7 +2883,7 @@ fn find_source(
     crate::project::data_source_choices(project)
         .into_iter()
         .find(|choice| choice.source.source_id == source_id)
-        .ok_or_else(|| Error::Invalid("请选择数据源".into()))
+        .ok_or_else(|| Error::Invalid(tr!("请选择数据源", "Choose a data source")))
 }
 
 /// 没连接时，插件自己建的数据源直接连上；别的只能由用户连接。
@@ -2762,8 +2896,9 @@ fn ensure_connected(
     } else if choice.source.name.starts_with(SOURCE_NAME_PREFIX) {
         connect_by_name(ctx, &choice.source.name)
     } else {
-        Err(Error::Invalid(format!(
+        Err(Error::Invalid(tr!(
             "数据源「{}」还没连接，请先在 Database 工具窗口连接",
+            "The data source \"{}\" is not connected. Connect it in the Database tool window first",
             choice.source.name
         )))
     }
@@ -2775,13 +2910,14 @@ fn ensure_connected(
 pub fn connect_by_name(ctx: &Invocation, name: &str) -> Result<String, Error> {
     let project = ctx
         .project()
-        .ok_or_else(|| Error::Invalid("没有打开的项目".into()))?;
+        .ok_or_else(|| Error::Invalid(tr!("没有打开的项目", "No project is open")))?;
     let configs = discover_configs(&project)?;
     let mut matches = configs.iter().filter(|c| c.source.name == name);
     match (matches.next(), matches.next()) {
         (Some(config), None) => connect_config(&project, config),
-        _ => Err(Error::Invalid(format!(
-            "找不到数据源「{name}」对应的配置文件，请在 Database 工具窗口里连接它"
+        _ => Err(Error::Invalid(tr!(
+            "找不到数据源「{name}」对应的配置文件，请在 Database 工具窗口里连接它",
+            "No configuration file was found for the data source \"{name}\". Connect it in the Database tool window"
         ))),
     }
 }
@@ -2794,8 +2930,7 @@ fn upsert_config_source(
     project.upsert_data_source(&config.source).map_err(|error| {
         if is_empty_sources_table_error(&error) {
             Error::Invalid(
-                "检测到 .openidea/data-sources.toml 中存在空的 data-source = []，宿主拒绝写入插件数据源。请在数据库工具窗口重建或修复项目数据源后重试；插件不会直接改写该文件。"
-                    .into(),
+                tr!("检测到 .openidea/data-sources.toml 中存在空的 data-source = []，宿主拒绝写入插件数据源。请在数据库工具窗口重建或修复项目数据源后重试；插件不会直接改写该文件。", ".openidea/data-sources.toml has an empty data-source = [], so the data source could not be added. Repair the project's data sources in the Database tool window and try again. The plugin never edits that file itself."),
             )
         } else {
             error

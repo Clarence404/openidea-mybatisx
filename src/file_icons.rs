@@ -24,7 +24,13 @@ fn shown() -> std::sync::MutexGuard<'static, BTreeSet<String>> {
 /// 一次找出各项目的全部 Mapper XML，不等后台索引逐个扫到。
 pub fn show_all() {
     // 开着几个大项目时，搜索加起来可能超过普通调用的 5 秒；任务期间放宽到 60 秒。
-    let _task = host::begin_task("MyBatisX: 查找 Mapper XML", false);
+    let _task = host::begin_task(
+        &tr!(
+            "MyBatisX: 查找 Mapper XML",
+            "MyBatisX: Looking for mapper XML"
+        ),
+        false,
+    );
     let mut paths = BTreeSet::new();
     for project in host::projects().unwrap_or_default() {
         paths.extend(mapper_xmls(&project).by_namespace.into_values());

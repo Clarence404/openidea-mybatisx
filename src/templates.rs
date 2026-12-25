@@ -95,6 +95,14 @@ public class {{class}}Controller {
 }
 "#;
 
+/// 模板注释的英文写法；`接口。` 是前两条的结尾，放在最后。
+const COMMENTS_EN: [(&str, &str); 4] = [
+    ("数据访问接口。", "data access."),
+    ("业务接口。", "service."),
+    ("业务实现。", "service implementation."),
+    ("接口。", "endpoints."),
+];
+
 pub fn label(kind: &str) -> &'static str {
     match kind {
         "entity" => "Entity",
@@ -107,8 +115,9 @@ pub fn label(kind: &str) -> &'static str {
     }
 }
 
-pub fn default_template(kind: &str) -> &'static str {
-    match kind {
+/// 内置模板。注释跟随界面语言，用户保存过的模板不受影响。
+pub fn default_template(kind: &str) -> String {
+    let template = match kind {
         "entity" => ENTITY,
         "mapper" => MAPPER,
         "xml" => XML,
@@ -116,7 +125,13 @@ pub fn default_template(kind: &str) -> &'static str {
         "serviceImpl" => SERVICE_IMPL,
         "controller" => CONTROLLER,
         _ => "",
+    };
+    if crate::i18n::is_zh() {
+        return template.to_owned();
     }
+    COMMENTS_EN
+        .iter()
+        .fold(template.to_owned(), |text, (zh, en)| text.replace(zh, en))
 }
 
 fn storage_key(kind: &str) -> String {
@@ -129,7 +144,7 @@ pub fn load(kind: &str) -> String {
         .ok()
         .flatten()
         .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| default_template(kind).to_owned())
+        .unwrap_or_else(|| default_template(kind))
 }
 
 pub fn all() -> Vec<serde_json::Value> {
@@ -152,14 +167,20 @@ pub fn all() -> Vec<serde_json::Value> {
 
 pub fn save(kind: &str, content: &str) -> Result<(), Error> {
     if !KINDS.contains(&kind) {
-        return Err(Error::Invalid(format!("未知模板：{kind}")));
+        return Err(Error::Invalid(tr!(
+            "未知模板：{kind}",
+            "Unknown template: {kind}"
+        )));
     }
     host::storage::set(&storage_key(kind), content)
 }
 
 pub fn reset(kind: &str) -> Result<(), Error> {
     if !KINDS.contains(&kind) {
-        return Err(Error::Invalid(format!("未知模板：{kind}")));
+        return Err(Error::Invalid(tr!(
+            "未知模板：{kind}",
+            "Unknown template: {kind}"
+        )));
     }
     host::storage::delete(&storage_key(kind))
 }
@@ -185,7 +206,10 @@ pub fn sample_values(kind: &str) -> BTreeMap<String, String> {
     values.insert("annotations".into(), "@Data\n@TableName(\"demo\")\n".into());
     values.insert(
         "fields".into(),
-        "    /** 主键 */\n    @TableId(type = IdType.AUTO)\n    private Long id;\n\n".into(),
+        tr!(
+            "    /** 主键 */\n    @TableId(type = IdType.AUTO)\n    private Long id;\n\n",
+            "    /** Primary key */\n    @TableId(type = IdType.AUTO)\n    private Long id;\n\n"
+        ),
     );
     values.insert("body".into(), "".into());
     if kind == "xml" {
@@ -203,7 +227,10 @@ pub fn preview(kind: &str) -> Result<String, Error> {
 
 pub fn preview_content(kind: &str, content: &str) -> Result<String, Error> {
     if !KINDS.contains(&kind) {
-        return Err(Error::Invalid(format!("未知模板：{kind}")));
+        return Err(Error::Invalid(tr!(
+            "未知模板：{kind}",
+            "Unknown template: {kind}"
+        )));
     }
     Ok(render(content, &sample_values(kind)))
 }

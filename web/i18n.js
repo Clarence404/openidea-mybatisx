@@ -2,6 +2,19 @@ export function isZh(locale) {
   return String(locale || "").toLowerCase().startsWith("zh");
 }
 
+let chinese = false;
+
+// 不经过页面渲染的地方（比如报错转换）用这里记下的语言。
+export function setLocale(locale) {
+  chinese = isZh(locale);
+  document.documentElement.lang = chinese ? "zh-CN" : "en";
+  return chinese;
+}
+
+export function currentZh() {
+  return chinese;
+}
+
 export function text(isChinese, zh, en) {
   return isChinese ? zh : en;
 }

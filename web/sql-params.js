@@ -1,3 +1,5 @@
+import { currentZh, setLocale, text } from "./i18n.js";
+
 const host = window.openidea || null;
 const app = document.querySelector("#app");
 
@@ -10,13 +12,15 @@ const DRIVER_LABELS = {
   sqlite: "SQLite",
 };
 
-const PARAM_TYPE_OPTIONS = [
-  { value: "string", label: "文本" },
-  { value: "number", label: "数字" },
-  { value: "boolean", label: "布尔" },
-  { value: "array", label: "数组" },
-  { value: "null", label: "NULL" },
-];
+function paramTypeOptions(zh) {
+  return [
+    { value: "string", label: text(zh, "文本", "Text") },
+    { value: "number", label: text(zh, "数字", "Number") },
+    { value: "boolean", label: text(zh, "布尔", "Boolean") },
+    { value: "array", label: text(zh, "数组", "Array") },
+    { value: "null", label: "NULL" },
+  ];
+}
 
 const PLAY_ICON = `
   <svg class="btn-icon" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
@@ -237,16 +241,19 @@ function attachDropdown(trigger, options, initialValue, onChange) {
 }
 
 function setSubmitting(submitting) {
+  const zh = currentZh();
   const submit = document.querySelector("#submit");
   if (!submit) return;
   submit.disabled = submitting;
   submit.innerHTML = submitting
-    ? '<span class="spinner" aria-hidden="true"></span><span>执行中…</span>'
-    : `${PLAY_ICON}<span>运行 SQL</span>`;
+    ? `<span class="spinner" aria-hidden="true"></span><span>${text(zh, "执行中…", "Running…")}</span>`
+    : `${PLAY_ICON}<span>${text(zh, "运行 SQL", "Run SQL")}</span>`;
 }
 
 function render(payload) {
   closeActiveDropdown(false);
+  const zh = setLocale(payload.locale);
+  const typeOptions = paramTypeOptions(zh);
   const configs = payload.configs || [];
   const params = payload.params || [];
   const hasParams = params.length > 0;
@@ -258,14 +265,14 @@ function render(payload) {
     ? `
       <section class="section">
         <div class="section-header">
-          <span class="label">SQL 参数</span>
-          <span class="sub-label">${params.length} 项</span>
+          <span class="label">${text(zh, "SQL 参数", "SQL parameters")}</span>
+          <span class="sub-label">${params.length}</span>
         </div>
         <div class="params-card">
           <div class="params-head">
-            <span>参数名</span>
-            <span>类型</span>
-            <span>参数值</span>
+            <span>${text(zh, "参数名", "Name")}</span>
+            <span>${text(zh, "类型", "Type")}</span>
+            <span>${text(zh, "参数值", "Value")}</span>
           </div>
           <div class="params-list">
             ${params.map((item) => `
@@ -277,12 +284,12 @@ function render(payload) {
                   role="combobox"
                   aria-haspopup="listbox"
                   aria-expanded="false"
-                  aria-label="${escapeHtml(item.name)} 类型"
+                  aria-label="${escapeHtml(item.name)} ${text(zh, "类型", "type")}"
                 >
-                  <span class="dropdown-trigger-text">文本</span>
+                  <span class="dropdown-trigger-text"></span>
                   ${CHEVRON_ICON}
                 </button>
-                <input class="input param-value" autocomplete="off" placeholder="请输入值" value="${escapeHtml(item.value || "")}" />
+                <input class="input param-value" autocomplete="off" value="${escapeHtml(item.value || "")}" />
               </div>
             `).join("")}
           </div>
@@ -295,8 +302,8 @@ function render(payload) {
     ? `
       <section class="section sql-section">
         <div class="section-header">
-          <span class="label">SQL 预览</span>
-          <span class="sub-label">${hasParams ? "执行时按参数渲染" : "直接执行"}</span>
+          <span class="label">${text(zh, "SQL 预览", "SQL preview")}</span>
+          <span class="sub-label">${hasParams ? text(zh, "执行时按参数渲染", "Rendered with the parameters") : text(zh, "直接执行", "Runs as it is")}</span>
         </div>
         <pre class="sql-preview">${escapeHtml(sqlPreview)}</pre>
       </section>
@@ -310,14 +317,14 @@ function render(payload) {
           <span class="method-badge badge-${escapeHtml(tag)}">${escapeHtml(tag)}</span>
           <h1 class="statement-id" title="${escapeHtml(payload.statementId || "SQL")}">${escapeHtml(payload.statementId || "SQL")}</h1>
         </div>
-        <span class="param-pill">${hasParams ? `${params.length} 个参数` : "无参数"}</span>
+        <span class="param-pill">${hasParams ? text(zh, `${params.length} 个参数`, `${params.length} parameter${params.length === 1 ? "" : "s"}`) : text(zh, "无参数", "No parameters")}</span>
       </header>
 
       <div class="body" id="body">
         <section class="section">
           <div class="section-header">
-            <label class="label" for="config">连接配置</label>
-            <span class="sub-label">默认优先 dev</span>
+            <label class="label" for="config">${text(zh, "连接配置", "Connection")}</label>
+            <span class="sub-label">${text(zh, "默认优先 dev", "dev comes first")}</span>
           </div>
           <button
             type="button"
@@ -343,11 +350,11 @@ function render(payload) {
         <span class="shortcut">
           <kbd class="kbd">${isMac ? "⌘" : "Ctrl"}</kbd>
           <kbd class="kbd">↵</kbd>
-          <span>运行</span>
+          <span>${text(zh, "运行", "Run")}</span>
         </span>
         <div class="actions">
-          <button class="button" type="button" id="cancel">取消</button>
-          <button class="button primary" type="button" id="submit">${PLAY_ICON}<span>运行 SQL</span></button>
+          <button class="button" type="button" id="cancel">${text(zh, "取消", "Cancel")}</button>
+          <button class="button primary" type="button" id="submit">${PLAY_ICON}<span>${text(zh, "运行 SQL", "Run SQL")}</span></button>
         </div>
       </footer>
     </form>
@@ -387,7 +394,7 @@ function render(payload) {
   updateSummary(configDropdown.value);
 
   const paramControls = [];
-  const validParamTypes = new Set(PARAM_TYPE_OPTIONS.map((item) => item.value));
+  const validParamTypes = new Set(typeOptions.map((item) => item.value));
   document.querySelectorAll(".param-row").forEach((row) => {
     const typeTrigger = row.querySelector(".param-type");
     const valueInput = row.querySelector(".param-value");
@@ -397,19 +404,19 @@ function render(payload) {
       if (isNull) {
         valueInput.placeholder = "NULL";
       } else if (kind === "boolean") {
-        valueInput.placeholder = "true / false，留空为 NULL";
+        valueInput.placeholder = text(zh, "true / false，留空为 NULL", "true / false, empty for NULL");
       } else if (kind === "array") {
-        valueInput.placeholder = '如 [1, 2] 或 ["a", "b"]，留空为 NULL';
+        valueInput.placeholder = text(zh, '如 [1, 2] 或 ["a", "b"]，留空为 NULL', '[1, 2] or ["a", "b"], empty for NULL');
       } else if (kind === "number") {
-        valueInput.placeholder = "数字，留空为 NULL";
+        valueInput.placeholder = text(zh, "数字，留空为 NULL", "A number, empty for NULL");
       } else {
-        valueInput.placeholder = "留空为 NULL";
+        valueInput.placeholder = text(zh, "留空为 NULL", "Empty for NULL");
       }
     };
     const initialType = validParamTypes.has(row.dataset.type) ? row.dataset.type : "string";
     const typeDropdown = attachDropdown(
       typeTrigger,
-      PARAM_TYPE_OPTIONS,
+      typeOptions,
       initialType,
       syncType,
     );
@@ -498,7 +505,7 @@ host?.onMessage?.((raw) => {
   if (message.op === "error") {
     const error = document.querySelector("#error");
     if (error) {
-      error.textContent = message.message || "执行失败";
+      error.textContent = message.message || text(currentZh(), "执行失败", "Failed");
       error.hidden = false;
       error.scrollIntoView({ block: "nearest" });
     }

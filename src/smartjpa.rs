@@ -962,7 +962,12 @@ pub fn edits(
     name: &str,
 ) -> Result<Vec<(String, Vec<TextEdit>)>, Error> {
     // 裸名字没有分号，会和后面的方法连在一起；换成等长空白再解析，偏移不变。
-    let java = parse_java(text).ok_or_else(|| Error::Invalid("无法解析 Mapper 接口".into()))?;
+    let java = parse_java(text).ok_or_else(|| {
+        Error::Invalid(tr!(
+            "无法解析 Mapper 接口",
+            "The mapper interface could not be parsed"
+        ))
+    })?;
     let bare = find_bare(text, name);
     let java = match bare {
         Some((start, end)) => {
@@ -978,16 +983,19 @@ pub fn edits(
     };
     let xml = project.read_file(&xml_path)?;
     if parse_mapper(&xml).is_some_and(|m| m.statement(name).is_some()) {
-        return Err(Error::Invalid(format!("{xml_path} 里已经有 {name} 语句")));
+        return Err(Error::Invalid(tr!(
+            "{xml_path} 里已经有 {name} 语句",
+            "{xml_path} already has the statement {name}"
+        )));
     }
     let mapping = mapping_for(project, &java, Some(&xml)).ok_or_else(|| {
-        Error::Invalid(
-            "找不到实体类：请让 Mapper 继承 BaseMapper<实体>，或在 XML 里声明 resultMap".into(),
-        )
+        Error::Invalid(tr!(
+            "找不到实体类：请让 Mapper 继承 BaseMapper<实体>，或在 XML 里声明 resultMap",
+            "No entity class was found. Extend BaseMapper<Entity> or declare a resultMap in the XML"
+        ))
     })?;
     let generated = generate(name, &mapping).ok_or_else(|| {
-        Error::Invalid(format!(
-            "无法从方法名 {name} 推导 SQL：字段名要与 {} 的属性一致",
+        Error::Invalid(tr!("无法从方法名 {name} 推导 SQL：字段名要与 {} 的属性一致", "No SQL can be derived from the method name {name}: field names must match the properties of {}",
             mapping.entity
         ))
     })?;
@@ -1001,9 +1009,12 @@ pub fn edits(
         java_edits.extend(import_edit(text, &java, &mapping, &generated));
         out.push((path.to_owned(), java_edits));
     }
-    let at = xml
-        .rfind("</mapper>")
-        .ok_or_else(|| Error::Invalid(format!("{xml_path} 里没有 </mapper>")))?;
+    let at = xml.rfind("</mapper>").ok_or_else(|| {
+        Error::Invalid(tr!(
+            "{xml_path} 里没有 </mapper>",
+            "{xml_path} has no </mapper>"
+        ))
+    })?;
     let at = xml[..at].trim_end().len();
     out.push((
         xml_path,

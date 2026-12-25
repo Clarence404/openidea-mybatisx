@@ -346,7 +346,7 @@ function settingsCard(zh, appState) {
       </div>
       <div class="mb-row">
         ${checkbox("useLombok", text(zh, "使用 Lombok", "Use Lombok"), state.settings.useLombok)}
-        ${checkbox("generateComments", text(zh, "生成中文注释", "Generate comments"), state.settings.generateComments)}
+        ${checkbox("generateComments", text(zh, "生成注释", "Generate comments"), state.settings.generateComments)}
       </div>
     </div>`;
 }
@@ -406,8 +406,8 @@ function previewCard(zh, appState) {
         "先预览，再生成。只创建缺少的文件；已有的实体只补上缺的字段，其他已有文件不动。",
         "Preview, then generate. Only missing files are created; an existing entity only gets the fields it lacks, and other existing files are left alone.",
       )}</div>
-      ${noModule ? `<div class="mb-error-box">${text(zh, "这是多模块项目，请先在左侧选择模块。", "This project has several modules. Choose one on the left first.")}</div>` : ""}
-      ${merges ? `<div class="mb-error-box">${text(zh, "已有实体，点「生成」会往里面补字段，请先看清楚预览。", "The entity exists: Generate adds the missing fields to it. Check the preview first.")}</div>` : ""}
+      ${noModule ? `<div class="mb-notice">${text(zh, "这是多模块项目，请先在左侧选择模块。", "This project has several modules. Choose one on the left first.")}</div>` : ""}
+      ${merges ? `<div class="mb-notice">${text(zh, "已有实体，点「生成」会往里面补字段，请先看清楚预览。", "The entity exists: Generate adds the missing fields to it. Check the preview first.")}</div>` : ""}
       ${
         state.files.length
           ? `<div class="mb-detail-tabs">

@@ -1,6 +1,6 @@
 id = "clarence404.mybatisx"
 name = "MyBatisX"
-version = "0.3.3"
+version = "0.3.4"
 description = "MybatisX for OpenIDEA: the bird icons between mapper interfaces and XML, SQL generated from method names (selectByIdAndAgeAfter), code generation from database tables, completion, inspections and SQL log restoration."
 change-notes-file = "CHANGELOG.md"
 authors = ["Clarence404", "iSaddam"]
@@ -188,7 +188,7 @@ name = "MyBatis Mapper XML"
 extension = "xml"
 path = "templates/mapper.xml"
 variables = [
-    { name = "NAMESPACE", prompt = "Mapper 接口全限定名，例如 com.example.UserMapper" },
+    { name = "NAMESPACE", prompt = "The full name of the mapper interface, such as com.example.UserMapper" },
 ]
 
 [[contributes.snippets]]

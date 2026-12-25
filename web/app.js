@@ -1,5 +1,5 @@
 import { applyHostTheme, bridge } from "./bridge.js";
-import { TABS, isZh, text } from "./i18n.js";
+import { TABS, setLocale, text } from "./i18n.js";
 import { renderCodeGen, resetCodeGen } from "./codegen.js";
 import { renderDynamicSql } from "./dynamicsql.js";
 import { renderMappers } from "./mappers.js";
@@ -132,7 +132,7 @@ function showToast(message) {
 
 function applyInit(message) {
   if (message.locale) state.locale = message.locale;
-  state.isZh = isZh(state.locale);
+  state.isZh = setLocale(state.locale);
   if (message.snapshot) state.snapshot = { ...EMPTY_SNAPSHOT, ...message.snapshot };
   state.loading = false;
   state.loadFailed = false;

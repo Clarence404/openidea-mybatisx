@@ -1,3 +1,5 @@
+import { setLocale, text } from "./i18n.js";
+
 const host = window.openidea || null;
 const app = document.querySelector("#app");
 
@@ -38,31 +40,32 @@ function showToast(message) {
 }
 
 function render(payload) {
+  const zh = setLocale(payload.locale);
   const columns = payload.columns || [];
   const rows = payload.rows || [];
-  const affected = payload.affected == null ? "" : `影响 ${payload.affected} 行`;
-  const summary = rows.length ? `返回 ${rows.length}${payload.hasMore ? "+" : ""} 行` : affected || "无数据行";
+  const affected = payload.affected == null ? "" : text(zh, `影响 ${payload.affected} 行`, `${payload.affected} rows affected`);
+  const summary = rows.length ? text(zh, `返回 ${rows.length}${payload.hasMore ? "+" : ""} 行`, `${rows.length}${payload.hasMore ? "+" : ""} rows`) : affected || text(zh, "无数据行", "No rows");
   app.innerHTML = `
     <div class="shell">
       <header class="header">
         <div class="heading">
-          <h1 class="title">${escapeHtml(payload.statementId || "SQL 查询结果")}</h1>
+          <h1 class="title">${escapeHtml(payload.statementId || text(zh, "SQL 查询结果", "SQL results"))}</h1>
           <div class="meta">
-            <span class="meta-item" title="${escapeHtml(payload.config || "")}">配置：${escapeHtml(shortPath(payload.config))}</span>
+            <span class="meta-item" title="${escapeHtml(payload.config || "")}">${text(zh, "配置：", "Configuration: ")}${escapeHtml(shortPath(payload.config))}</span>
             <span>${escapeHtml(summary)}</span>
-            <span>耗时 ${escapeHtml(payload.elapsedMs || 0)} ms</span>
+            <span>${text(zh, "耗时 ", "")}${escapeHtml(payload.elapsedMs || 0)} ms</span>
           </div>
         </div>
         <div class="actions">
-          <button class="button" id="copy-sql">复制 SQL</button>
-          <button class="button primary" id="close">关闭</button>
+          <button class="button" id="copy-sql">${text(zh, "复制 SQL", "Copy SQL")}</button>
+          <button class="button primary" id="close">${text(zh, "关闭", "Close")}</button>
         </div>
       </header>
       <details class="sql">
-        <summary>查看执行 SQL</summary>
+        <summary>${text(zh, "查看执行 SQL", "Show the SQL")}</summary>
         <pre>${escapeHtml(dedent(payload.sql || ""))}</pre>
       </details>
-      ${payload.hasMore ? '<div class="notice">结果超过 100 行，当前仅显示前 100 行。</div>' : ""}
+      ${payload.hasMore ? `<div class="notice">${text(zh, "结果超过 100 行，当前仅显示前 100 行。", "More than 100 rows. Only the first 100 are shown.")}</div>` : ""}
       ${columns.length ? `
         <div class="table-wrap">
           <table>
@@ -75,13 +78,13 @@ function render(payload) {
             }).join("")}</tr>`).join("")}</tbody>
           </table>
         </div>
-      ` : '<div class="empty">查询未返回数据行</div>'}
+      ` : `<div class="empty">${text(zh, "查询未返回数据行", "The query returned no rows")}</div>`}
     </div>
   `;
   document.querySelector("#close").onclick = () => window.openidea?.dialog?.close?.();
   document.querySelector("#copy-sql").onclick = () => {
     send({ op: "copy-sql", sql: payload.sql || "" });
-    showToast("SQL 已复制");
+    showToast(text(zh, "SQL 已复制", "SQL copied"));
   };
 }
 

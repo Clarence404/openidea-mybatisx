@@ -315,8 +315,9 @@ pub fn statement_snippet(
     } else {
         String::new()
     };
+    let todo = tr!("补充 SQL", "write the SQL");
     format!(
-        "    <{tag} id=\"{}\"{result}>\n        <!-- TODO: 补充 SQL -->\n    </{tag}>",
+        "    <{tag} id=\"{}\"{result}>\n        <!-- TODO: {todo} -->\n    </{tag}>",
         method.name
     )
 }
@@ -339,7 +340,7 @@ pub fn generate_statement_edits(
     let snippet = statement_snippet(java, &java_text, method, mapping.as_ref());
     let at = text
         .rfind("</mapper>")
-        .ok_or_else(|| Error::Invalid(format!("{path} 里没有 </mapper>")))?;
+        .ok_or_else(|| Error::Invalid(tr!("{path} 里没有 </mapper>", "{path} has no </mapper>")))?;
     let at = text[..at].trim_end().len();
     let edit = TextEdit {
         range: crate::text::range(&text, at, at),
@@ -440,9 +441,11 @@ fn entity_imports(columns: &[DatabaseColumn], settings: &GenSettings) -> String 
 fn entity_annotations(table: &str, settings: &GenSettings) -> String {
     let mut out = String::new();
     if settings.comments {
-        out.push_str("/**\n * 数据表 ");
-        out.push_str(table);
-        out.push_str(" 对应的实体。\n");
+        let about = tr!(
+            "数据表 {table} 对应的实体。",
+            "The entity of the table {table}."
+        );
+        out.push_str(&format!("/**\n * {about}\n"));
         if !settings.author.is_empty() {
             out.push_str(&format!(" *\n * @author {}\n", settings.author));
         }
@@ -527,7 +530,10 @@ fn java_type(db: &str) -> &'static str {
 
 pub fn write_new(project: &Project, path: &str, text: &str) -> Result<(), Error> {
     if project.exists(path)? {
-        return Err(Error::Invalid(format!("文件已存在：{path}")));
+        return Err(Error::Invalid(tr!(
+            "文件已存在：{path}",
+            "The file already exists: {path}"
+        )));
     }
     project.write_file(path, text)
 }
@@ -764,7 +770,11 @@ pub fn generate_from_table(
         .iter()
         .find(|file| project.exists(&file.path).unwrap_or(false))
     {
-        return Err(Error::Invalid(format!("文件已存在：{}", existing.path)));
+        return Err(Error::Invalid(tr!(
+            "文件已存在：{}",
+            "The file already exists: {}",
+            existing.path
+        )));
     }
     for file in &files {
         write_new(project, &file.path, &file.content)?;
@@ -774,18 +784,25 @@ pub fn generate_from_table(
 
 /// 从上下文取 Mapper 并补齐 XML。
 pub fn generate_statement_command(ctx: &Invocation) -> Result<String, Error> {
-    let editor = ctx
-        .editor()
-        .ok_or_else(|| Error::Invalid("请先打开 Mapper 接口".into()))?;
+    let editor = ctx.editor().ok_or_else(|| {
+        Error::Invalid(tr!("请先打开 Mapper 接口", "Open a mapper interface first"))
+    })?;
     let doc = editor.document()?;
-    let java =
-        parse_java(&doc.text).ok_or_else(|| Error::Invalid("当前文件不是 Java 类型".into()))?;
+    let java = parse_java(&doc.text).ok_or_else(|| {
+        Error::Invalid(tr!(
+            "当前文件不是 Java 类型",
+            "This file is not a Java type"
+        ))
+    })?;
     if !java.is_mapper() {
-        return Err(Error::Invalid("当前文件不是 Mapper 接口".into()));
+        return Err(Error::Invalid(tr!(
+            "当前文件不是 Mapper 接口",
+            "This file is not a mapper interface"
+        )));
     }
     let project = ctx
         .project()
-        .ok_or_else(|| Error::Invalid("没有打开的项目".into()))?;
+        .ok_or_else(|| Error::Invalid(tr!("没有打开的项目", "No project is open")))?;
     let selections = editor.selections()?;
     let byte = selections
         .first()
@@ -796,7 +813,12 @@ pub fn generate_statement_command(ctx: &Invocation) -> Result<String, Error> {
         .iter()
         .find(|m| byte >= m.start && byte <= m.end)
         .or_else(|| java.methods.iter().find(|m| m.is_abstract()))
-        .ok_or_else(|| Error::Invalid("光标不在 Mapper 方法内".into()))?;
+        .ok_or_else(|| {
+            Error::Invalid(tr!(
+                "光标不在 Mapper 方法内",
+                "The caret is not in a mapper method"
+            ))
+        })?;
     let (xml_path, edits) = generate_statement_edits(&project, &editor.path(), &java, method)?;
     let created = !edits.is_empty();
     if created {
@@ -809,19 +831,27 @@ pub fn generate_statement_command(ctx: &Invocation) -> Result<String, Error> {
         .map_or(0, |at| crate::text::line_of(&text, at));
     host::open_location(&xml_path, line, 0)?;
     Ok(if created {
-        format!("已生成语句：{}", method.name)
+        tr!("已生成语句：{}", "Generated the statement {}", method.name)
     } else {
-        format!("语句已在 XML 中：{}", method.name)
+        tr!(
+            "语句已在 XML 中：{}",
+            "The statement is already in the XML: {}",
+            method.name
+        )
     })
 }
 
 pub fn generate_param_command(ctx: &Invocation) -> Result<String, Error> {
-    let editor = ctx
-        .editor()
-        .ok_or_else(|| Error::Invalid("请先打开 Mapper 接口".into()))?;
+    let editor = ctx.editor().ok_or_else(|| {
+        Error::Invalid(tr!("请先打开 Mapper 接口", "Open a mapper interface first"))
+    })?;
     let doc = editor.document()?;
-    let java =
-        parse_java(&doc.text).ok_or_else(|| Error::Invalid("当前文件不是 Java 类型".into()))?;
+    let java = parse_java(&doc.text).ok_or_else(|| {
+        Error::Invalid(tr!(
+            "当前文件不是 Java 类型",
+            "This file is not a Java type"
+        ))
+    })?;
     let selections = editor.selections()?;
     let byte = selections
         .first()
@@ -831,13 +861,16 @@ pub fn generate_param_command(ctx: &Invocation) -> Result<String, Error> {
         .methods
         .iter()
         .find(|m| byte >= m.start && byte <= m.end)
-        .ok_or_else(|| Error::Invalid("光标不在方法内".into()))?;
+        .ok_or_else(|| Error::Invalid(tr!("光标不在方法内", "The caret is not in a method")))?;
     let edits = param_edits(&doc.text, &java, method);
     if edits.is_empty() {
-        return Ok("所有参数都已有 @Param".into());
+        return Ok(tr!(
+            "所有参数都已有 @Param",
+            "Every parameter already has @Param"
+        ));
     }
     editor.apply_edits(doc.version, &edits)?;
-    Ok("已生成 @Param".into())
+    Ok(tr!("已生成 @Param", "Generated @Param"))
 }
 
 #[cfg(test)]

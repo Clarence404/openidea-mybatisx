@@ -23,21 +23,27 @@ pub fn convert_clipboard() -> Result<String, Error> {
     let content = host::read_clipboard()
         .map_err(|_| {
             Error::Invalid(
-                "未授权读取剪贴板：请在 设置 → 插件 → MyBatisX → 权限 中允许 clipboard.read".into(),
+                tr!("未授权读取剪贴板：请在 设置 → 插件 → MyBatisX → 权限 中允许 clipboard.read", "Reading the clipboard is not allowed. Allow clipboard.read in Settings > Plugins > MyBatisX > Permissions"),
             )
         })?
         .text
-        .ok_or_else(|| Error::Invalid("剪贴板没有文本".into()))?;
+        .ok_or_else(|| Error::Invalid(tr!("剪贴板没有文本", "The clipboard has no text")))?;
     let sql = convert(&content)?;
     // 还原结果本身有价值，剪贴板写权限缺失时用对话框展示，避免整条命令失败。
     if host::copy_to_clipboard(&sql).is_ok() {
         return Ok(sql);
     }
     host::input_multiline(
-        "MyBatisX SQL 日志还原（未授权写入剪贴板，可手动复制）",
+        &tr!(
+            "MyBatisX SQL 日志还原（未授权写入剪贴板，可手动复制）",
+            "MyBatisX SQL log (the clipboard is not allowed, copy it by hand)"
+        ),
         Some(&sql),
     )?;
-    Ok("已还原 SQL；剪贴板未授权，未自动复制".into())
+    Ok(tr!(
+        "已还原 SQL；剪贴板未授权，未自动复制",
+        "SQL restored. It was not copied because the clipboard is not allowed"
+    ))
 }
 
 pub fn convert(log: &str) -> Result<String, Error> {
@@ -194,9 +200,10 @@ pub fn parse_entries_detailed(log: &str) -> Result<ParseOutcome, Error> {
     }
     finish(&mut pending, &mut outcome);
     if outcome.entries.is_empty() && outcome.errors.is_empty() {
-        return Err(Error::Invalid(
-            "没有找到 Preparing/Parameters、Hibernate、p6spy 或 log4jdbc 日志".into(),
-        ));
+        return Err(Error::Invalid(tr!(
+            "没有找到 Preparing/Parameters、Hibernate、p6spy 或 log4jdbc 日志",
+            "No Preparing/Parameters, Hibernate, p6spy or log4jdbc log was found"
+        )));
     }
     Ok(outcome)
 }
@@ -215,8 +222,9 @@ fn finish(pending: &mut Option<Pending>, outcome: &mut ParseOutcome) {
     };
     match finish_entry(entry.sql.clone(), params, entry.format) {
         Ok(parsed) => outcome.entries.push(parsed),
-        Err(error) => outcome.errors.push(format!(
+        Err(error) => outcome.errors.push(tr!(
             "第 {index} 条 SQL 还原失败：{error}（{}）",
+            "SQL {index} could not be restored: {error} ({})",
             abbreviate(&entry.sql, 80)
         )),
     }
@@ -321,8 +329,9 @@ fn finish_entry(
             (render(&preparing, &params)?, display)
         }
         None if has_placeholder(&preparing) => {
-            return Err(Error::Invalid(format!(
+            return Err(Error::Invalid(tr!(
                 "SQL 含占位符但缺少参数日志（{} 个占位符）",
+                "The SQL has placeholders but the log has no parameters ({} placeholders)",
                 placeholder_positions(&preparing).len()
             )));
         }
@@ -345,8 +354,13 @@ fn render(sql: &str, params: &ParamInput) -> Result<String, Error> {
                 .iter()
                 .enumerate()
                 .map(|(index, param)| {
-                    format_param(param)
-                        .map_err(|error| Error::Invalid(format!("第 {} 个参数{error}", index + 1)))
+                    format_param(param).map_err(|error| {
+                        Error::Invalid(tr!(
+                            "第 {} 个参数{error}",
+                            "Parameter {}: {error}",
+                            index + 1
+                        ))
+                    })
                 })
                 .collect::<Result<Vec<_>, _>>()?
         }
@@ -354,8 +368,13 @@ fn render(sql: &str, params: &ParamInput) -> Result<String, Error> {
             .iter()
             .enumerate()
             .map(|(index, (raw, kind))| {
-                format_typed(raw, kind)
-                    .map_err(|error| Error::Invalid(format!("第 {} 个参数{error}", index + 1)))
+                format_typed(raw, kind).map_err(|error| {
+                    Error::Invalid(tr!(
+                        "第 {} 个参数{error}",
+                        "Parameter {}: {error}",
+                        index + 1
+                    ))
+                })
             })
             .collect::<Result<Vec<_>, _>>()?,
         ParamInput::Literals(text) => split_literals(text)?
@@ -364,8 +383,9 @@ fn render(sql: &str, params: &ParamInput) -> Result<String, Error> {
             .collect::<Result<Vec<_>, _>>()?,
     };
     if values.len() != positions.len() {
-        return Err(Error::Invalid(format!(
+        return Err(Error::Invalid(tr!(
             "参数数量不匹配：SQL 有 {} 个占位符，日志有 {} 个参数",
+            "The SQL has {} placeholders but the log has {} parameters",
             positions.len(),
             values.len()
         )));
@@ -450,7 +470,10 @@ fn validate_literal(value: String) -> Result<String, Error> {
         let inner = trimmed[1..trimmed.len() - 1].replace('\'', "''");
         return Ok(format!("'{inner}'"));
     }
-    Err(Error::Invalid(format!("无法识别的参数值：{trimmed}")))
+    Err(Error::Invalid(tr!(
+        "无法识别的参数值：{trimmed}",
+        "Unknown parameter value: {trimmed}"
+    )))
 }
 
 fn has_placeholder(sql: &str) -> bool {
@@ -577,8 +600,9 @@ fn split_params(values: &str) -> Result<Vec<String>, Error> {
             i += ch.len_utf8();
         }
         let close = close.ok_or_else(|| {
-            Error::Invalid(format!(
+            Error::Invalid(tr!(
                 "无法解析参数类型：{}",
+                "The parameter type could not be read: {}",
                 values[cursor..].trim_end_matches(',')
             ))
         })?;
@@ -616,7 +640,12 @@ fn format_param(value: &str) -> Result<String, Error> {
     let (raw, kind) = value
         .rsplit_once('(')
         .and_then(|(raw, kind)| kind.strip_suffix(')').map(|kind| (raw.trim(), kind.trim())))
-        .ok_or_else(|| Error::Invalid(format!("无法解析参数类型：{value}")))?;
+        .ok_or_else(|| {
+            Error::Invalid(tr!(
+                "无法解析参数类型：{value}",
+                "The parameter type could not be read: {value}"
+            ))
+        })?;
     format_typed(raw, kind)
 }
 
@@ -628,15 +657,19 @@ pub fn format_typed(raw: &str, kind: &str) -> Result<String, Error> {
         return Ok("NULL".into());
     }
     if kind.ends_with("[]") || matches!(kind, "Blob" | "Clob" | "NClob" | "byte[]") {
-        return Err(Error::Invalid(format!(
-            "（{kind}）为二进制/大文本参数，暂不支持还原"
+        return Err(Error::Invalid(tr!(
+            "（{kind}）为二进制/大文本参数，暂不支持还原",
+            "{kind} is binary or large text and cannot be restored"
         )));
     }
     let simple = kind.rsplit('.').next().unwrap_or(kind);
     if simple == "Boolean" || simple == "boolean" {
         return match raw {
             "true" | "false" => Ok(raw.to_ascii_uppercase()),
-            _ => Err(Error::Invalid(format!("无效布尔参数：{raw}"))),
+            _ => Err(Error::Invalid(tr!(
+                "无效布尔参数：{raw}",
+                "Not a boolean: {raw}"
+            ))),
         };
     }
     if matches!(
@@ -671,7 +704,10 @@ pub fn format_typed(raw: &str, kind: &str) -> Result<String, Error> {
             .chars()
             .all(|ch| ch.is_ascii_digit() || matches!(ch, '-' | '+' | '.' | 'e' | 'E'));
         if !numeric || !raw.chars().any(|ch| ch.is_ascii_digit()) {
-            return Err(Error::Invalid(format!("无效数值参数：{raw}")));
+            return Err(Error::Invalid(tr!(
+                "无效数值参数：{raw}",
+                "Not a number: {raw}"
+            )));
         }
         return Ok(raw.to_owned());
     }

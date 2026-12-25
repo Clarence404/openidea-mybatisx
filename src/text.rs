@@ -252,7 +252,7 @@ pub fn mask_java(text: &str) -> String {
         }
     }
     // 遮蔽必须与原文等长，否则后续按字节定位会错位到多字节字符中间。
-    debug_assert_eq!(out.len(), text.len(), "遮蔽长度与原文不一致");
+    debug_assert_eq!(out.len(), text.len(), "masking must keep the length");
     out
 }
 

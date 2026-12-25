@@ -2,56 +2,56 @@
   "properties": {
     "moduleDir": {
       "type": "string",
-      "title": "代码生成到哪个模块",
-      "description": "从数据库生成代码时的模块目录，相对项目根目录，例如 order/order-service。单模块项目留空。",
+      "title": "Module for generated code",
+      "description": "The module directory for code generated from a database, relative to the project root, such as order/order-service. Leave empty for a single-module project.",
       "default": ""
     },
     "mapperXmlDir": {
       "type": "string",
-      "title": "Mapper XML 目录",
-      "description": "新建 Mapper XML 的目录，相对于接口所在模块。同包其他 Mapper 已有 XML 时，放到它们旁边。",
+      "title": "Mapper XML directory",
+      "description": "Where new mapper XML goes, relative to the module of the interface. When other mappers of the package have XML, it goes next to them.",
       "default": "src/main/resources/mapper"
     },
     "basePackage": {
       "type": "string",
-      "title": "代码生成基础包名",
-      "description": "从数据库生成实体、Mapper、Service、Controller 时的默认包名。",
+      "title": "Base package for generated code",
+      "description": "The default package for the entity, mapper, service and controller generated from a database.",
       "default": "com.example"
     },
     "author": {
       "type": "string",
-      "title": "作者",
-      "description": "生成代码的 @author 注释。",
+      "title": "Author",
+      "description": "The @author of generated code.",
       "default": ""
     },
     "useLombok": {
       "type": "boolean",
-      "title": "实体使用 Lombok",
-      "description": "开启后实体使用 @Data，不再生成 getter/setter。",
+      "title": "Use Lombok in entities",
+      "description": "Entities use @Data instead of getters and setters.",
       "default": true
     },
     "generateComments": {
       "type": "boolean",
-      "title": "生成中文注释",
-      "description": "为生成的字段、方法和 SQL 添加中文注释。",
+      "title": "Generate comments",
+      "description": "Add comments to the generated fields, methods and SQL.",
       "default": true
     },
     "entitySuffix": {
       "type": "string",
-      "title": "实体类后缀",
-      "description": "例如 DO、Entity；留空表示不加后缀。",
+      "title": "Entity class suffix",
+      "description": "For example DO or Entity. Leave empty for none.",
       "default": ""
     },
     "tablePrefix": {
       "type": "string",
-      "title": "表名前缀",
-      "description": "生成实体类名时去掉的表名前缀，多个用逗号分隔，例如 t_,sys_。",
+      "title": "Table name prefix",
+      "description": "Prefixes removed from the table name for the entity class, separated by commas, such as t_,sys_.",
       "default": ""
     },
     "logicDeleteColumn": {
       "type": "string",
-      "title": "逻辑删除字段",
-      "description": "生成实体时识别为 @TableLogic 的列名，留空表示不生成。",
+      "title": "Logical delete column",
+      "description": "The column that gets @TableLogic in entities. Leave empty for none.",
       "default": "deleted"
     }
   }

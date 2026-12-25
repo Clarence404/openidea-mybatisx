@@ -82,8 +82,9 @@ impl Providers for FeatureProvider {
             return Ok(action);
         };
         if let Some(name) = data.strip_prefix("smart-sql:") {
-            let project = host::project_of(&doc.path)
-                .ok_or_else(|| Error::Invalid("文件不在项目里".into()))?;
+            let project = host::project_of(&doc.path).ok_or_else(|| {
+                Error::Invalid(tr!("文件不在项目里", "The file is not in the project"))
+            })?;
             let edits =
                 crate::smartjpa::edits(&project, &doc.path, &doc.text, name).inspect_err(|e| {
                     host::notify(NotificationLevel::Warning, "MyBatisX", &e.to_string());
@@ -104,7 +105,11 @@ impl Providers for FeatureProvider {
                 host::notify(
                     NotificationLevel::Warning,
                     "MyBatisX",
-                    &format!("无法从方法名 {} 推导 SQL", method.name),
+                    &tr!(
+                        "无法从方法名 {} 推导 SQL",
+                        "No SQL can be derived from the method name {}",
+                        method.name
+                    ),
                 );
                 return Ok(action);
             };
@@ -151,7 +156,11 @@ impl Providers for FeatureProvider {
                 host::notify(
                     NotificationLevel::Info,
                     "MyBatisX",
-                    &format!("已创建 {path}，其中包含语句 {}", method.name),
+                    &tr!(
+                        "已创建 {path}，其中包含语句 {}",
+                        "Created {path} with the statement {}",
+                        method.name
+                    ),
                 );
                 return Ok(action);
             }
@@ -775,7 +784,10 @@ fn java_code_actions(doc: &Document, selection: Range) -> Vec<CodeAction> {
     let mut out = Vec::new();
     let byte = byte_at(&doc.text, selection.start).unwrap_or(0);
     let smart = |name: &str| CodeAction {
-        title: "MyBatisX: 按方法名生成 SQL".into(),
+        title: tr!(
+            "MyBatisX: 按方法名生成 SQL",
+            "MyBatisX: Generate SQL from the method name"
+        ),
         kind: Some("quickfix".into()),
         preferred: true,
         edits: vec![],
@@ -799,7 +811,7 @@ fn java_code_actions(doc: &Document, selection: Range) -> Vec<CodeAction> {
             && ann.args.trim().is_empty()
         {
             out.push(CodeAction {
-                title: "MyBatisX: 生成 SQL".into(),
+                title: tr!("MyBatisX: 生成 SQL", "MyBatisX: Generate SQL"),
                 kind: Some("quickfix".into()),
                 preferred: true,
                 edits: vec![],
@@ -820,7 +832,10 @@ fn java_code_actions(doc: &Document, selection: Range) -> Vec<CodeAction> {
                     out.push(smart(&method.name));
                 }
                 out.push(CodeAction {
-                    title: "MyBatisX: 在 Mapper XML 中生成语句".into(),
+                    title: tr!(
+                        "MyBatisX: 在 Mapper XML 中生成语句",
+                        "MyBatisX: Generate the statement in the mapper XML"
+                    ),
                     kind: Some("quickfix".into()),
                     preferred: true,
                     edits: vec![],
@@ -832,7 +847,10 @@ fn java_code_actions(doc: &Document, selection: Range) -> Vec<CodeAction> {
             && !crate::codegen::param_edits(&doc.text, &java, method).is_empty()
         {
             out.push(CodeAction {
-                title: "MyBatisX: 生成 @Param 注解".into(),
+                title: tr!(
+                    "MyBatisX: 生成 @Param 注解",
+                    "MyBatisX: Generate @Param annotations"
+                ),
                 kind: Some("quickfix".into()),
                 preferred: false,
                 edits: vec![],
@@ -860,7 +878,7 @@ pub fn xml_gutter_actions(doc: &LanguageDocument) -> Vec<GutterAction> {
             Some(GutterAction {
                 line: line_of(&doc.text, statement.start),
                 icon: Some("run".into()),
-                tooltip: format!("运行 SQL：{id}"),
+                tooltip: tr!("运行 SQL：{id}", "Run SQL: {id}"),
                 command: "run-sql-statement".into(),
                 argument: Some(id.to_owned()),
             })
@@ -882,7 +900,10 @@ pub fn xml_diagnostics(doc: &Document) -> Vec<Diagnostic> {
             Diagnostic::new(
                 Range::new(Position::default(), Position::new(0, 7)),
                 Severity::Error,
-                "Mapper XML 缺少 namespace",
+                &tr!(
+                    "Mapper XML 缺少 namespace",
+                    "The mapper XML has no namespace"
+                ),
             )
             .code("mybatisx.namespace"),
         );
@@ -893,7 +914,10 @@ pub fn xml_diagnostics(doc: &Document) -> Vec<Diagnostic> {
             Diagnostic::new(
                 range(&doc.text, xml.namespace_start, xml.namespace_end),
                 Severity::Warning,
-                format!("找不到 namespace 对应的 Mapper 接口：{ns}"),
+                tr!(
+                    "找不到 namespace 对应的 Mapper 接口：{ns}",
+                    "No mapper interface for this namespace: {ns}"
+                ),
             )
             .code("mybatisx.namespace"),
         );
@@ -908,7 +932,7 @@ pub fn xml_diagnostics(doc: &Document) -> Vec<Diagnostic> {
                 Diagnostic::new(
                     range(&doc.text, stmt.start, stmt.name_end),
                     Severity::Error,
-                    format!("<{}> 缺少 id", stmt.tag),
+                    tr!("<{}> 缺少 id", "<{}> has no id", stmt.tag),
                 )
                 .code("mybatisx.statement-id"),
             );
@@ -920,7 +944,11 @@ pub fn xml_diagnostics(doc: &Document) -> Vec<Diagnostic> {
                     Diagnostic::new(
                         range(&doc.text, attr.value_start, attr.value_end),
                         Severity::Warning,
-                        format!("接口 {} 中没有方法 {id}", java.name),
+                        tr!(
+                            "接口 {} 中没有方法 {id}",
+                            "{} has no method {id}",
+                            java.name
+                        ),
                     )
                     .code("mybatisx.statement-method"),
                 );
@@ -962,8 +990,9 @@ pub fn xml_diagnostics(doc: &Document) -> Vec<Diagnostic> {
                 Diagnostic::new(
                     range(&doc.text, start, end),
                     Severity::Warning,
-                    format!(
+                    tr!(
                         "无法解析参数 {head}；可用参数：{}",
+                        "Unknown parameter {head}. Available: {}",
                         known.iter().cloned().collect::<Vec<_>>().join(", ")
                     ),
                 )
@@ -991,8 +1020,9 @@ fn xml_statement_inspections(
                 Diagnostic::new(
                     range(&doc.text, stmt.start + r.start, stmt.start + r.end),
                     Severity::Info,
-                    format!(
-                        "${} 是文本直拼，存在 SQL 注入风险；建议改用 #{{}} 参数占位符",
+                    tr!(
+                        "${{{}}} 是文本直拼，存在 SQL 注入风险；建议改用 #{{}} 参数占位符",
+                        "${{{}}} pastes text into the SQL and allows SQL injection. Use #{{}} instead",
                         r.expr
                     ),
                 )
@@ -1008,7 +1038,11 @@ fn xml_statement_inspections(
                 Diagnostic::new(
                     range(&doc.text, stmt.name_start, stmt.name_end),
                     Severity::Warning,
-                    format!("<{}> 没有 WHERE 条件，会作用到整张表", stmt.tag),
+                    tr!(
+                        "<{}> 没有 WHERE 条件，会作用到整张表",
+                        "<{}> has no WHERE and affects the whole table",
+                        stmt.tag
+                    ),
                 )
                 .code("mybatisx.missing-where"),
             );
@@ -1041,8 +1075,7 @@ fn check_numeric_empty_tests(
                             Diagnostic::new(
                                 range(&doc.text, attr.value_start, attr.value_end),
                                 Severity::Warning,
-                                format!(
-                                    "{name} 是数值类型，`{pattern}` 会把 0 当成空值；建议改用 != null"
+                                tr!("{name} 是数值类型，`{pattern}` 会把 0 当成空值；建议改用 != null", "{name} is a number and `{pattern}` treats 0 as empty. Compare with != null instead"
                                 ),
                             )
                             .code("mybatisx.numeric-empty-string"),
@@ -1103,7 +1136,10 @@ pub fn java_diagnostics(doc: &Document) -> Vec<Diagnostic> {
             Diagnostic::new(
                 range(&doc.text, start, start + method_len),
                 Severity::Warning,
-                format!("条件恒假/恒真：{label} 使用 null 比较，应改用 isNull/isNotNull"),
+                tr!(
+                    "条件恒假/恒真：{label} 使用 null 比较，应改用 isNull/isNotNull",
+                    "{label} compares with null, which is never true. Use isNull or isNotNull"
+                ),
             )
             .code("mybatisx.wrapper-null"),
         );
@@ -1128,7 +1164,11 @@ pub fn java_diagnostics(doc: &Document) -> Vec<Diagnostic> {
                 Diagnostic::new(
                     range(&doc.text, method.name_start, method.name_end),
                     Severity::Warning,
-                    format!("方法 {} 没有对应的 XML 语句或 SQL 注解", method.name),
+                    tr!(
+                        "方法 {} 没有对应的 XML 语句或 SQL 注解",
+                        "The method {} has no XML statement or SQL annotation",
+                        method.name
+                    ),
                 )
                 .code("mybatisx.missing-statement"),
             );

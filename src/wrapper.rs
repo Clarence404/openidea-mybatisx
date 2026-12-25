@@ -853,9 +853,12 @@ pub fn render(
                 };
                 let placeholder = builder.param(&column, value, method);
                 if method == "likeLeft" || method == "likeRight" {
-                    builder.warnings.push(format!(
+                    builder.warnings.push(tr!(
                         "{}.{} 的 {} 需要 MyBatis-Plus 自动加 % 通配符",
-                        chain.variable, method, column
+                        "{}.{}: MyBatis-Plus adds the % wildcard to {}",
+                        chain.variable,
+                        method,
+                        column
                     ));
                 }
                 where_parts.push((pending_or, format!("{column}{operator}{placeholder}")));
@@ -1066,17 +1069,19 @@ pub fn render(
                 sql.push_str("\nSET ");
                 sql.push_str(&sets.join(", "));
             } else {
-                builder
-                    .warnings
-                    .push("UpdateWrapper 没有调用 set(...)，UPDATE 缺少 SET 子句".into());
+                builder.warnings.push(tr!(
+                    "UpdateWrapper 没有调用 set(...)，UPDATE 缺少 SET 子句",
+                    "The UpdateWrapper never calls set(...), so the UPDATE has no SET"
+                ));
             }
             if !where_clause.is_empty() {
                 sql.push_str("\nWHERE ");
                 sql.push_str(&where_clause);
             } else {
-                builder
-                    .warnings
-                    .push("UPDATE 缺少 WHERE 条件，会更新整张表".into());
+                builder.warnings.push(tr!(
+                    "UPDATE 缺少 WHERE 条件，会更新整张表",
+                    "The UPDATE has no WHERE and changes the whole table"
+                ));
             }
         }
         "delete" => {
@@ -1086,9 +1091,10 @@ pub fn render(
                 sql.push_str("\nWHERE ");
                 sql.push_str(&where_clause);
             } else {
-                builder
-                    .warnings
-                    .push("DELETE 缺少 WHERE 条件，会删除整张表".into());
+                builder.warnings.push(tr!(
+                    "DELETE 缺少 WHERE 条件，会删除整张表",
+                    "The DELETE has no WHERE and empties the whole table"
+                ));
             }
         }
         _ => {
@@ -1235,7 +1241,7 @@ impl<'a> Builder<'a> {
         }
         if out.contains('?') && !template.contains('{') {
             self.warnings
-                .push("apply(...) 内的 ? 占位符不会自动计数，请检查参数顺序".into());
+                .push(tr!("apply(...) 内的 ? 占位符不会自动计数，请检查参数顺序", "The ? placeholders inside apply(...) are not counted. Check the order of the parameters"));
         }
         out
     }
