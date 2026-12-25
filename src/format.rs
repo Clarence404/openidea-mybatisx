@@ -41,6 +41,23 @@ pub fn format_sql(sql: &str) -> String {
     restore_placeholders(out.trim_end().to_owned(), &masked.slots)
 }
 
+/// 只把关键字改成大写：占位符、字符串字面量和换行缩进都不动。
+pub fn uppercase_sql(sql: &str) -> String {
+    let masked = mask_placeholders(sql);
+    let mut out = String::with_capacity(sql.len());
+    for (i, part) in masked.text.split('\'').enumerate() {
+        if i > 0 {
+            out.push('\'');
+        }
+        if i % 2 == 0 {
+            out.push_str(&uppercase_keywords(part));
+        } else {
+            out.push_str(part);
+        }
+    }
+    restore_placeholders(out, &masked.slots)
+}
+
 /// 格式化过程中的占位符遮蔽表。
 struct Masked {
     text: String,

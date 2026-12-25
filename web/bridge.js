@@ -1,4 +1,5 @@
-const TIMEOUT_MS = 30000;
+// 宿主给耗时请求 60 秒，页面稍等久一点，才能拿到它的报错。
+const TIMEOUT_MS = 65000;
 
 export class BridgeClient {
   constructor(host) {
@@ -43,7 +44,7 @@ export class BridgeClient {
 
   rpc(method, params = {}, timeoutMs = TIMEOUT_MS) {
     if (!this.hosted) {
-      return Promise.reject(new Error("MyBatisX-R host unavailable"));
+      return Promise.reject(new Error("MyBatisX host unavailable"));
     }
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
@@ -68,7 +69,7 @@ export class BridgeClient {
       const timer = setTimeout(() => {
         off();
         resolve(null);
-      }, 10000);
+      }, TIMEOUT_MS);
       const off = this.onPush((message) => {
         if (message.op === "init") {
           clearTimeout(timer);

@@ -4,6 +4,9 @@ import { errorMessage, escapeHtml } from "./util.js";
 
 const state = {
   loaded: false,
+  settingsLoaded: false,
+  previewed: false,
+  module: "",
   loading: false,
   error: "",
   needPermission: false,
@@ -15,8 +18,10 @@ const state = {
   table: "",
   tableInfo: null,
   settings: {
+    moduleDir: "",
     mapperDir: "src/main/resources/mapper",
     basePackage: "com.example",
+    mapperPackage: "mapper",
     author: "",
     useLombok: true,
     generateComments: true,
@@ -27,8 +32,65 @@ const state = {
   files: [],
   activeFile: 0,
   busy: false,
+  connecting: false,
   message: "",
 };
+
+export function resetCodeGen() {
+  state.loaded = false;
+  state.error = "";
+}
+
+// 从已有的 Mapper 看出每个模块的包名、Mapper 子包和 XML 目录，选模块时一起填好。
+let modulesOf = null;
+let modules = [];
+function projectModules(snapshot) {
+  if (modulesOf === snapshot) return modules;
+  modulesOf = snapshot;
+  const root = String(snapshot.root || "").replaceAll("\\", "/").replace(/\/$/, "");
+  const relative = (path) => {
+    const full = String(path || "").replaceAll("\\", "/");
+    return full.startsWith(`${root}/`) ? full.slice(root.length + 1) : full;
+  };
+  const xmls = new Map((snapshot.xmlMappers || []).map((xml) => [xml.namespace, relative(xml.path)]));
+  const found = new Map();
+  for (const mapper of snapshot.mappers || []) {
+    const path = relative(mapper.path);
+    const at = `/${path}`.indexOf("/src/main/java/");
+    if (at < 0) continue;
+    const dir = path.slice(0, Math.max(0, at - 1));
+    const item = found.get(dir) || { dir, packages: new Map(), xmlDirs: new Map() };
+    found.set(dir, item);
+    const name = mapper.fqn.slice(0, mapper.fqn.lastIndexOf("."));
+    item.packages.set(name, (item.packages.get(name) || 0) + 1);
+    const xml = xmls.get(mapper.fqn);
+    if (xml && (!dir || xml.startsWith(`${dir}/`))) {
+      const xmlDir = xml.slice(dir ? dir.length + 1 : 0, xml.lastIndexOf("/"));
+      item.xmlDirs.set(xmlDir, (item.xmlDirs.get(xmlDir) || 0) + 1);
+    }
+  }
+  const most = (counts) => [...counts].sort((a, b) => b[1] - a[1])[0]?.[0] || "";
+  modules = [...found.values()]
+    .map((item) => {
+      const name = most(item.packages);
+      const cut = name.search(/\.(dao|mapper|mappers|repository)(\.|$)/);
+      const at = cut < 0 ? name.lastIndexOf(".") : cut;
+      return {
+        dir: item.dir,
+        basePackage: name.slice(0, at),
+        mapperPackage: name.slice(at + 1),
+        mapperDir: most(item.xmlDirs),
+      };
+    })
+    .sort((a, b) => a.dir.localeCompare(b.dir));
+  return modules;
+}
+
+// 多模块项目没选模块时，文件会生成到根目录，这里拦住。
+function missingModule(appState) {
+  const all = projectModules(appState.snapshot);
+  return all.length > 0 && !state.settings.moduleDir.trim() && !all.some((item) => item.dir === "");
+}
 
 export function renderCodeGen(root, appState) {
   if (!state.loaded && !state.loading) {
@@ -38,15 +100,15 @@ export function renderCodeGen(root, appState) {
   root.innerHTML = `
     <div class="mb-split">
       <section class="mb-pane mb-left-pane">
+        ${state.error ? errorCard(zh) : ""}
         ${sourceCard(zh)}
-        ${settingsCard(zh)}
+        ${settingsCard(zh, appState)}
         ${columnsCard(zh)}
       </section>
       <section class="mb-pane">
-        ${previewCard(zh)}
+        ${previewCard(zh, appState)}
       </section>
     </div>
-    ${state.error ? errorCard(zh) : ""}
   `;
   bind(root, appState);
 }
@@ -57,11 +119,15 @@ async function loadOptions(root, appState) {
   try {
     const response = await bridge.rpc("codegenOptions");
     state.sources = response.sources || [];
-    state.settings = { ...state.settings, ...(response.settings || {}) };
+    // 只在第一次读默认值，连接或刷新后保留已经填好的内容。
+    if (!state.settingsLoaded) {
+      state.settings = { ...state.settings, ...(response.settings || {}) };
+      state.settingsLoaded = true;
+    }
     state.loaded = true;
     state.error = "";
     if (state.sources.length) {
-      state.sourceId = state.sources[0].sourceId;
+      state.sourceId = (currentSource() || state.sources[0]).sourceId;
       await loadSchemas(root, appState);
       return;
     }
@@ -76,8 +142,43 @@ async function loadOptions(root, appState) {
   }
 }
 
+function currentSource() {
+  return state.sources.find((source) => source.sourceId === state.sourceId);
+}
+
+// 宿主只允许插件连接它自己建的数据源（运行 SQL 时创建，名称带这个前缀）。
+function ownSource(source) {
+  return source.name.startsWith("MyBatisX / ");
+}
+
+async function connectSource(root, appState) {
+  const source = currentSource();
+  if (!source) return;
+  state.connecting = true;
+  state.error = "";
+  renderCodeGen(root, appState);
+  try {
+    const response = await bridge.rpc("codegenConnect", { name: source.name }, 60000);
+    state.sourceId = response.sourceId;
+    state.connecting = false;
+    await loadOptions(root, appState);
+  } catch (error) {
+    state.connecting = false;
+    state.error = errorMessage(error);
+    renderCodeGen(root, appState);
+  }
+}
+
 async function loadSchemas(root, appState) {
   if (!state.sourceId) return;
+  if (!currentSource()?.connected) {
+    // 没连接时读不了表结构：不请求，由页面提示连接。
+    state.schemas = [];
+    state.tables = [];
+    state.loading = false;
+    renderCodeGen(root, appState);
+    return;
+  }
   try {
     const response = await bridge.rpc("codegenSchemas", { sourceId: state.sourceId });
     state.schemas = response.schemas || [];
@@ -155,7 +256,7 @@ function sourceCard(zh) {
         </label>
         <label class="mb-field">
           <span>Schema</span>
-          <select id="cg-schema" class="mb-select">
+          <select id="cg-schema" class="mb-select" ${state.schemas.length ? "" : "disabled"}>
             ${state.schemas
               .map(
                 (schema) =>
@@ -166,7 +267,7 @@ function sourceCard(zh) {
         </label>
         <label class="mb-field mb-span-2">
           <span>${text(zh, "数据表", "Table")}</span>
-          <select id="cg-table" class="mb-select">
+          <select id="cg-table" class="mb-select" ${state.tables.length ? "" : "disabled"}>
             ${state.tables
               .map(
                 (table) =>
@@ -176,6 +277,7 @@ function sourceCard(zh) {
           </select>
         </label>
       </div>
+      ${connectNotice(zh)}
       ${state.loading ? `<div class="mb-empty">${text(zh, "正在读取数据源...", "Loading metadata...")}</div>` : ""}
       ${
         !state.sources.length && !state.loading
@@ -189,12 +291,53 @@ function sourceCard(zh) {
     </div>`;
 }
 
-function settingsCard(zh) {
+function connectNotice(zh) {
+  const source = currentSource();
+  if (!source || source.connected || state.loading) return "";
+  if (state.connecting) {
+    return `<div class="mb-empty">${text(zh, "正在连接...", "Connecting...")}</div>`;
+  }
+  if (ownSource(source)) {
+    return `<div class="mb-row">
+        <button id="cg-connect" class="mb-btn primary">${text(zh, "连接", "Connect")}</button>
+        <span class="mb-empty">${text(zh, "这个数据源还没连接，连接后才能读取表。", "Not connected yet. Connect to read its tables.")}</span>
+      </div>`;
+  }
+  return `<div class="mb-row">
+      <button id="cg-reload" class="mb-btn">${text(zh, "重新读取", "Reload")}</button>
+      <span class="mb-empty">${text(
+        zh,
+        "请先在右侧 Database 工具窗口连接它，再点重新读取。",
+        "Connect it in the Database tool window, then reload.",
+      )}</span>
+    </div>`;
+}
+
+function settingsCard(zh, appState) {
+  const all = projectModules(appState.snapshot);
   return `
     <div class="mb-card">
       <strong>${text(zh, "生成设置", "Generation Settings")}</strong>
       <div class="mb-grid">
+        ${
+          all.length > 1
+            ? `<label class="mb-field mb-span-2">
+                <span>${text(zh, "模块（选择后按已有的 Mapper 填好下面几项）", "Module (fills in the fields below from its mappers)")}</span>
+                <select id="cg-module" class="mb-select">
+                  <option value="">${text(zh, "请选择模块", "Choose a module")}</option>
+                  ${all
+                    .map(
+                      (item, index) =>
+                        `<option value="${index}" ${item.dir === state.settings.moduleDir ? "selected" : ""}>${escapeHtml(item.dir || "/")}</option>`,
+                    )
+                    .join("")}
+                </select>
+              </label>`
+            : ""
+        }
+        ${field("moduleDir", text(zh, "模块目录（多模块项目必填）", "Module directory"), state.settings.moduleDir)}
         ${field("basePackage", text(zh, "基础包名", "Base package"), state.settings.basePackage)}
+        ${field("mapperPackage", text(zh, "Mapper 子包", "Mapper package"), state.settings.mapperPackage)}
         ${field("mapperDir", text(zh, "Mapper XML 目录", "Mapper XML dir"), state.settings.mapperDir)}
         ${field("author", text(zh, "作者", "Author"), state.settings.author)}
         ${field("entitySuffix", text(zh, "实体后缀", "Entity suffix"), state.settings.entitySuffix)}
@@ -245,22 +388,26 @@ function columnsCard(zh) {
     </div>`;
 }
 
-function previewCard(zh) {
+function previewCard(zh, appState) {
+  const noModule = missingModule(appState);
+  const merges = state.previewed && state.files.some((item) => item.status === "merge");
   const file = state.files[state.activeFile];
   return `
     <div class="mb-card mb-preview-card">
       <div class="mb-row mb-between">
         <strong>${text(zh, "生成预览", "Generation Preview")}</strong>
         <div class="mb-row">
-          <button id="cg-preview" class="mb-btn" ${state.busy || !state.table ? "disabled" : ""}>${text(zh, "预览", "Preview")}</button>
-          <button id="cg-generate" class="mb-btn primary" ${state.busy || !state.table ? "disabled" : ""}>${text(zh, "生成", "Generate")}</button>
+          <button id="cg-preview" class="mb-btn" ${state.busy || !state.table || noModule ? "disabled" : ""}>${text(zh, "预览", "Preview")}</button>
+          <button id="cg-generate" class="mb-btn primary" ${state.busy || !state.table || noModule || !state.previewed ? "disabled" : ""} title="${escapeHtml(text(zh, "先预览再生成", "Preview first"))}">${text(zh, "生成", "Generate")}</button>
         </div>
       </div>
       <div class="mb-empty">${text(
         zh,
-        "生成时默认只创建缺失文件；已有实体会在确认后按字段增量追加，其他文件不会覆盖。",
-        "Generation only creates missing files by default. Existing entities are merged field-by-field after confirmation; other files are never overwritten.",
+        "先预览，再生成。只创建缺少的文件；已有的实体只补上缺的字段，其他已有文件不动。",
+        "Preview, then generate. Only missing files are created; an existing entity only gets the fields it lacks, and other existing files are left alone.",
       )}</div>
+      ${noModule ? `<div class="mb-error-box">${text(zh, "这是多模块项目，请先在左侧选择模块。", "This project has several modules. Choose one on the left first.")}</div>` : ""}
+      ${merges ? `<div class="mb-error-box">${text(zh, "已有实体，点「生成」会往里面补字段，请先看清楚预览。", "The entity exists: Generate adds the missing fields to it. Check the preview first.")}</div>` : ""}
       ${
         state.files.length
           ? `<div class="mb-detail-tabs">
@@ -327,6 +474,8 @@ function bind(root, appState) {
       state.table = "";
       state.tableInfo = null;
       state.files = [];
+      state.previewed = false;
+      state.error = "";
       await loadSchemas(root, appState);
     };
   }
@@ -336,12 +485,15 @@ function bind(root, appState) {
       state.table = "";
       state.tableInfo = null;
       state.files = [];
+      state.previewed = false;
       await loadTables(root, appState);
     };
   }
   if (table) {
     table.onchange = async () => {
       state.table = table.value;
+      state.files = [];
+      state.previewed = false;
       await loadTable(root, appState);
     };
   }
@@ -349,11 +501,31 @@ function bind(root, appState) {
     input.oninput = () => {
       const key = input.dataset.setting;
       state.settings[key] = input.type === "checkbox" ? input.checked : input.value;
+      // 设置变了，之前的预览就不算数。
+      state.previewed = false;
+      const generate = root.querySelector("#cg-generate");
+      if (generate) generate.disabled = true;
+      const preview = root.querySelector("#cg-preview");
+      if (preview) preview.disabled = state.busy || !state.table || missingModule(appState);
     };
     if (input.type === "checkbox") {
       input.onchange = input.oninput;
     }
   });
+  const module = root.querySelector("#cg-module");
+  if (module) {
+    module.onchange = () => {
+      const item = projectModules(appState.snapshot)[Number(module.value)];
+      if (module.value === "" || !item) return;
+      state.settings.moduleDir = item.dir;
+      state.settings.basePackage = item.basePackage || state.settings.basePackage;
+      state.settings.mapperPackage = item.mapperPackage || "mapper";
+      state.settings.mapperDir = item.mapperDir || "src/main/resources/mapper";
+      state.files = [];
+      state.previewed = false;
+      renderCodeGen(root, appState);
+    };
+  }
   const preview = root.querySelector("#cg-preview");
   if (preview) preview.onclick = () => runPreview(root, appState, false);
   const generate = root.querySelector("#cg-generate");
@@ -368,6 +540,10 @@ function bind(root, appState) {
       }
     };
   }
+  const connect = root.querySelector("#cg-connect");
+  if (connect) connect.onclick = () => connectSource(root, appState);
+  const reload = root.querySelector("#cg-reload");
+  if (reload) reload.onclick = () => loadOptions(root, appState);
   const retry = root.querySelector("#cg-retry");
   if (retry) {
     retry.onclick = () => {
@@ -399,6 +575,7 @@ async function runPreview(root, appState, write) {
       mergeEntity: true,
     });
     state.files = response.files || [];
+    state.previewed = !write;
     state.activeFile = Math.min(state.activeFile, Math.max(0, state.files.length - 1));
     state.error = "";
     state.needPermission = false;

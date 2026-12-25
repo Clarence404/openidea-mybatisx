@@ -1,3 +1,69 @@
+# Changelog
+
+## 0.3.3
+
+- Running SQL from the panel only accepts a single query. An UPDATE or DELETE from a pasted log used to
+  run at once; it now opens in the Query Console.
+- Wrapper SQL reads wrappers written as an argument (`selectList(new LambdaQueryWrapper<>()…)`), which lost
+  their conditions, and `service.lambdaQuery()…list()`, which was not found. It covers the whole project
+  instead of 80 files.
+- Dynamic SQL fills in the fields of object parameters, so a statement renders without a missing parameter.
+- Code generation: choose a module and its packages and XML directory are filled in from its mappers;
+  mapper packages other than `mapper`; preview before generating.
+- Looking for mapper XML at startup no longer runs out of time with several large projects open.
+- A panel that cannot load offers a retry instead of loading forever.
+
+## 0.3.2
+
+- Code generation shows which data source is not connected and connects it with a button, instead of an
+  error over the form.
+
+## 0.3.1
+
+- The panel loads in large projects: it looked for the XML of each mapper with a search of its own and
+  was stopped after 5 seconds.
+- The file birds appear at once when a project opens.
+- No more crash in the panel when a `${…}` stands near Chinese text.
+
+## 0.3.0
+
+- File icons follow the content, as in MybatisX: XML whose root is `<mapper>`,
+  whatever it is called.
+- Run SQL preselects parameter types from the mapper method, and an empty value is NULL.
+- PostgreSQL strings are written `E'…'` only when they hold a backslash.
+
+## 0.2.2
+
+- Run SQL works again: its button did nothing in the IDE's sandboxed pages. It also survives the
+  plugin being unloaded while the dialog is open, and slow connections.
+
+## 0.2.1
+
+- Parameters with `@Param` keep their type, so their fields complete too.
+
+## 0.2.0
+
+First version of MyBatisX, based on MyBatisX-R 0.5.1.
+
+- The gutter and file icons are MybatisX's birds.
+- Gutter birds also on the mapper interface name, the `<mapper>` tag and injected mapper fields,
+  and for mappers without `@Mapper` (registered by `@MapperScan`).
+- SQL from method names is rewritten after MybatisX: names are completed as you type from the
+  entity's fields, and one action writes the declaration, its imports and the XML statement.
+  `StartWith` and `EndWith` match what their names say (MybatisX has them the other way round).
+- Annotated fields no longer lose their type.
+- `#{…}` completes inside SQL, `property`, `column`, `refid`, `resultMap`, `collection` and statement
+  ids complete, class names insert their full name, and `@Param` names are used throughout.
+- A new mapper XML goes next to the XML of the same package's mappers, else into the mapper's module.
+- Generated statements have the right tag and result type; `@Param` keeps the spacing and is imported.
+- Code from tables imports the types it uses, maps more column types, goes into a chosen module and
+  comes with a `resultMap` and column list.
+- The static preview works without parameters; formatting keeps the layout.
+- Fewer false reports: static calls in `${…}`, `param1`, nested `foreach` items, `@Select({…})`.
+- Removed "Generate MyBatis-Plus CRUD Methods": it repeated what `BaseMapper` already has.
+
+# Changes of MyBatisX-R
+
 ## 0.5.1
 
 - Wrapper SQL tab: fixes variable chains from different methods being merged; chains are now scoped to the enclosing block.

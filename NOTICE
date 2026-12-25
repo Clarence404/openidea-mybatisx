@@ -1,5 +1,17 @@
 MyBatisX
 
+Based on MyBatisX-R for OpenIDEA (https://github.com/iSaddam/OpenIdea-MybatisX, plugin id
+isaddam.mybatisx, version 0.5.1), Apache License 2.0. Changed files are recorded in this
+repository's Git history; CHANGELOG.md summarizes the changes.
+
+The icons in icons/ and web/logo.svg, the samples in tests/mybatisx/, and the rules that turn a
+method name into SQL come from MybatisX (https://github.com/baomidou/MybatisX), Apache License
+2.0. This plugin is not made or endorsed by the MybatisX authors.
+
+Notices of MyBatisX-R:
+
+MyBatisX
+
 The Web panel layout, tab structure, and base CSS in web/ are adapted from
 MyBatisCodeHelperPro for OpenIDEA (plugin id: ruyimg.mybatis-pro).
 

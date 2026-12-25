@@ -23,8 +23,7 @@ pub fn convert_clipboard() -> Result<String, Error> {
     let content = host::read_clipboard()
         .map_err(|_| {
             Error::Invalid(
-                "未授权读取剪贴板：请在 设置 → 插件 → MyBatisX-R → 权限 中允许 clipboard.read"
-                    .into(),
+                "未授权读取剪贴板：请在 设置 → 插件 → MyBatisX → 权限 中允许 clipboard.read".into(),
             )
         })?
         .text
@@ -35,7 +34,7 @@ pub fn convert_clipboard() -> Result<String, Error> {
         return Ok(sql);
     }
     host::input_multiline(
-        "MyBatisX-R SQL 日志还原（未授权写入剪贴板，可手动复制）",
+        "MyBatisX SQL 日志还原（未授权写入剪贴板，可手动复制）",
         Some(&sql),
     )?;
     Ok("已还原 SQL；剪贴板未授权，未自动复制".into())

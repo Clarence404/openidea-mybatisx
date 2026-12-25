@@ -1,11 +1,11 @@
 import { applyHostTheme, bridge } from "./bridge.js";
 import { TABS, isZh, text } from "./i18n.js";
-import { renderCodeGen } from "./codegen.js";
+import { renderCodeGen, resetCodeGen } from "./codegen.js";
 import { renderDynamicSql } from "./dynamicsql.js";
 import { renderMappers } from "./mappers.js";
 import { renderSqlLog } from "./sqllog.js";
 import { renderTemplates } from "./templates.js";
-import { renderWrappers } from "./wrappers.js";
+import { renderWrappers, resetWrappers } from "./wrappers.js";
 import { errorMessage, escapeHtml } from "./util.js";
 
 const EMPTY_SNAPSHOT = {
@@ -79,6 +79,7 @@ const state = {
   locale: "en",
   isZh: false,
   loading: true,
+  loadFailed: false,
   tab: "mappers",
   filter: "",
   toast: "",
@@ -134,8 +135,22 @@ function applyInit(message) {
   state.isZh = isZh(state.locale);
   if (message.snapshot) state.snapshot = { ...EMPTY_SNAPSHOT, ...message.snapshot };
   state.loading = false;
+  state.loadFailed = false;
   state.toast = "";
   renderShell();
+}
+
+async function load() {
+  state.loading = true;
+  state.loadFailed = false;
+  renderContent();
+  const message = await bridge.requestInit();
+  if (message) {
+    applyInit(message);
+  } else if (state.loading) {
+    state.loadFailed = true;
+    renderContent();
+  }
 }
 
 function renderShell() {
@@ -146,8 +161,8 @@ function renderShell() {
       <header class="mb-header">
         <div class="mb-title-group">
           <!-- 小鸟图标与插件的工具窗口图标保持一致。 -->
-          <img class="mb-logo" src="./logo.svg" alt="MyBatisX-R" title="MyBatisX-R" />
-          <span class="mb-title">MyBatisX-R</span>
+          <img class="mb-logo" src="./logo.svg" alt="MyBatisX" title="MyBatisX" />
+          <span class="mb-title">MyBatisX</span>
           ${frameworks.map((name) => `<span class="mb-pill">${escapeHtml(name)}</span>`).join("")}
         </div>
         <button id="refresh" class="mb-btn">${text(zh, "刷新索引", "Refresh")}</button>
@@ -181,7 +196,14 @@ function renderContent() {
   content.onclick = null;
   content.oninput = null;
   if (state.loading) {
-    content.innerHTML = `<div class="mb-loading">Loading MyBatisX-R...</div>`;
+    content.innerHTML = state.loadFailed
+      ? `<div class="mb-card mb-error-box">
+          <div>没有读到项目的 Mapper，请重试。 Could not read the mappers.</div>
+          <div class="mb-row"><button id="load-retry" class="mb-btn">重试 Retry</button></div>
+        </div>`
+      : `<div class="mb-loading">Loading MyBatisX...</div>`;
+    const retry = content.querySelector("#load-retry");
+    if (retry) retry.onclick = load;
     return;
   }
   if (state.tab === "mappers") {
@@ -207,6 +229,10 @@ async function refresh() {
   }
   try {
     state.snapshot = await bridge.rpc("refreshIndex");
+    state.loading = false;
+    // 数据源和 Wrapper 也重新读一遍，否则刷新后还是旧的。
+    resetCodeGen();
+    resetWrappers();
     renderShell();
     showToast(text(state.isZh, "索引已刷新", "Index refreshed"));
   } catch (error) {
@@ -227,9 +253,7 @@ bridge.onPush((message) => {
 });
 renderShell();
 if (bridge.hosted) {
-  bridge.requestInit().then((message) => {
-    if (message) applyInit(message);
-  });
+  load();
 } else {
   state.snapshot = DEMO_SNAPSHOT;
   state.locale = "zh";

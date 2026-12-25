@@ -5,7 +5,7 @@ import { errorMessage, escapeHtml } from "./util.js";
 const state = {
   loaded: false,
   chains: [],
-  entities: {},
+  filter: "",
   files: [],
   selected: "",
   disabled: new Set(),
@@ -14,6 +14,23 @@ const state = {
   busy: false,
   sourceId: "",
 };
+
+export function resetWrappers() {
+  state.loaded = false;
+}
+
+function chainListHtml() {
+  const query = state.filter.trim().toLowerCase();
+  return state.chains
+    .filter((chain) => `${chain.path} ${chain.entity} ${chain.variable}`.toLowerCase().includes(query))
+    .map(
+      (chain) => `<button class="mb-tree-row ${chain.id === state.selected ? "active" : ""}" data-chain="${escapeHtml(chain.id)}">
+        <span class="mb-kind">${escapeHtml(chain.kind)}</span>
+        <span class="mb-tree-label">${escapeHtml(shortPath(chain.path))}:${chain.line + 1} · ${escapeHtml(chain.variable)}</span>
+      </button>`,
+    )
+    .join("");
+}
 
 export async function renderWrappers(root, appState) {
   const zh = appState.isZh;
@@ -30,7 +47,8 @@ export async function renderWrappers(root, appState) {
   }
   const sources = appState.snapshot.connectedSources || [];
   if (!state.sourceId && sources.length) state.sourceId = sources[0].sourceId;
-  const canRun = current && current.kind === "select" && state.result?.sql;
+  // 条件的值来自 Java 变量，这里只有 `?`，不能直接执行。
+  const canRun = current && current.kind === "select" && state.result?.sql && !state.result.params?.length;
   root.innerHTML = `
     <div class="mb-split">
       <section class="mb-pane mb-left-pane">
@@ -47,14 +65,9 @@ export async function renderWrappers(root, appState) {
           ${state.error && !state.chains.length ? `<div class="mb-error-box">${escapeHtml(state.error)}</div>` : ""}
           ${
             state.chains.length
-              ? state.chains
-                  .map(
-                    (chain) => `<button class="mb-tree-row ${chain.id === state.selected ? "active" : ""}" data-chain="${escapeHtml(chain.id)}">
-                      <span class="mb-kind">${escapeHtml(chain.kind)}</span>
-                      <span class="mb-tree-label">${escapeHtml(shortPath(chain.path))}:${chain.line + 1} · ${escapeHtml(chain.variable)}</span>
-                    </button>`,
-                  )
-                  .join("")
+              ? `<input id="wr-filter" class="mb-input" value="${escapeHtml(state.filter)}"
+                   placeholder="${escapeHtml(text(zh, "过滤文件名、实体...", "Filter files, entities..."))}" />
+                 <div id="wr-list" class="mb-statement-list">${chainListHtml()}</div>`
               : `<div class="mb-empty">${text(zh, "没有发现 MyBatis-Plus Wrapper 链。打开含 Wrapper 的 Java 文件后点击“重新分析”。", "No MyBatis-Plus wrapper chains found. Open a Java file using wrappers and re-analyze.")}</div>`
           }
         </div>
@@ -93,7 +106,7 @@ export async function renderWrappers(root, appState) {
                   }
                   <button id="wr-copy" class="mb-btn" ${!state.result?.sql ? "disabled" : ""}>${text(zh, "复制 SQL", "Copy SQL")}</button>
                   <button id="wr-output" class="mb-btn" ${!state.result?.sql ? "disabled" : ""}>Output</button>
-                  <button id="wr-run" class="mb-btn" ${!canRun || !state.sourceId ? "disabled" : ""}>${text(zh, "执行", "Run")}</button>
+                  <button id="wr-run" class="mb-btn" ${!canRun || !state.sourceId ? "disabled" : ""} title="${escapeHtml(text(zh, "没有参数的 SELECT 才能直接执行；带 ? 的请复制后填值", "Only a SELECT without ? can run; copy the others and fill in the values"))}">${text(zh, "执行", "Run")}</button>
                 </div>
                 ${state.error ? `<div class="mb-error-box">${escapeHtml(state.error)}</div>` : ""}
                 ${state.result?.sql ? `<pre class="mb-code mb-sql-result">${escapeHtml(state.result.sql)}</pre>` : ""}
@@ -114,15 +127,29 @@ export async function renderWrappers(root, appState) {
       await loadChains(root, appState);
     };
   }
-  root.querySelectorAll("[data-chain]").forEach((button) => {
-    button.onclick = async () => {
+  const list = root.querySelector("#wr-list");
+  if (list) {
+    list.onclick = async (event) => {
+      const button = event.target.closest("[data-chain]");
+      if (!button) return;
+      const top = list.scrollTop;
       state.selected = button.dataset.chain;
       state.disabled = new Set();
       state.result = null;
       state.error = "";
+      await refreshResult(state.chains.find((chain) => chain.id === state.selected));
       await renderWrappers(root, appState);
+      const next = root.querySelector("#wr-list");
+      if (next) next.scrollTop = top;
     };
-  });
+  }
+  const filter = root.querySelector("#wr-filter");
+  if (filter) {
+    filter.oninput = () => {
+      state.filter = filter.value;
+      list.innerHTML = chainListHtml();
+    };
+  }
   root.querySelectorAll("[data-toggle]").forEach((checkbox) => {
     checkbox.onchange = async () => {
       if (checkbox.checked) state.disabled.delete(checkbox.dataset.toggle);
@@ -153,7 +180,7 @@ export async function renderWrappers(root, appState) {
     output.onclick = async () => {
       try {
         await bridge.rpc("sendToOutput", {
-          channel: "MyBatisX-R Wrapper SQL",
+          channel: "MyBatisX Wrapper SQL",
           text: `${state.result?.sql};`,
           clear: false,
         });
@@ -190,7 +217,6 @@ async function loadChains(root, appState) {
   try {
     const response = await bridge.rpc("wrapperChains", {});
     state.chains = response.chains || [];
-    state.entities = response.entities || {};
     state.files = response.files || [];
     state.loaded = true;
     state.selected = state.chains[0]?.id || "";

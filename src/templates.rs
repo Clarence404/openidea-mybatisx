@@ -20,7 +20,7 @@ const ENTITY: &str = r#"package {{basePackage}}.entity;
 {{fields}}}
 "#;
 
-const MAPPER: &str = r#"package {{basePackage}}.mapper;
+const MAPPER: &str = r#"package {{basePackage}}.{{mapperPackage}};
 
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import {{basePackage}}.entity.{{entity}};
@@ -36,7 +36,7 @@ public interface {{class}}Mapper extends BaseMapper<{{entity}}> {
 
 const XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
-<mapper namespace="{{basePackage}}.mapper.{{class}}Mapper">
+<mapper namespace="{{basePackage}}.{{mapperPackage}}.{{class}}Mapper">
 {{body}}
 </mapper>
 "#;
@@ -57,7 +57,7 @@ const SERVICE_IMPL: &str = r#"package {{basePackage}}.service.impl;
 
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import {{basePackage}}.entity.{{entity}};
-import {{basePackage}}.mapper.{{class}}Mapper;
+import {{basePackage}}.{{mapperPackage}}.{{class}}Mapper;
 import {{basePackage}}.service.{{class}}Service;
 import org.springframework.stereotype.Service;
 
@@ -175,6 +175,7 @@ pub fn render(template: &str, values: &BTreeMap<String, String>) -> String {
 pub fn sample_values(kind: &str) -> BTreeMap<String, String> {
     let mut values = BTreeMap::new();
     values.insert("basePackage".into(), "com.example".into());
+    values.insert("mapperPackage".into(), "mapper".into());
     values.insert("class".into(), "Demo".into());
     values.insert("entity".into(), "Demo".into());
     values.insert("table".into(), "demo".into());

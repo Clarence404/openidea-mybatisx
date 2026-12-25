@@ -164,218 +164,446 @@ impl RenderResult {
     }
 }
 
-/// 解析一段 Java 源码中的所有 Wrapper 链。
+/// Wrapper 上能还原成 SQL 的方法。链式查询遇到别的方法（`list()`、`stream()`）就到头了。
+const WRAPPER_METHODS: &[&str] = &[
+    "eq",
+    "ne",
+    "gt",
+    "ge",
+    "lt",
+    "le",
+    "like",
+    "notLike",
+    "likeLeft",
+    "likeRight",
+    "between",
+    "notBetween",
+    "in",
+    "notIn",
+    "isNull",
+    "isNotNull",
+    "apply",
+    "exists",
+    "notExists",
+    "or",
+    "and",
+    "nested",
+    "not",
+    "set",
+    "setSql",
+    "select",
+    "distinct",
+    "groupBy",
+    "having",
+    "orderByAsc",
+    "orderByDesc",
+    "orderBy",
+    "last",
+    "first",
+    "allEq",
+    "func",
+    "inSql",
+    "notInSql",
+    "lambda",
+    "getWrapper",
+    "setEntity",
+    "clone",
+];
+
+type RawCall = (String, Vec<String>, usize);
+
+/// 解析一段 Java 源码中的所有 Wrapper：赋给变量的、直接写在参数里的
+/// `selectList(new LambdaQueryWrapper<>().eq(…))`，以及 `service.lambdaQuery().eq(…).list()`。
 pub fn analyze(text: &str, path: &str) -> Vec<Chain> {
     let masked = mask_java(text);
-    let declarations = find_declarations(&masked);
     let mut chains = Vec::new();
-    // 同一作用域（最近的 `{...}` 块）内同名声明只取首次命中：`new Xxx<>()`
-    // 与 `Wrappers.lambdaQuery()` 两条扫描路径可能指向同一条声明。
-    let mut seen: HashSet<(String, usize)> = HashSet::new();
-    for decl in declarations {
-        let (scope_start, scope_end) = enclosing_block(&masked, decl.at);
-        if !seen.insert((decl.var.clone(), scope_start)) {
+    let mut used = HashSet::new();
+    // 声明了类型的变量：`LambdaQueryWrapper<User> w = …;`
+    for decl in find_declarations(&masked) {
+        let (_, scope_end) = enclosing_block(&masked, decl.at);
+        let origin = decl.value.and_then(|at| origin_at(&masked, at));
+        let mut calls = Vec::new();
+        if let Some(origin) = &origin {
+            used.insert(origin.at);
+            calls = chain_calls(text, &masked, origin.end).0;
+        }
+        calls.extend(collect_calls(text, &masked, &decl.var, decl.at, scope_end));
+        let consumer = consumer_kind(&masked, &decl.var, decl.at, scope_end);
+        if calls.is_empty() && consumer.is_none() {
             continue;
         }
-        let calls = collect_calls(text, &masked, &decl.var, decl.at, scope_end);
-        let has_consumer = [
-            "selectList",
-            "selectOne",
-            "selectPage",
-            "selectCount",
-            "selectMaps",
-            "selectObjs",
-            "selectVoList",
-            "exists",
-            "select",
-            "update",
-            "delete",
-        ]
-        .iter()
-        .any(|name| call_contains_var(text, &masked, name, &decl.var, scope_start, scope_end));
-        if calls.is_empty() && !has_consumer {
-            continue;
-        }
-        let entity = decl
-            .entity
-            .clone()
-            .or_else(|| infer_entity_from_rhs(&masked, decl.at))
-            .unwrap_or_else(|| "Entity".into());
-        let mut toggles = Vec::new();
-        let mut rendered_calls = Vec::new();
-        for (raw, args, start) in calls {
-            let toggle_if = enclosing_if_condition(text, &masked, start);
-            let mut toggle = None;
-            if let Some(condition) = toggle_if {
-                let id = format!("t{}", toggles.len());
-                toggles.push(Toggle {
-                    id: id.clone(),
-                    label: format!("if ({})", condition.trim()),
-                    kind: "if".into(),
-                });
-                toggle = Some(id);
-            }
-            let (method, args) = normalize_call(&raw, args);
-            let args = if toggle.is_none() {
-                match split_condition_arg(&method, &args) {
-                    Some((condition, rest)) => {
-                        let id = format!("t{}", toggles.len());
-                        toggles.push(Toggle {
-                            id: id.clone(),
-                            label: condition,
-                            kind: "cond".into(),
-                        });
-                        toggle = Some(id);
-                        rest
-                    }
-                    None => args,
-                }
-            } else {
-                args
-            };
-            rendered_calls.push(Call {
-                method,
-                args,
-                toggle,
-            });
-        }
-        let kind = detect_kind(
+        let entity = decl.entity.or_else(|| origin.and_then(|o| o.entity));
+        let kind = consumer.unwrap_or(decl.kind);
+        chains.push(build_chain(
             text,
             &masked,
-            &decl.var,
-            &decl.kind,
-            &rendered_calls,
-            scope_start,
-            scope_end,
-        );
-        let line = crate::text::line_of(text, decl.at);
-        // 行号加入 id，避免不同方法里的同名 Wrapper 生成重复键。
-        let id = format!("{path}#{}:{line}", decl.var);
-        chains.push(Chain {
-            id,
-            path: path.to_owned(),
-            variable: decl.var,
-            wrapper_type: decl.wrapper_type,
+            path,
+            decl.var,
+            decl.wrapper_type,
             kind,
             entity,
-            line,
-            toggles,
-            calls: rendered_calls,
+            decl.at,
+            calls,
+        ));
+    }
+    for origin in find_origins(&masked) {
+        if used.contains(&origin.at) {
+            continue;
+        }
+        let (mut calls, terminal) = chain_calls(text, &masked, origin.end);
+        let (label, kind) = if origin.fluent {
+            // `lambdaQuery()` 后面没有 `list()` 之类的，也是一条完整的查询条件。
+            let terminal = terminal.unwrap_or_default();
+            let kind = consumer_method_kind(&terminal).unwrap_or(origin.kind);
+            let name = if origin.kind == "update" {
+                "lambdaUpdate()"
+            } else {
+                "lambdaQuery()"
+            };
+            let label = if terminal.is_empty() {
+                name.into()
+            } else {
+                format!("{name}.{terminal}()")
+            };
+            (label, kind)
+        } else if let Some(var) = assigned_variable(&masked, origin.at) {
+            // `var w = new …` 或先声明后赋值。
+            let (_, scope_end) = enclosing_block(&masked, origin.at);
+            calls.extend(collect_calls(text, &masked, &var, origin.end, scope_end));
+            let kind = consumer_kind(&masked, &var, origin.end, scope_end);
+            (var, kind.unwrap_or(origin.kind))
+        } else if let Some(method) = enclosing_call(&masked, origin.at) {
+            let kind = consumer_method_kind(&method).unwrap_or(origin.kind);
+            (format!("{method}(…)"), kind)
+        } else {
+            (origin.wrapper_type.to_owned(), origin.kind)
+        };
+        if calls.is_empty() && label == origin.wrapper_type {
+            continue;
+        }
+        chains.push(build_chain(
+            text,
+            &masked,
+            path,
+            label,
+            origin.wrapper_type,
+            kind,
+            origin.entity,
+            origin.at,
+            calls,
+        ));
+    }
+    chains.sort_by_key(|chain| chain.line);
+    chains
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_chain(
+    text: &str,
+    masked: &str,
+    path: &str,
+    variable: String,
+    wrapper_type: &str,
+    kind: &str,
+    entity: Option<String>,
+    at: usize,
+    calls: Vec<RawCall>,
+) -> Chain {
+    // `new LambdaQueryWrapper<>()` 没写实体时，看条件里的 `User::getName`。
+    let entity = entity
+        .or_else(|| {
+            calls
+                .iter()
+                .flat_map(|(_, args, _)| args)
+                .find_map(|a| method_owner(a))
+        })
+        .unwrap_or_else(|| "Entity".into());
+    let mut toggles = Vec::new();
+    let mut rendered = Vec::new();
+    for (method, args, start) in calls {
+        let mut toggle = None;
+        let mut add = |label: String, kind: &str| {
+            let id = format!("t{}", toggles.len());
+            toggles.push(Toggle {
+                id: id.clone(),
+                label,
+                kind: kind.into(),
+            });
+            toggle = Some(id);
+        };
+        let mut args = args;
+        if let Some(condition) = enclosing_if_condition(text, masked, at, start) {
+            add(format!("if ({})", condition.trim()), "if");
+        } else if let Some((condition, rest)) = split_condition_arg(&method, &args) {
+            add(condition, "cond");
+            args = rest;
+        }
+        rendered.push(Call {
+            method,
+            args,
+            toggle,
         });
     }
-    chains
+    let kind = if rendered
+        .iter()
+        .any(|c| c.method == "set" || c.method == "setSql")
+    {
+        "update"
+    } else {
+        kind
+    };
+    let line = crate::text::line_of(text, at);
+    Chain {
+        // 位置加入 id，避免同名或同一行的 Wrapper 生成重复键。
+        id: format!("{path}#{variable}:{at}"),
+        path: path.to_owned(),
+        variable,
+        wrapper_type: wrapper_type.to_owned(),
+        kind: kind.to_owned(),
+        entity,
+        line,
+        toggles,
+        calls: rendered,
+    }
+}
+
+/// `User::getName` 的 `User`。
+fn method_owner(arg: &str) -> Option<String> {
+    let at = arg.find("::")?;
+    let owner = arg[..at].rsplit(|c: char| !ident_char(c)).next()?;
+    (owner.starts_with(char::is_uppercase)).then(|| owner.to_owned())
 }
 
 struct Decl {
     var: String,
-    wrapper_type: String,
+    wrapper_type: &'static str,
     entity: Option<String>,
-    kind: String,
+    kind: &'static str,
     at: usize,
+    /// `=` 后面表达式的起点。
+    value: Option<usize>,
 }
 
 fn find_declarations(masked: &str) -> Vec<Decl> {
     let mut out: Vec<Decl> = Vec::new();
     for (type_name, kind) in WRAPPER_TYPES {
-        let mut search = 0;
-        while let Some(offset) = masked[search..].find(type_name) {
-            let start = search + offset;
-            search = start + type_name.len();
-            if start > 0 && joined_before(masked, start) {
+        for (start, _) in masked.match_indices(type_name) {
+            if joined_before(masked, start) || masked[..start].trim_end().ends_with("new") {
                 continue;
             }
             let after_type = start + type_name.len();
-            if masked[after_type..].chars().next().is_some_and(ident_char) {
+            if masked[after_type..].starts_with(ident_char) {
                 continue;
             }
-            // 跳过 `new Xxx<...>()` 这种构造表达式，由下面的赋值扫描处理。
-            let trimmed_before = masked[..start].trim_end();
-            let is_new = trimmed_before.ends_with("new");
             let (entity, cursor) = parse_generic(masked, after_type);
-            let cursor = skip_ws(masked, cursor);
-            if is_new {
-                continue;
-            }
-            let (var, var_end) = parse_ident_at(masked, cursor);
-            if var.is_empty() {
-                continue;
-            }
+            let (var, var_end) = parse_ident_at(masked, skip_ws(masked, cursor));
             let after = skip_ws(masked, var_end);
-            if !(masked[after..].starts_with('=') || masked[after..].starts_with(';')) {
+            let assigned = masked[after..].starts_with('=');
+            if var.is_empty() || !(assigned || masked[after..].starts_with(';')) {
                 continue;
             }
             out.push(Decl {
                 var,
-                wrapper_type: (*type_name).to_owned(),
+                wrapper_type: type_name,
                 entity,
-                kind: (*kind).to_owned(),
+                kind,
                 at: start,
+                value: assigned.then(|| skip_ws(masked, after + 1)),
             });
         }
-        // `var x = new LambdaQueryWrapper<User>();` 与 `x = new LambdaQueryWrapper<>();`
-        let pattern = format!("new {type_name}");
-        let mut rhs_search = 0;
-        while let Some(offset) = masked[rhs_search..].find(&pattern) {
-            let start = rhs_search + offset;
-            rhs_search = start + pattern.len();
-            let before = masked[..start].trim_end();
-            if before.chars().next_back().is_some_and(ident_char) {
+    }
+    out
+}
+
+/// 一个 Wrapper 被创建的位置。
+struct Origin {
+    at: usize,
+    /// 创建表达式结束处，后面接着链式调用。
+    end: usize,
+    wrapper_type: &'static str,
+    kind: &'static str,
+    entity: Option<String>,
+    /// `service.lambdaQuery()`：自己就能执行，不用交给 Mapper。
+    fluent: bool,
+}
+
+fn find_origins(masked: &str) -> Vec<Origin> {
+    let mut starts: Vec<usize> = ["new", "Wrappers"]
+        .iter()
+        .flat_map(|word| masked.match_indices(word))
+        .map(|(at, _)| at)
+        .filter(|at| !masked[..*at].ends_with(ident_char))
+        .collect();
+    starts.sort_unstable();
+    let mut out: Vec<_> = starts
+        .into_iter()
+        .filter_map(|at| origin_at(masked, at))
+        .collect();
+    for (name, wrapper_type, kind) in [
+        ("lambdaQuery", "LambdaQueryWrapper", "select"),
+        ("lambdaUpdate", "LambdaUpdateWrapper", "update"),
+    ] {
+        for (at, _) in masked.match_indices(name) {
+            let open = skip_ws(masked, at + name.len());
+            if masked[..at].ends_with(ident_char)
+                || !masked[open..].starts_with('(')
+                || out.iter().any(|o| o.at < at && at < o.end)
+            {
                 continue;
             }
-            let (entity, cursor) = parse_generic(masked, start + pattern.len());
-            // 只接受真实构造调用，避免把类型参数位置误当成变量声明。
-            if !masked[skip_ws(masked, cursor)..].starts_with('(') {
-                continue;
-            }
-            if let Some(var) = variable_before_assign(masked, start) {
-                out.push(Decl {
-                    var,
-                    wrapper_type: (*type_name).to_owned(),
-                    entity,
-                    kind: (*kind).to_owned(),
-                    at: start,
-                });
-            }
-        }
-        // `Wrappers.<User>lambdaQuery()` / `Wrappers.lambdaQuery()`
-        let mut wrappers_search = 0;
-        while let Some(offset) = masked[wrappers_search..].find("Wrappers") {
-            let start = wrappers_search + offset;
-            wrappers_search = start + "Wrappers".len();
-            let after = skip_ws(masked, start + "Wrappers".len());
-            if !masked[after..].starts_with('.') {
-                continue;
-            }
-            let mut cursor = skip_ws(masked, after + 1);
-            let (entity, generic_end) = if masked[cursor..].starts_with('<') {
-                let (entity, end) = parse_generic(masked, cursor);
-                (entity, end)
-            } else {
-                (None, cursor)
-            };
-            cursor = skip_ws(masked, generic_end);
-            let (name, name_end) = parse_ident_at(masked, cursor);
-            let factory_kind = match name.as_str() {
-                "lambdaQuery" | "query" => Some(("LambdaQueryWrapper", "select")),
-                "lambdaUpdate" | "update" => Some(("LambdaUpdateWrapper", "update")),
-                _ => None,
-            };
-            let Some((wrapper_type, kind)) = factory_kind else {
+            let Some(close) = find_matching(masked, open, '(', ')') else {
                 continue;
             };
-            if let Some(var) = variable_before_assign(masked, start) {
-                out.push(Decl {
-                    var,
-                    wrapper_type: wrapper_type.to_owned(),
-                    entity,
-                    kind: kind.to_owned(),
-                    at: name_end,
-                });
+            // 方法声明 `LambdaQueryChainWrapper<User> lambdaQuery() {` 不是调用。
+            if masked[skip_ws(masked, close + 1)..].starts_with('{') {
+                continue;
             }
+            out.push(Origin {
+                at,
+                end: close + 1,
+                wrapper_type,
+                kind,
+                entity: None,
+                fluent: true,
+            });
         }
     }
-    out.sort_by_key(|decl| decl.at);
     out
+}
+
+/// `at` 处是不是 `new XxxWrapper<…>(…)` 或 `Wrappers.<X>lambdaQuery(…)`。
+fn origin_at(masked: &str, at: usize) -> Option<Origin> {
+    let (word, end) = parse_ident_at(masked, at);
+    let (wrapper_type, kind, entity, open) = match word.as_str() {
+        "new" => {
+            let (name, end) = parse_ident_at(masked, skip_ws(masked, end));
+            let (wrapper_type, kind) = WRAPPER_TYPES.iter().find(|(n, _)| *n == name)?;
+            let (entity, end) = parse_generic(masked, end);
+            (*wrapper_type, *kind, entity, skip_ws(masked, end))
+        }
+        "Wrappers" => {
+            let dot = skip_ws(masked, end);
+            if !masked[dot..].starts_with('.') {
+                return None;
+            }
+            let (entity, end) = parse_generic(masked, dot + 1);
+            let (name, end) = parse_ident_at(masked, skip_ws(masked, end));
+            let (wrapper_type, kind) = match name.as_str() {
+                "lambdaQuery" => ("LambdaQueryWrapper", "select"),
+                "query" => ("QueryWrapper", "select"),
+                "lambdaUpdate" => ("LambdaUpdateWrapper", "update"),
+                "update" => ("UpdateWrapper", "update"),
+                _ => return None,
+            };
+            (wrapper_type, kind, entity, skip_ws(masked, end))
+        }
+        _ => return None,
+    };
+    if !masked[open..].starts_with('(') {
+        return None;
+    }
+    let close = find_matching(masked, open, '(', ')')?;
+    // `Wrappers.lambdaQuery(User.class)`
+    let entity = entity.or_else(|| {
+        let class = masked[open + 1..close].trim().strip_suffix(".class")?;
+        Some(class.trim().to_owned())
+    });
+    Some(Origin {
+        at,
+        end: close + 1,
+        wrapper_type,
+        kind,
+        entity,
+        fluent: false,
+    })
+}
+
+/// `x = <at>` 的 `x`；只认紧挨着的赋值，不越过 `mapper.selectList(`。
+fn assigned_variable(masked: &str, at: usize) -> Option<String> {
+    let lhs = masked[..at].trim_end().strip_suffix('=')?;
+    if lhs.ends_with(['=', '!', '<', '>']) {
+        return None;
+    }
+    let lhs = lhs.trim_end();
+    let name = lhs.rsplit(|c: char| !ident_char(c)).next()?;
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// `at` 处的表达式是哪个方法的参数：`mapper.selectList(<at>` → `selectList`。
+fn enclosing_call(masked: &str, at: usize) -> Option<String> {
+    let mut depth = 0;
+    for (i, ch) in masked[..at].char_indices().rev() {
+        match ch {
+            ')' | '}' | ']' => depth += 1,
+            '(' | '{' | '[' if depth > 0 => depth -= 1,
+            '(' => {
+                let before = masked[..i].trim_end();
+                let name = before.rsplit(|c: char| !ident_char(c)).next()?;
+                return (!name.is_empty()).then(|| name.to_owned());
+            }
+            '{' | '[' | ';' if depth == 0 => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 执行 Wrapper 的方法决定是查、改还是删。
+fn consumer_method_kind(method: &str) -> Option<&'static str> {
+    let starts = |names: &[&str]| names.iter().any(|name| method.starts_with(name));
+    if starts(&["delete", "remove"]) {
+        Some("delete")
+    } else if starts(&["update"]) {
+        Some("update")
+    } else if starts(&[
+        "select", "list", "get", "one", "count", "page", "exists", "maps", "objs",
+    ]) {
+        Some("select")
+    } else {
+        None
+    }
+}
+
+/// 变量最后交给了哪种方法：`mapper.delete(w)` → delete。
+fn consumer_kind(masked: &str, var: &str, from: usize, to: usize) -> Option<&'static str> {
+    for (offset, _) in masked[from..to.max(from)].match_indices(var) {
+        let at = from + offset;
+        let after = &masked[at + var.len()..];
+        if joined_before(masked, at) || !after.trim_start().starts_with([',', ')']) {
+            continue;
+        }
+        if let Some(kind) = enclosing_call(masked, at).and_then(|m| consumer_method_kind(&m)) {
+            return Some(kind);
+        }
+    }
+    None
+}
+
+/// `at` 处开始的 `.method(…)` 链，以及让它停下的方法（`list`、`count`……）。
+fn chain_calls(text: &str, masked: &str, at: usize) -> (Vec<RawCall>, Option<String>) {
+    let mut out = Vec::new();
+    let mut cursor = skip_ws(masked, at);
+    while masked[cursor..].starts_with('.') {
+        let start = skip_ws(masked, cursor + 1);
+        let (method, method_end) = parse_ident_at(masked, start);
+        let open = skip_ws(masked, method_end);
+        if method.is_empty() || !masked[open..].starts_with('(') {
+            break;
+        }
+        let Some(close) = find_matching(masked, open, '(', ')') else {
+            break;
+        };
+        let args = split_args(text, masked, open + 1, close);
+        // `lambdaQuery().eq(…).exists()` 是执行，`exists("select …")` 才是条件。
+        if !WRAPPER_METHODS.contains(&method.as_str()) || (method == "exists" && args.is_empty()) {
+            return (out, Some(method));
+        }
+        if !matches!(method.as_str(), "lambda" | "getWrapper" | "clone") {
+            out.push((method, args, start));
+        }
+        cursor = skip_ws(masked, close + 1);
+    }
+    (out, None)
 }
 
 fn parse_generic(masked: &str, at: usize) -> (Option<String>, usize) {
@@ -421,85 +649,14 @@ fn parse_ident_at(masked: &str, at: usize) -> (String, usize) {
     (name, end)
 }
 
-fn variable_before_assign(masked: &str, at: usize) -> Option<String> {
-    let before = &masked[..at];
-    let stmt_start = before.rfind([';', '{', '}']).map_or(0, |index| index + 1);
-    let segment = &before[stmt_start..];
-    let eq = segment.rfind('=')?;
-    let lhs = segment[..eq].trim_end();
-    let name = lhs
-        .rsplit(|c: char| !ident_char(c))
-        .find(|part| !part.is_empty())?;
-    Some(name.to_owned())
-}
-
-fn infer_entity_from_rhs(masked: &str, at: usize) -> Option<String> {
-    let before = &masked[..at];
-    let stmt_start = before.rfind([';', '{', '}']).map_or(0, |index| index + 1);
-    let segment = &masked[stmt_start..];
-    let eq = segment.find('=')?;
-    let rhs = &segment[eq + 1..];
-    let generic_start = rhs.find('<')?;
-    let generic_end = find_matching(rhs, generic_start, '<', '>')?;
-    let inner = rhs[generic_start + 1..generic_end].trim();
-    if inner.is_empty() {
-        None
-    } else {
-        Some(inner.to_owned())
-    }
-}
-
-/// 收集 `var.method(...)` 链，返回（原始方法名, 实参文本, 调用起始字节）。
-fn collect_calls(
-    text: &str,
-    masked: &str,
-    var: &str,
-    from: usize,
-    to: usize,
-) -> Vec<(String, Vec<String>, usize)> {
+/// 收集变量上的 `var.method(…)` 链。
+fn collect_calls(text: &str, masked: &str, var: &str, from: usize, to: usize) -> Vec<RawCall> {
     let mut out = Vec::new();
-    let mut search = from.min(to);
-    while search < to
-        && let Some(offset) = masked[search..to].find(var)
-    {
-        let start = search + offset;
-        search = start + var.len();
-        if start >= to {
-            break;
-        }
-        if start > 0 && joined_before(masked, start) {
-            continue;
-        }
-        let after = masked[start + var.len()..].chars().next().unwrap_or(' ');
-        if ident_char(after) {
-            continue;
-        }
-        let mut cursor = skip_ws(masked, start + var.len());
-        // 链式调用可能先出现 `var.lambda()` 过渡，再继续取条件。
-        let mut round = 0;
-        while masked[cursor..].starts_with('.') && round < 64 {
-            round += 1;
-            cursor = skip_ws(masked, cursor + 1);
-            let (method, method_end) = parse_ident_at(masked, cursor);
-            if method.is_empty() {
-                break;
-            }
-            let open = skip_ws(masked, method_end);
-            if !masked[open..].starts_with('(') {
-                break;
-            }
-            let Some(close) = find_matching(masked, open, '(', ')') else {
-                break;
-            };
-            if method != "lambda" && method != "getWrapper" {
-                let args = split_args(text, masked, open + 1, close);
-                out.push((method, args, start));
-            }
-            search = close + 1;
-            cursor = skip_ws(masked, close + 1);
-            if search >= to {
-                break;
-            }
+    for (offset, _) in masked[from..to.max(from)].match_indices(var) {
+        let at = from + offset;
+        let end = at + var.len();
+        if !joined_before(masked, at) && !masked[end..].starts_with(ident_char) {
+            out.extend(chain_calls(text, masked, end).0);
         }
     }
     out
@@ -557,10 +714,12 @@ fn split_args(text: &str, masked: &str, from: usize, to: usize) -> Vec<String> {
 }
 
 /// 找到包裹调用点的最内层 `if (...)` 块条件。
-fn enclosing_if_condition(text: &str, masked: &str, at: usize) -> Option<String> {
+///
+/// 只看 Wrapper 创建之后的 `if`：整条查询都在同一个 `if` 里时，条件之间没有取舍。
+fn enclosing_if_condition(text: &str, masked: &str, from: usize, at: usize) -> Option<String> {
     let before = &masked[..at];
     let mut best: Option<(usize, String)> = None;
-    let mut search = 0;
+    let mut search = from.min(at);
     while let Some(offset) = before[search..].find("if") {
         let start = search + offset;
         search = start + 2;
@@ -633,92 +792,6 @@ fn split_condition_arg(method: &str, args: &[String]) -> Option<(String, Vec<Str
         }
     }
     None
-}
-
-fn normalize_call(method: &str, args: Vec<String>) -> (String, Vec<String>) {
-    // `eq(true, col, val)` 等条件重载在 arity 层已处理；这里只清理多余空白。
-    (method.to_owned(), args)
-}
-
-fn detect_kind(
-    text: &str,
-    masked: &str,
-    var: &str,
-    default_kind: &str,
-    calls: &[Call],
-    scope_start: usize,
-    scope_end: usize,
-) -> String {
-    if calls
-        .iter()
-        .any(|call| call.method == "set" || call.method == "setSql")
-    {
-        return "update".to_owned();
-    }
-    for name in [
-        "selectList",
-        "selectOne",
-        "selectPage",
-        "selectCount",
-        "selectMaps",
-        "selectObjs",
-        "selectVoList",
-        "exists",
-        "select",
-    ] {
-        if call_contains_var(text, masked, name, var, scope_start, scope_end) {
-            return "select".to_owned();
-        }
-    }
-    for name in ["update", "updateById"] {
-        if call_contains_var(text, masked, name, var, scope_start, scope_end) {
-            return "update".to_owned();
-        }
-    }
-    for name in ["delete", "deleteById"] {
-        if call_contains_var(text, masked, name, var, scope_start, scope_end) {
-            return "delete".to_owned();
-        }
-    }
-    default_kind.to_owned()
-}
-
-fn call_contains_var(
-    text: &str,
-    masked: &str,
-    method: &str,
-    var: &str,
-    scope_start: usize,
-    scope_end: usize,
-) -> bool {
-    let mut search = scope_start.min(scope_end);
-    while search < scope_end
-        && let Some(offset) = masked[search..scope_end].find(method)
-    {
-        let start = search + offset;
-        search = start + method.len();
-        // 消费方通常是 `mapper.delete(qw)` 这种成员调用，因此只排除标识符紧邻的情况。
-        if start > 0 && masked[..start].chars().next_back().is_some_and(ident_char) {
-            continue;
-        }
-        let after = masked[start + method.len()..].chars().next().unwrap_or(' ');
-        if ident_char(after) {
-            continue;
-        }
-        let open = skip_ws(masked, start + method.len());
-        if !masked[open..].starts_with('(') {
-            continue;
-        }
-        let Some(close) = find_matching(masked, open, '(', ')') else {
-            continue;
-        };
-        for arg in split_args(text, masked, open + 1, close) {
-            if arg.trim() == var {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 /// 渲染一条 Wrapper 链；`disabled` 是面板关闭的开关 id。
@@ -1024,7 +1097,10 @@ pub fn render(
             } else {
                 "SELECT "
             });
-            if columns.is_empty() {
+            let counts = ["count()", "selectCount("];
+            if counts.iter().any(|name| chain.variable.contains(name)) {
+                sql.push_str("COUNT(*)");
+            } else if columns.is_empty() {
                 sql.push('*');
             } else {
                 sql.push_str(&columns.join(", "));
@@ -1506,6 +1582,80 @@ class UserService {
         let result = render(chain, &entities(), &HashSet::new());
         assert!(result.sql.starts_with("SELECT *"), "SQL: {}", result.sql);
         assert!(result.sql.contains("status = ?"));
+    }
+
+    /// 渲染源码里的每条链，写成一行：`标签 | SQL`。
+    fn sql(body: &str) -> Vec<String> {
+        let source = format!("class S {{ void m() {{ {body} }} }}");
+        analyze(&source, "/S.java")
+            .iter()
+            .map(|chain| {
+                let out = render(chain, &entities(), &HashSet::new());
+                assert!(out.skipped.is_empty(), "{:?}", out.skipped);
+                format!("{} | {}", chain.variable, out.sql.replace('\n', " "))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn wrapper_written_as_an_argument_keeps_its_conditions() {
+        // 结果变量 `rows` 不是 Wrapper，后面的 stream() 与查询无关。
+        assert_eq!(
+            sql(
+                "List<User> rows = mapper.selectList(new LambdaQueryWrapper<User>().eq(User::getName, n).orderByDesc(User::getAge)); rows.stream().map(User::getId).toList();"
+            ),
+            ["selectList(…) | SELECT * FROM t_user WHERE user_name = ? ORDER BY age DESC"]
+        );
+        assert_eq!(
+            sql("mapper.delete(Wrappers.<User>lambdaQuery().eq(User::getAge, 1));"),
+            ["delete(…) | DELETE FROM t_user WHERE age = ?"]
+        );
+        assert_eq!(
+            sql(
+                "mapper.update(null, new LambdaUpdateWrapper<User>().set(User::getAge, 1).eq(User::getName, n));"
+            ),
+            ["update(…) | UPDATE t_user SET age = ? WHERE user_name = ?"]
+        );
+    }
+
+    #[test]
+    fn fluent_service_queries_are_found() {
+        assert_eq!(
+            sql(
+                "return userService.lambdaQuery().eq(User::getAge, 1).list().stream().map(User::getName).toList();"
+            ),
+            ["lambdaQuery().list() | SELECT * FROM t_user WHERE age = ?"]
+        );
+        assert_eq!(
+            sql("lambdaUpdate().eq(User::getAge, 1).remove();"),
+            ["lambdaUpdate().remove() | DELETE FROM t_user WHERE age = ?"]
+        );
+        assert_eq!(
+            sql("lambdaQuery().eq(User::getAge, 1).count();"),
+            ["lambdaQuery().count() | SELECT COUNT(*) FROM t_user WHERE age = ?"]
+        );
+    }
+
+    #[test]
+    fn conditions_on_the_declaration_and_later_are_joined() {
+        assert_eq!(
+            sql(
+                "LambdaQueryWrapper<User> w = new LambdaQueryWrapper<User>().eq(User::getAge, 1); w.eq(User::getName, n); mapper.selectList(w);"
+            ),
+            ["w | SELECT * FROM t_user WHERE age = ? AND user_name = ?"]
+        );
+        assert_eq!(
+            sql(
+                "var w = Wrappers.lambdaQuery(User.class); w.eq(User::getName, n); mapper.selectOne(w);"
+            ),
+            ["w | SELECT * FROM t_user WHERE user_name = ?"]
+        );
+    }
+
+    #[test]
+    fn an_if_around_the_whole_query_is_not_a_switch() {
+        let source = "class S { void m() { if (ok) { mapper.selectList(new LambdaQueryWrapper<User>().eq(User::getAge, 1)); } } }";
+        assert!(analyze(source, "/S.java")[0].toggles.is_empty());
     }
 
     #[test]

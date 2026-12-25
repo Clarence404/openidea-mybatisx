@@ -1,5 +1,5 @@
 //! Mapper XML 解析：namespace、增删改查语句、动态标签和参数占位符。
-use crate::text::{camel_to_snake, snake_to_camel};
+use crate::text::snake_to_camel;
 
 #[derive(Clone, Debug, Default)]
 pub struct XmlAttribute {
@@ -567,22 +567,54 @@ pub fn test_identifiers(test: &str) -> Vec<(String, usize, usize)> {
     out
 }
 
-/// 提取 `<foreach collection="list" item="item">` 等局部变量。
+/// 语句内 `<foreach item index>` 与 `<bind name>` 声明的局部变量。
 pub fn local_vars(text: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for key in ["item", "index", "collection"] {
-        if let Some(at) = text.find(&format!("{key}=\"")) {
-            let start = at + key.len() + 2;
-            if let Some(end) = text[start..].find('"') {
-                out.push(text[start..start + end].to_owned());
-            }
+    for (tag, keys) in [("foreach", &["item", "index"][..]), ("bind", &["name"][..])] {
+        for (tag, _) in tags(text, tag) {
+            out.extend(
+                keys.iter()
+                    .filter_map(|key| attribute(tag, key))
+                    .map(str::to_owned),
+            );
         }
     }
     out
 }
 
-pub fn property_to_column(name: &str) -> String {
-    camel_to_snake(name)
+/// 开始标签里某个属性的值；`tag` 不含尖括号。
+pub fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let mut from = 0;
+    while let Some(at) = tag[from..].find(name).map(|i| i + from) {
+        let boundary = tag[..at].ends_with(|c: char| c.is_whitespace());
+        let rest = tag[at + name.len()..].trim_start();
+        if boundary && let Some(rest) = rest.strip_prefix('=') {
+            let rest = rest.trim_start();
+            let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+            return rest[1..].split(quote).next();
+        }
+        from = at + name.len();
+    }
+    None
+}
+
+/// 依次给出名为 `name` 的开始标签（不含尖括号）与标签之后的文本。
+pub fn tags<'a>(xml: &'a str, name: &'a str) -> impl Iterator<Item = (&'a str, &'a str)> {
+    let mut rest = xml;
+    std::iter::from_fn(move || {
+        loop {
+            let at = rest.find('<')?;
+            rest = &rest[at + 1..];
+            let Some(tail) = rest.strip_prefix(name) else {
+                continue;
+            };
+            if !tail.starts_with(|c: char| c.is_whitespace()) {
+                continue;
+            }
+            let end = rest.find('>')?;
+            return Some((&rest[..end], &rest[end + 1..]));
+        }
+    })
 }
 
 pub fn column_to_property(name: &str) -> String {

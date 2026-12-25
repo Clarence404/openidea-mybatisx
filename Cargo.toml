@@ -1,6 +1,6 @@
 [package]
-name = "openidea-plugin-isaddam-mybatisx"
-version = "0.5.1"
+name = "openidea-plugin-mybatisx"
+version = "0.3.3"
 edition = "2024"
 publish = false
 

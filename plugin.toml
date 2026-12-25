@@ -1,18 +1,16 @@
-id = "isaddam.mybatisx"
-name = "MyBatisX-R"
-version = "0.5.1"
-description = "MyBatis / MyBatis-Plus support for OpenIDEA: six-tab Web panel (Mapper navigation, code generation, SQL log restoration, dynamic SQL, MyBatis-Plus Wrapper to SQL, templates), plus Java/XML navigation, completion, inspections, statement generation and SQL execution."
+id = "clarence404.mybatisx"
+name = "MyBatisX"
+version = "0.3.3"
+description = "MybatisX for OpenIDEA: the bird icons between mapper interfaces and XML, SQL generated from method names (selectByIdAndAgeAfter), code generation from database tables, completion, inspections and SQL log restoration."
 change-notes-file = "CHANGELOG.md"
-authors = ["iSaddam"]
+authors = ["Clarence404", "iSaddam"]
 license = "Apache-2.0"
-homepage = "https://github.com/iSaddam/OpenIdea-MybatisX"
 categories = ["frameworks", "tools"]
 engines.openidea = "^1.22"
 wasm = "dist/plugin.wasm"
 activation = ["on-view:mybatis", "on-command:*", "on-language:java", "on-language:xml", "on-language:sql"]
 # 插件市场与设置页展示的图标（SVG，需随包一起打包）。
-icon = "icons/mybatisx.svg"
-icon-dark = "icons/mybatisx_dark.svg"
+icon = "icons/plugin.svg"
 
 [capabilities]
 required = ["project.read", "editor.read", "editor.write", "storage"]
@@ -52,21 +50,21 @@ extensions = ["java", "xml"]
 
 [[contributes.markerIcons]]
 id = "to-xml"
-icon = "icons/mapper-xml.svg"
-iconDark = "icons/mapper-xml_dark.svg"
+icon = "icons/mapper_method.svg"
 markers = ["mb-xml#"]
+tooltip = "MyBatis XML"
 
 [[contributes.markerIcons]]
 id = "to-java"
-icon = "icons/mybatisx.svg"
-iconDark = "icons/mybatisx_dark.svg"
+icon = "icons/statement.svg"
 markers = ["mb-java#"]
+tooltip = "Mapper"
 
 [[contributes.views]]
 id = "mybatis"
-title = "MyBatisX-R"
+title = "MyBatisX"
 # 左侧工具栏按钮沿用插件小鸟图标；内置 "plugin" 只会显示通用插件图标。
-icon = "icons/mybatisx.svg"
+icon = "icons/plugin.svg"
 location = "left"
 secondary = true
 web = "web/index.html"
@@ -88,31 +86,30 @@ width = 1080
 height = 700
 popup = true
 
+# 不写 patterns：由 src/file_icons.rs 按文件内容逐个指定。
 [[contributes.fileIcons]]
-id = "mybatisx-mapper-xml"
-patterns = ["*Mapper.xml"]
-icon = "icons/mapper-xml.svg"
-iconDark = "icons/mapper-xml_dark.svg"
+id = "mapper-xml"
+icon = "icons/mapper_method.svg"
 
 [[contributes.commands]]
 id = "refresh"
-title = "MyBatisX-R: Refresh Panel"
-category = "MyBatisX-R"
+title = "MyBatisX: Refresh Panel"
+category = "MyBatisX"
 
 [[contributes.commands]]
 id = "convert-clipboard-log"
-title = "MyBatisX-R: Restore Clipboard SQL Log"
-category = "MyBatisX-R"
+title = "MyBatisX: Restore Clipboard SQL Log"
+category = "MyBatisX"
 
 [[contributes.commands]]
 id = "preview-statement"
-title = "MyBatisX-R: Preview Current Static SQL"
-category = "MyBatisX-R"
+title = "MyBatisX: Preview Current Static SQL"
+category = "MyBatisX"
 
 [[contributes.commands]]
 id = "run-sql-statement"
-title = "MyBatisX-R: Run Current SQL"
-category = "MyBatisX-R"
+title = "MyBatisX: Run Current SQL"
+category = "MyBatisX"
 icon = "run"
 hidden = true
 
@@ -123,43 +120,38 @@ when = "editorLangId == xml"
 
 [[contributes.commands]]
 id = "open-counterpart"
-title = "MyBatisX-R: Go to Mapper / XML"
-category = "MyBatisX-R"
+title = "MyBatisX: Go to Mapper / XML"
+category = "MyBatisX"
 
 [[contributes.commands]]
 id = "generate-mapper-xml"
-title = "MyBatisX-R: Generate Mapper XML"
-category = "MyBatisX-R"
+title = "MyBatisX: Generate Mapper XML"
+category = "MyBatisX"
 
 [[contributes.commands]]
 id = "generate-statement"
-title = "MyBatisX-R: Generate SQL Statement"
-category = "MyBatisX-R"
+title = "MyBatisX: Generate SQL Statement"
+category = "MyBatisX"
 
 [[contributes.commands]]
 id = "generate-param"
-title = "MyBatisX-R: Generate @Param Annotations"
-category = "MyBatisX-R"
-
-[[contributes.commands]]
-id = "generate-crud"
-title = "MyBatisX-R: Generate MyBatis-Plus CRUD Methods"
-category = "MyBatisX-R"
+title = "MyBatisX: Generate @Param Annotations"
+category = "MyBatisX"
 
 [[contributes.commands]]
 id = "generate-code"
-title = "MyBatisX-R: Generate Code from Database"
-category = "MyBatisX-R"
+title = "MyBatisX: Generate Code from Database"
+category = "MyBatisX"
 
 [[contributes.commands]]
 id = "format-sql"
-title = "MyBatisX-R: Format SQL"
-category = "MyBatisX-R"
+title = "MyBatisX: Format SQL"
+category = "MyBatisX"
 
 [[contributes.commands]]
 id = "open-source"
-title = "MyBatisX-R: Open Declaration"
-category = "MyBatisX-R"
+title = "MyBatisX: Open Declaration"
+category = "MyBatisX"
 
 [[contributes.menus]]
 menu = "editor.context"
@@ -174,11 +166,6 @@ when = "editorLangId == java || editorLangId == xml"
 [[contributes.menus]]
 menu = "editor.context"
 command = "generate-param"
-when = "editorLangId == java"
-
-[[contributes.menus]]
-menu = "editor.context"
-command = "generate-crud"
 when = "editorLangId == java"
 
 [[contributes.menus]]
@@ -210,18 +197,18 @@ path = "snippets/mybatis-xml.json"
 
 [[contributes.commands]]
 id = "wrap-cdata"
-title = "MyBatisX-R: Wrap as CDATA"
-category = "MyBatisX-R"
+title = "MyBatisX: Wrap as CDATA"
+category = "MyBatisX"
 
 [[contributes.commands]]
 id = "to-lower-camel"
-title = "MyBatisX-R: Convert to lowerCamelCase & Copy"
-category = "MyBatisX-R"
+title = "MyBatisX: Convert to lowerCamelCase & Copy"
+category = "MyBatisX"
 
 [[contributes.commands]]
 id = "to-upper-camel"
-title = "MyBatisX-R: Convert to UpperCamelCase & Copy"
-category = "MyBatisX-R"
+title = "MyBatisX: Convert to UpperCamelCase & Copy"
+category = "MyBatisX"
 
 [[contributes.menus]]
 menu = "editor.context"

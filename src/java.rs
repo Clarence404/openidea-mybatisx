@@ -50,6 +50,22 @@ impl Param {
         self.annotations.iter().find(|a| a.name == name)
     }
 
+    /// `#{}` 里用的名字：`@Param` 的值优先于参数名。
+    pub fn binding(&self) -> &str {
+        self.annotation("Param")
+            .and_then(Annotation::value)
+            .filter(|v| !v.is_empty())
+            .unwrap_or(&self.name)
+    }
+
+    /// 分页、结果处理器之类由 MyBatis 自己处理，不能在 SQL 里引用。
+    pub fn is_special(&self) -> bool {
+        matches!(
+            crate::project::base_type(&self.ty).rsplit('.').next(),
+            Some("RowBounds" | "ResultHandler" | "IPage" | "Page")
+        )
+    }
+
     pub fn has_annotation(&self, name: &str) -> bool {
         self.annotations.iter().any(|a| a.name == name)
     }
@@ -152,9 +168,22 @@ pub struct JavaType {
 
 impl JavaType {
     pub fn is_mapper(&self) -> bool {
-        self.annotations.iter().any(|a| a.name == "Mapper")
+        self.looks_like_mapper()
+            || self.annotations.iter().any(|a| a.name == "Mapper")
             || self.base_mapper_entity.is_some()
             || self.supertypes.iter().any(|s| s.ends_with("BaseMapper"))
+    }
+
+    /// 用 `@MapperScan` 注册的接口自己没有任何标记，只能看名字和包名。
+    fn looks_like_mapper(&self) -> bool {
+        self.kind == "interface"
+            && (["Mapper", "Dao", "DAO"]
+                .iter()
+                .any(|s| self.name.ends_with(s))
+                || self
+                    .package
+                    .split('.')
+                    .any(|p| matches!(p, "mapper" | "mappers" | "dao")))
     }
 
     pub fn table_name(&self) -> Option<String> {
@@ -330,14 +359,18 @@ fn parse_members(
         }
         let start = i;
         let mut depth = 0i32;
+        // `@Select({"…", "…"})` 的大括号在圆括号里，不是方法体。
+        let mut parens = 0i32;
         let mut header_end = body_end;
         let mut body_at = None;
         let mut j = i;
         while j < body_end {
             let ch = masked[j..].chars().next().unwrap_or(' ');
             match ch {
+                '(' => parens += 1,
+                ')' => parens -= 1,
                 '{' => {
-                    if depth == 0 {
+                    if depth == 0 && parens == 0 {
                         body_at = Some(j);
                         header_end = j;
                         break;
@@ -486,7 +519,7 @@ fn parse_field(
     if name.is_empty() || name == "return" {
         return None;
     }
-    let ty = clean_type(&header_mask[..name_start]);
+    let ty = clean_type(&cleaned[..name_start]);
     if ty.is_empty() {
         return None;
     }
@@ -532,7 +565,7 @@ fn parse_params(text: &str, masked: &str, start: usize, end: usize) -> Vec<Param
         if name.is_empty() {
             continue;
         }
-        let mut ty = clean_type(&masked[part.0..part.0 + name_start]);
+        let mut ty = clean_type(&cleaned[..name_start]);
         ty = ty.trim_end_matches("...").trim().to_owned();
         out.push(Param {
             name: name.to_owned(),
@@ -665,6 +698,33 @@ public class User {
         assert_eq!(ty.table_name().as_deref(), Some("sys_user"));
         assert_eq!(ty.fields.len(), 2);
         assert_eq!(ty.fields[1].name, "username");
+    }
+
+    #[test]
+    fn an_array_of_sql_lines_is_not_a_method_body() {
+        let java = parse_java("interface M {\n  @Select({\"<script>\", \"select 1\"})\n  int a(@Param(\"x\") Long x);\n  @SelectProvider(type = P.class, method = \"q\")\n  int b();\n  int c();\n}")
+            .unwrap();
+        let found: Vec<_> = java
+            .methods
+            .iter()
+            .map(|m| (m.name.as_str(), m.is_abstract(), m.has_annotation_sql()))
+            .collect();
+        assert_eq!(
+            found,
+            [("a", true, true), ("b", true, true), ("c", true, false)]
+        );
+        assert_eq!(java.methods[0].params[0].binding(), "x");
+        assert_eq!(java.methods[0].params[0].ty, "Long");
+    }
+
+    #[test]
+    fn an_annotated_field_keeps_a_clean_type() {
+        let java = parse_java(
+            "class A {\n  @TableId(\"pk\")\n  private Long id;\n  @Resource\n  private B b;\n}",
+        )
+        .unwrap();
+        let types: Vec<_> = java.fields.iter().map(|f| f.ty.as_str()).collect();
+        assert_eq!(types, ["Long", "B"]);
     }
 
     #[test]

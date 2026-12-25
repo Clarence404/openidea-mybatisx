@@ -46,15 +46,16 @@ export function renderTemplates(root, appState) {
           <div class="mb-variable-list">
             ${[
               ["basePackage", "com.example"],
+              ["mapperPackage", "mapper"],
               ["class", "Demo"],
               ["entity", "Demo"],
               ["table", "demo"],
               ["route", "demo"],
-              ["author", "作者"],
-              ["imports", "import 语句"],
-              ["annotations", "类注解"],
-              ["fields", "字段块"],
-              ["body", "XML 内容"],
+              ["author", text(zh, "作者", "author")],
+              ["imports", text(zh, "import 语句", "import statements")],
+              ["annotations", text(zh, "类注解", "class annotations")],
+              ["fields", text(zh, "字段块", "field block")],
+              ["body", text(zh, "XML 内容", "XML body")],
             ]
               .map(
                 ([name, desc]) =>

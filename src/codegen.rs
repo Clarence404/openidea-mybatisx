@@ -1,20 +1,24 @@
-//! 代码生成：Mapper XML、SQL 语句、@Param、MyBatis-Plus CRUD、数据库代码。
+//! 代码生成：Mapper XML、SQL 语句、@Param、数据库代码。
 use std::collections::{BTreeMap, BTreeSet};
 
 use openidea_plugin::{DatabaseColumn, Error, Invocation, Project, TextEdit, host};
 use serde_json::{Value, json};
 
 use crate::java::{JavaType, Method, parse_java};
-use crate::naming::{Op, parse_method_name, where_clause};
-use crate::project::{find_xml, id_field, table_of};
+use crate::project::find_xml;
+use crate::smartjpa::Mapping;
 use crate::templates;
 use crate::text::{camel_to_snake, snake_to_camel};
-use crate::xml::property_to_column;
+use crate::xml::parse_mapper;
 
 #[derive(Clone, Debug)]
 pub struct GenSettings {
+    /// 生成到哪个模块，相对项目根目录；空为项目根。
+    pub module_dir: String,
     pub mapper_dir: String,
     pub base_package: String,
+    /// Mapper 接口所在的子包，常见 `mapper` 或 `dao`。
+    pub mapper_package: String,
     pub author: String,
     pub lombok: bool,
     pub comments: bool,
@@ -30,12 +34,14 @@ impl GenSettings {
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| "com.example".into());
         Self {
+            module_dir: host::setting_string("moduleDir").unwrap_or_default(),
             mapper_dir: if mapper_dir.trim().is_empty() {
                 "src/main/resources/mapper".into()
             } else {
                 mapper_dir
             },
             base_package,
+            mapper_package: "mapper".into(),
             author: host::setting_string("author").unwrap_or_default(),
             lombok: host::setting_bool("useLombok").unwrap_or(true),
             comments: host::setting_bool("generateComments").unwrap_or(true),
@@ -48,6 +54,9 @@ impl GenSettings {
     /// 面板里的临时设置覆盖 IDE 设置；不写回设置，避免页面操作意外改动全局配置。
     pub fn from_json(value: &Value) -> Self {
         let mut settings = Self::load();
+        if let Some(text) = value.get("moduleDir").and_then(Value::as_str) {
+            settings.module_dir = text.trim().to_owned();
+        }
         if let Some(text) = value.get("mapperDir").and_then(Value::as_str) {
             settings.mapper_dir = if text.trim().is_empty() {
                 "src/main/resources/mapper".into()
@@ -59,6 +68,11 @@ impl GenSettings {
             && !text.trim().is_empty()
         {
             settings.base_package = text.trim().to_owned();
+        }
+        if let Some(text) = value.get("mapperPackage").and_then(Value::as_str)
+            && !text.trim().is_empty()
+        {
+            settings.mapper_package = text.trim().trim_matches('.').to_owned();
         }
         if let Some(text) = value.get("author").and_then(Value::as_str) {
             settings.author = text.trim().to_owned();
@@ -83,8 +97,10 @@ impl GenSettings {
 
     pub fn to_json(&self) -> Value {
         json!({
+            "moduleDir": self.module_dir,
             "mapperDir": self.mapper_dir,
             "basePackage": self.base_package,
+            "mapperPackage": self.mapper_package,
             "author": self.author,
             "useLombok": self.lombok,
             "generateComments": self.comments,
@@ -104,297 +120,257 @@ pub fn ensure_mapper_xml(
     if let (Some(path), Some(_)) = find_xml(project, java) {
         return Ok(path);
     }
-    let settings = GenSettings::load();
-    let path = if settings.mapper_dir.trim().is_empty() {
-        let dir = java_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-        format!("{dir}/{}.xml", java.name)
-    } else {
-        format!(
-            "{}/{}.xml",
-            settings.mapper_dir.trim_end_matches('/'),
-            java.name
-        )
-    };
-    let entity = crate::project::entity_for_mapper(project, java);
-    let body = mapper_xml_body(java, entity.as_ref());
+    let path = new_xml_path(project, java_path, java, &GenSettings::load().mapper_dir);
+    let mapping = crate::smartjpa::mapping_for(project, java, None);
+    let text = project.read_file(java_path).unwrap_or_default();
+    let body = mapper_xml_body(java, &text, mapping);
     project.write_file(&path, &body)?;
     Ok(path)
 }
 
-pub fn mapper_xml_body(java: &JavaType, entity: Option<&JavaType>) -> String {
+/// 新 XML 放哪：同包其他 Mapper 的 XML 在哪就放哪（接口和 XML 可能分在两个模块），
+/// 没有先例时放接口所在模块的 `mapper_dir`。
+fn new_xml_path(project: &Project, java_path: &str, java: &JavaType, mapper_dir: &str) -> String {
+    let query = openidea_plugin::TextQuery {
+        pattern: format!("namespace=\"{}.", java.package),
+        regex: false,
+        case_sensitive: true,
+        whole_word: false,
+        include: vec!["*.xml".into()],
+        exclude: vec![],
+    };
+    let sibling = project
+        .search_text(&query, 50)
+        .ok()
+        .into_iter()
+        .flat_map(|found| found.matches)
+        .map(|m| m.location.path)
+        .find(|path| !path.contains("/target/") && !path.contains("/build/"));
+    let dir = if let Some((dir, _)) = sibling.as_deref().and_then(|p| p.rsplit_once('/')) {
+        dir.to_owned()
+    } else if let Some((module, _)) = java_path.split_once("src/main/java/") {
+        let dir = mapper_dir.trim().trim_matches('/');
+        let dir = if dir.is_empty() {
+            "src/main/resources/mapper"
+        } else {
+            dir
+        };
+        format!("{module}{dir}")
+    } else {
+        java_path.rsplit_once('/').map_or("", |(d, _)| d).to_owned()
+    };
+    format!("{dir}/{}.xml", java.name)
+}
+
+pub fn mapper_xml_body(java: &JavaType, java_text: &str, mapping: Option<Mapping>) -> String {
     let mut out = String::new();
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     out.push_str("<!DOCTYPE mapper PUBLIC \"-//mybatis.org//DTD Mapper 3.0//EN\" \"https://mybatis.org/dtd/mybatis-3-mapper.dtd\">\n");
     out.push_str(&format!("<mapper namespace=\"{}\">\n", java.fqn));
-    // 有实体类型时先生成 resultMap，语句才能把列映射回属性。
-    if let Some(result_map) = result_map_block(entity) {
-        out.push_str(&result_map);
-    }
+    let mapping = mapping.map(|mut mapping| {
+        out.push_str(&result_map_block(&mapping));
+        mapping.result_map = Some("BaseResultMap".into());
+        mapping
+    });
     for method in java
         .methods
         .iter()
-        .filter(|m| m.is_abstract() && m.sql_annotation().is_none())
+        .filter(|m| m.is_abstract() && !m.has_annotation_sql())
     {
-        let tag = statement_tag(&method.name);
-        let parsed = parse_method_name(&method.name);
-        let result = method.return_type.trim();
-        let result_type = if result.is_empty() || result == "void" {
-            String::new()
-        } else {
-            format!(" resultType=\"{result}\"")
-        };
-        if let Some(parsed) = parsed {
-            let sql = statement_sql_for(&parsed);
-            out.push_str(&format!(
-                "\n    <{tag} id=\"{}\"{result_type}>\n",
-                method.name
-            ));
-            out.push_str(&format!("        {sql}\n"));
-            out.push_str(&format!("    </{tag}>\n"));
-        } else {
-            out.push_str(&format!(
-                "\n    <{tag} id=\"{}\"{result_type}>\n",
-                method.name
-            ));
-            out.push_str("        <!-- TODO: 补充 SQL -->\n");
-            out.push_str(&format!("    </{tag}>\n"));
-        }
+        out.push('\n');
+        out.push_str(&statement_snippet(
+            java,
+            java_text,
+            method,
+            mapping.as_ref(),
+        ));
+        out.push('\n');
     }
-    out.push_str("\n</mapper>\n");
+    out.push_str("</mapper>\n");
     out
 }
 
-/// 按实体字段生成 `<resultMap>`，列名按驼峰转下划线。
-fn result_map_block(entity: Option<&JavaType>) -> Option<String> {
-    let entity = entity?;
-    let type_name = entity.fqn.clone();
-    let mut out = String::new();
-    out.push_str("\n    <resultMap id=\"BaseResultMap\" type=\"");
-    out.push_str(&type_name);
-    out.push_str("\">\n");
-    for field in &entity.fields {
-        let column = property_to_column(&field.name);
+fn result_map_block(mapping: &Mapping) -> String {
+    let mut out = format!(
+        "\n    <resultMap id=\"BaseResultMap\" type=\"{}\">\n",
+        mapping.entity_fqn
+    );
+    let key = mapping.key.as_deref().unwrap_or("id");
+    for c in &mapping.columns {
+        let tag = if c.property == key { "id" } else { "result" };
         out.push_str(&format!(
-            "        <result column=\"{column}\" property=\"{}\"/>\n",
-            field.name
+            "        <{tag} column=\"{}\" property=\"{}\"/>\n",
+            c.column, c.property
         ));
     }
     out.push_str("    </resultMap>\n");
-    Some(out)
+    out
 }
 
+/// 按方法名开头判断语句类型；认不出的当查询。
 fn statement_tag(name: &str) -> &'static str {
-    match parse_method_name(name).map(|p| p.action) {
-        Some(a) if a == "insert" => "insert",
-        Some(a) if a == "update" => "update",
-        Some(a) if a == "delete" => "delete",
-        _ => "select",
-    }
+    const VERBS: &[(&str, &[&str])] = &[
+        (
+            "insert",
+            &["insert", "add", "save", "create", "new", "batchInsert"],
+        ),
+        (
+            "update",
+            &[
+                "update",
+                "modify",
+                "set",
+                "edit",
+                "change",
+                "batchUpdate",
+                "upsert",
+            ],
+        ),
+        (
+            "delete",
+            &["delete", "del", "remove", "cancel", "clear", "batchDelete"],
+        ),
+    ];
+    VERBS
+        .iter()
+        .find(|(_, verbs)| {
+            verbs.iter().any(|verb| {
+                name.strip_prefix(verb)
+                    .is_some_and(|rest| !rest.starts_with(|c: char| c.is_lowercase()))
+            })
+        })
+        .map_or("select", |(tag, _)| tag)
 }
 
-fn statement_sql_for(parsed: &crate::naming::ParsedName) -> String {
-    let table = "table_name";
-    match parsed.action.as_str() {
-        "update" => {
-            let sets = parsed
-                .conditions
-                .iter()
-                .filter(|c| c.op == Op::Eq)
-                .map(|c| format!("{} = #{{{}}}", c.column, c.property))
-                .collect::<Vec<_>>()
-                .join(",\n            ");
-            format!(
-                "UPDATE {table}\n        SET {}\n        {}",
-                if sets.is_empty() {
-                    "updated_at = NOW()"
-                } else {
-                    &sets
-                },
-                where_clause(parsed).trim_start()
-            )
+/// `<select>` 的结果属性：`List<Order>` 取元素类型，写全限定名。
+fn result_attr(java: &JavaType, java_text: &str, ty: &str, mapping: Option<&Mapping>) -> String {
+    let mut ty = ty.trim();
+    while let Some((outer, inner)) = ty.split_once('<') {
+        let outer = outer.trim().rsplit('.').next().unwrap_or("");
+        if matches!(
+            outer,
+            "List" | "Collection" | "Set" | "Optional" | "IPage" | "Page" | "Cursor"
+        ) {
+            ty = inner.trim_end().strip_suffix('>').unwrap_or(inner).trim();
+        } else {
+            ty = outer;
         }
-        "delete" => format!("DELETE FROM {table}{}", where_clause(parsed)),
-        "insert" => format!(
-            "INSERT INTO {table}\n        ({})\n        VALUES ({})",
-            "columns", "values"
-        ),
-        _ => format!(
-            "SELECT *\n        FROM {table}{}{}",
-            where_clause(parsed),
-            crate::naming::order_clause(parsed)
-        ),
     }
+    let ty = ty.trim_end_matches("[]");
+    if ty.is_empty() || ty == "void" {
+        return String::new();
+    }
+    if let Some(mapping) = mapping
+        && ty.rsplit('.').next() == Some(mapping.entity.as_str())
+    {
+        return match &mapping.result_map {
+            Some(id) => format!(" resultMap=\"{id}\""),
+            None => format!(" resultType=\"{}\"", mapping.entity_fqn),
+        };
+    }
+    // MyBatis 自带这些别名。
+    let alias = match ty {
+        "int" | "Integer" => "int",
+        "long" | "Long" => "long",
+        "boolean" | "Boolean" => "boolean",
+        "double" | "Double" => "double",
+        "float" | "Float" => "float",
+        "short" | "Short" => "short",
+        "byte" | "Byte" => "byte",
+        "String" => "string",
+        "BigDecimal" => "bigdecimal",
+        "Date" => "date",
+        "Object" => "object",
+        "Map" | "HashMap" => "map",
+        _ => "",
+    };
+    if !alias.is_empty() {
+        return format!(" resultType=\"{alias}\"");
+    }
+    let suffix = format!(".{ty}");
+    let fqn = if ty.contains('.') {
+        ty.to_owned()
+    } else {
+        crate::smartjpa::imports_of(java_text)
+            .into_iter()
+            .find(|i| i.ends_with(&suffix))
+            .unwrap_or_else(|| format!("{}{suffix}", java.package))
+    };
+    format!(" resultType=\"{fqn}\"")
 }
 
-/// 生成单条语句 XML 片段。
-pub fn statement_snippet(java: &JavaType, method: &Method, entity: Option<&JavaType>) -> String {
+/// 生成单条语句：方法名能推导 SQL 时写全，否则给出标签和待补的正文。
+pub fn statement_snippet(
+    java: &JavaType,
+    java_text: &str,
+    method: &Method,
+    mapping: Option<&Mapping>,
+) -> String {
+    if let Some(generated) = mapping.and_then(|m| crate::smartjpa::generate(&method.name, m)) {
+        return generated.xml;
+    }
     let tag = statement_tag(&method.name);
-    let parsed = parse_method_name(&method.name);
-    let table = entity
-        .map(|e| table_of(e, ""))
-        .unwrap_or_else(|| camel_to_snake(&java.name));
-    let sql = match parsed {
-        Some(parsed) => match parsed.action.as_str() {
-            "update" => {
-                let sets = entity
-                    .map(|e| {
-                        e.fields
-                            .iter()
-                            .filter(|f| !parsed.conditions.iter().any(|c| c.property == f.name))
-                            .map(|f| format!("{} = #{{{}}}", camel_to_snake(&f.name), f.name))
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
-                format!(
-                    "UPDATE {table}\n        SET {}\n        {}",
-                    if sets.is_empty() {
-                        "updated_at = NOW()".to_owned()
-                    } else {
-                        sets.join(",\n            ")
-                    },
-                    where_clause(&parsed).trim_start()
-                )
-            }
-            "delete" => format!("DELETE FROM {table}{}", where_clause(&parsed)),
-            "insert" => {
-                let cols = entity
-                    .map(|e| {
-                        e.fields
-                            .iter()
-                            .map(|f| camel_to_snake(&f.name))
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
-                let vals = entity
-                    .map(|e| {
-                        e.fields
-                            .iter()
-                            .map(|f| format!("#{{{}}}", f.name))
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
-                format!(
-                    "INSERT INTO {table}\n        ({})\n        VALUES ({})",
-                    cols.join(", "),
-                    vals.join(", ")
-                )
-            }
-            _ => format!(
-                "SELECT {}\n        FROM {table}{}{}",
-                if parsed.action == "count" {
-                    "COUNT(*)"
-                } else {
-                    "*"
-                },
-                where_clause(&parsed),
-                crate::naming::order_clause(&parsed)
-            ),
-        },
-        None => "/* TODO: 补充 SQL */".into(),
-    };
-    let result = if method.return_type.is_empty() || method.return_type == "void" {
-        String::new()
+    let result = if tag == "select" {
+        result_attr(java, java_text, &method.return_type, mapping)
     } else {
-        format!(" resultType=\"{}\"", method.return_type)
+        String::new()
     };
     format!(
-        "\n    <{tag} id=\"{}\"{result}>\n        {sql}\n    </{tag}>\n",
+        "    <{tag} id=\"{}\"{result}>\n        <!-- TODO: 补充 SQL -->\n    </{tag}>",
         method.name
     )
 }
 
-/// 在 Mapper XML 末尾插入一条语句。
-pub fn add_statement(project: &Project, xml_path: &str, snippet: &str) -> Result<(), Error> {
-    let text = project.read_file(xml_path)?;
-    let Some(at) = text.rfind("</mapper>") else {
-        return Err(Error::Invalid("找不到 </mapper>".into()));
-    };
-    let mut out = text[..at].trim_end().to_owned();
-    out.push('\n');
-    out.push_str(snippet);
-    out.push('\n');
-    out.push_str(&text[at..]);
-    project.write_file(xml_path, &out)
-}
-
-/// 为 Mapper 方法生成 XML 语句：
-/// 已存在 XML 时返回插入编辑（可撤销），XML 不存在时按约定路径创建整个文件并返回 `None` 表示已写入。
-pub type StatementEdit = (String, Option<Vec<TextEdit>>);
-
+/// 为 Mapper 方法生成 XML 语句，返回 XML 路径与插入编辑（可撤销）；语句已存在时没有编辑。
+/// XML 不存在时先按约定位置创建，此时语句已经写在里面。
 pub fn generate_statement_edits(
     project: &Project,
     java_path: &str,
     java: &JavaType,
     method: &Method,
-) -> Result<Option<StatementEdit>, Error> {
-    let (existing_path, existing_xml) = find_xml(project, java);
-    if let Some(xml) = existing_xml.as_ref()
-        && xml.statement(&method.name).is_some()
-    {
-        return Ok(Some((existing_path.unwrap_or_default(), None)));
-    }
-    let entity = crate::project::entity_for_mapper(project, java);
-    let snippet = statement_snippet(java, method, entity.as_ref());
-    if let (Some(path), Some(_)) = (existing_path, existing_xml) {
-        let text = project.read_file(&path)?;
-        let at = text
-            .rfind("</mapper>")
-            .ok_or_else(|| Error::Invalid("找不到 </mapper>".into()))?;
-        let insert_at = text[..at].trim_end().len();
-        let insert = format!("\n{snippet}\n");
-        return Ok(Some((
-            path,
-            Some(vec![TextEdit {
-                range: crate::text::range(&text, insert_at, insert_at),
-                text: insert,
-            }]),
-        )));
-    }
+) -> Result<(String, Vec<TextEdit>), Error> {
     let path = ensure_mapper_xml(project, java_path, java)?;
-    Ok(Some((path, None)))
+    let text = project.read_file(&path)?;
+    if parse_mapper(&text).is_some_and(|xml| xml.statement(&method.name).is_some()) {
+        return Ok((path, Vec::new()));
+    }
+    let mapping = crate::smartjpa::mapping_for(project, java, Some(&text));
+    let java_text = project.read_file(java_path).unwrap_or_default();
+    let snippet = statement_snippet(java, &java_text, method, mapping.as_ref());
+    let at = text
+        .rfind("</mapper>")
+        .ok_or_else(|| Error::Invalid(format!("{path} 里没有 </mapper>")))?;
+    let at = text[..at].trim_end().len();
+    let edit = TextEdit {
+        range: crate::text::range(&text, at, at),
+        text: format!("\n\n{snippet}"),
+    };
+    Ok((path, vec![edit]))
 }
 
-/// 生成 @Param 注解编辑。
-pub fn param_edits(doc_text: &str, method: &Method) -> Vec<TextEdit> {
-    let mut edits = Vec::new();
-    for param in &method.params {
-        if param.has_annotation("Param") {
-            continue;
-        }
-        let insert = format!("@Param(\"{}\") ", param.name);
-        edits.push(TextEdit {
-            range: crate::text::range(doc_text, param.start, param.start),
-            text: insert,
-        });
+/// 给方法参数补 `@Param` 和它的 import；都有时没有编辑。
+pub fn param_edits(doc_text: &str, java: &JavaType, method: &Method) -> Vec<TextEdit> {
+    let mut edits: Vec<_> = method
+        .params
+        .iter()
+        .filter(|p| !p.has_annotation("Param") && !p.is_special())
+        .map(|param| {
+            let blank = doc_text[param.start..].len() - doc_text[param.start..].trim_start().len();
+            let at = param.start + blank;
+            TextEdit {
+                range: crate::text::range(doc_text, at, at),
+                text: format!("@Param(\"{}\") ", param.name),
+            }
+        })
+        .collect();
+    if !edits.is_empty() {
+        edits.extend(crate::smartjpa::add_imports(
+            doc_text,
+            java,
+            &[crate::smartjpa::PARAM],
+        ));
     }
     edits
-}
-
-/// 生成 MyBatis-Plus CRUD 方法文本。
-pub fn crud_methods(entity: &JavaType) -> String {
-    let name = &entity.name;
-    // 主键字段决定按主键查询/更新/删除方法的参数名，@TableId 优先。
-    let id = id_field(entity)
-        .map(|f| f.name.clone())
-        .unwrap_or_else(|| "id".to_owned());
-    let mut out = String::new();
-    out.push_str(&format!("\n    /** 按条件查询 {} 列表 */\n", name));
-    out.push_str(&format!(
-        "    List<{name}> selectList(Wrapper<{name}> wrapper);\n"
-    ));
-    out.push_str(&format!("\n    /** 分页查询 {} */\n", name));
-    out.push_str(&format!(
-        "    IPage<{name}> selectPage(IPage<{name}> page, Wrapper<{name}> wrapper);\n"
-    ));
-    out.push_str(&format!("\n    /** 按主键查询 {} */\n", name));
-    out.push_str(&format!("    {name} selectById(Serializable {id});\n"));
-    out.push_str(&format!("\n    /** 按主键更新 {} */\n", name));
-    out.push_str(&format!("    int updateById({name} {name});\n"));
-    out.push_str(&format!("\n    /** 按主键删除 {} */\n", name));
-    out.push_str(&format!("    int deleteById(Serializable {id});\n"));
-    out.push_str(&format!("\n    /** 按主键批量删除 {} */\n", name));
-    out.push_str("    int deleteBatchIds(Collection<?> idList);\n");
-    out
 }
 
 fn entity_source_with_template(
@@ -437,30 +413,27 @@ fn entity_values(
 }
 
 fn entity_imports(columns: &[DatabaseColumn], settings: &GenSettings) -> String {
+    let logic_delete = !settings.logic_delete.is_empty()
+        && columns.iter().any(|c| c.name == settings.logic_delete);
+    let key = columns.iter().any(|c| c.primary_key);
+    let uses = |ty: &str| columns.iter().any(|c| java_type(&c.data_type) == ty);
+    let annotation = "com.baomidou.mybatisplus.annotation";
     let mut out = String::new();
-    out.push_str("import com.baomidou.mybatisplus.annotation.IdType;\n");
-    out.push_str("import com.baomidou.mybatisplus.annotation.TableId;\n");
-    out.push_str("import com.baomidou.mybatisplus.annotation.TableName;\n");
-    if !settings.logic_delete.is_empty() && columns.iter().any(|c| c.name == settings.logic_delete)
-    {
-        out.push_str("import com.baomidou.mybatisplus.annotation.TableLogic;\n");
+    for (needed, name) in [
+        (key, format!("{annotation}.IdType")),
+        (key, format!("{annotation}.TableId")),
+        (logic_delete, format!("{annotation}.TableLogic")),
+        (true, format!("{annotation}.TableName")),
+        (settings.lombok, "lombok.Data".into()),
+        (uses("BigDecimal"), "java.math.BigDecimal".into()),
+        (uses("LocalDate"), "java.time.LocalDate".into()),
+        (uses("LocalDateTime"), "java.time.LocalDateTime".into()),
+        (uses("LocalTime"), "java.time.LocalTime".into()),
+    ] {
+        if needed {
+            out.push_str(&format!("import {name};\n"));
+        }
     }
-    if columns
-        .iter()
-        .any(|c| c.data_type.to_ascii_lowercase().contains("date"))
-    {
-        out.push_str("import java.time.LocalDateTime;\n");
-    }
-    if columns
-        .iter()
-        .any(|c| c.data_type.to_ascii_lowercase().contains("decimal"))
-    {
-        out.push_str("import java.math.BigDecimal;\n");
-    }
-    if settings.lombok {
-        out.push_str("import lombok.Data;\n");
-    }
-    out.push('\n');
     out
 }
 
@@ -506,6 +479,7 @@ fn entity_field(column: &DatabaseColumn, settings: &GenSettings) -> String {
 fn base_values(class_name: &str, settings: &GenSettings) -> BTreeMap<String, String> {
     let mut values = BTreeMap::new();
     values.insert("basePackage".into(), settings.base_package.clone());
+    values.insert("mapperPackage".into(), settings.mapper_package.clone());
     values.insert("class".into(), class_name.to_owned());
     values.insert("entity".into(), class_name.to_owned());
     values.insert("author".into(), settings.author.clone());
@@ -528,20 +502,26 @@ fn strip_prefix<'a>(name: &'a str, prefixes: &str) -> &'a str {
 
 fn java_type(db: &str) -> &'static str {
     let ty = db.to_ascii_lowercase();
-    if ty.contains("bigint") {
-        "Long"
-    } else if ty.contains("int") || ty.contains("smallint") || ty.contains("tinyint") {
-        "Integer"
-    } else if ty.contains("decimal") || ty.contains("numeric") || ty.contains("money") {
-        "BigDecimal"
-    } else if ty.contains("date") || ty.contains("time") {
-        "LocalDateTime"
-    } else if ty.contains("bool") || ty.contains("bit") {
-        "Boolean"
-    } else if ty.contains("double") || ty.contains("float") || ty.contains("real") {
-        "Double"
-    } else {
-        "String"
+    let one = ty.contains("(1)");
+    // `timestamp(6) without time zone`、`int unsigned` 只看第一个词。
+    let name = ty
+        .split(|c: char| c == '(' || c.is_whitespace())
+        .next()
+        .unwrap_or("");
+    match name {
+        "tinyint" | "bit" if one => "Boolean",
+        "bool" | "boolean" | "bit" => "Boolean",
+        "bigint" | "int8" | "bigserial" | "serial8" => "Long",
+        "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "int2" | "int4" | "serial"
+        | "smallserial" | "serial4" | "year" => "Integer",
+        "decimal" | "numeric" | "number" | "money" | "smallmoney" => "BigDecimal",
+        "double" | "float" | "float4" | "float8" | "real" => "Double",
+        "date" => "LocalDate",
+        "time" | "timetz" => "LocalTime",
+        "datetime" | "datetime2" | "smalldatetime" | "timestamp" | "timestamptz" => "LocalDateTime",
+        "blob" | "tinyblob" | "mediumblob" | "longblob" | "binary" | "varbinary" | "bytea"
+        | "image" => "byte[]",
+        _ => "String",
     }
 }
 
@@ -580,39 +560,53 @@ pub fn render_bundle(
     settings: &GenSettings,
 ) -> Result<Vec<GeneratedFile>, Error> {
     let class_name = entity_class_name(table, settings);
+    let module = settings.module_dir.replace('\\', "/");
+    let module = match module.trim_matches('/') {
+        "" => String::new(),
+        dir => format!("{dir}/"),
+    };
     let package_path = settings.base_package.replace('.', "/");
     let paths = [
         (
             "entity",
-            format!("src/main/java/{package_path}/entity/{class_name}.java"),
+            format!("{module}src/main/java/{package_path}/entity/{class_name}.java"),
         ),
         (
             "mapper",
-            format!("src/main/java/{package_path}/mapper/{class_name}Mapper.java"),
+            format!(
+                "{module}src/main/java/{package_path}/{}/{class_name}Mapper.java",
+                settings.mapper_package.replace('.', "/")
+            ),
         ),
         (
             "xml",
             format!(
-                "{}/{class_name}.xml",
+                "{module}{}/{class_name}Mapper.xml",
                 settings.mapper_dir.trim_end_matches('/')
             ),
         ),
         (
             "service",
-            format!("src/main/java/{package_path}/service/{class_name}Service.java"),
+            format!("{module}src/main/java/{package_path}/service/{class_name}Service.java"),
         ),
         (
             "serviceImpl",
-            format!("src/main/java/{package_path}/service/impl/{class_name}ServiceImpl.java"),
+            format!(
+                "{module}src/main/java/{package_path}/service/impl/{class_name}ServiceImpl.java"
+            ),
         ),
         (
             "controller",
-            format!("src/main/java/{package_path}/controller/{class_name}Controller.java"),
+            format!("{module}src/main/java/{package_path}/controller/{class_name}Controller.java"),
         ),
     ];
 
     let mut values = base_values(&class_name, settings);
     values.insert("table".into(), table.to_owned());
+    values.insert(
+        "body".into(),
+        xml_body(table, &class_name, columns, settings),
+    );
     let entity_template = templates::load("entity");
     let (_, entity) = entity_source_with_template(table, columns, settings, &entity_template);
     let mapper = templates::render(&templates::load("mapper"), &values);
@@ -651,6 +645,39 @@ pub fn render_bundle(
         });
     }
     Ok(files)
+}
+
+/// 生成的 XML 自带 resultMap 和全列片段，按方法名生成 SQL 时会用到。
+fn xml_body(
+    table: &str,
+    class_name: &str,
+    columns: &[DatabaseColumn],
+    settings: &GenSettings,
+) -> String {
+    let mapping = Mapping {
+        entity: class_name.to_owned(),
+        entity_fqn: format!("{}.entity.{class_name}", settings.base_package),
+        table: table.to_owned(),
+        key: columns
+            .iter()
+            .find(|c| c.primary_key)
+            .map(|c| snake_to_camel(&c.name, false)),
+        columns: columns
+            .iter()
+            .map(|c| crate::smartjpa::Column {
+                property: snake_to_camel(&c.name, false),
+                column: c.name.clone(),
+                ty: java_type(&c.data_type).to_owned(),
+            })
+            .collect(),
+        ..Mapping::default()
+    };
+    let names: Vec<_> = columns.iter().map(|c| c.name.as_str()).collect();
+    format!(
+        "{}\n    <sql id=\"Base_Column_List\">\n        {}\n    </sql>\n",
+        result_map_block(&mapping),
+        names.join(", ")
+    )
 }
 
 /// 写入预览结果：已有文件默认跳过，实体仅在用户确认后按字段增量追加。
@@ -770,24 +797,22 @@ pub fn generate_statement_command(ctx: &Invocation) -> Result<String, Error> {
         .find(|m| byte >= m.start && byte <= m.end)
         .or_else(|| java.methods.iter().find(|m| m.is_abstract()))
         .ok_or_else(|| Error::Invalid("光标不在 Mapper 方法内".into()))?;
-    let entity = java
-        .base_mapper_entity
-        .as_deref()
-        .and_then(|name| crate::project::find_java_by_name(&project, name))
-        .map(|(_, t)| t);
-    let xml_path = ensure_mapper_xml(&project, &editor.path(), &java)?;
-    let text = project.read_file(&xml_path)?;
-    if crate::xml::parse_mapper(&text)
-        .and_then(|x| x.statement(&method.name).map(|_| ()))
-        .is_some()
-    {
-        host::open_location(&xml_path, 0, 0)?;
-        return Ok(format!("语句已存在：{}", method.name));
+    let (xml_path, edits) = generate_statement_edits(&project, &editor.path(), &java, method)?;
+    let created = !edits.is_empty();
+    if created {
+        let version = project.document(&xml_path)?.version;
+        project.apply_document_edits(&xml_path, version, &edits)?;
     }
-    let snippet = statement_snippet(&java, method, entity.as_ref());
-    add_statement(&project, &xml_path, &snippet)?;
-    host::open_location(&xml_path, 0, 0)?;
-    Ok(format!("已生成语句：{}", method.name))
+    let text = project.read_file(&xml_path)?;
+    let line = parse_mapper(&text)
+        .and_then(|xml| xml.statement(&method.name).map(|s| s.start))
+        .map_or(0, |at| crate::text::line_of(&text, at));
+    host::open_location(&xml_path, line, 0)?;
+    Ok(if created {
+        format!("已生成语句：{}", method.name)
+    } else {
+        format!("语句已在 XML 中：{}", method.name)
+    })
 }
 
 pub fn generate_param_command(ctx: &Invocation) -> Result<String, Error> {
@@ -807,40 +832,12 @@ pub fn generate_param_command(ctx: &Invocation) -> Result<String, Error> {
         .iter()
         .find(|m| byte >= m.start && byte <= m.end)
         .ok_or_else(|| Error::Invalid("光标不在方法内".into()))?;
-    let edits = param_edits(&doc.text, method);
+    let edits = param_edits(&doc.text, &java, method);
     if edits.is_empty() {
         return Ok("所有参数都已有 @Param".into());
     }
     editor.apply_edits(doc.version, &edits)?;
-    Ok(format!("已为 {} 个参数生成 @Param", edits.len()))
-}
-
-pub fn generate_crud_command(ctx: &Invocation) -> Result<String, Error> {
-    let editor = ctx
-        .editor()
-        .ok_or_else(|| Error::Invalid("请先打开 Mapper 接口".into()))?;
-    let doc = editor.document()?;
-    let java =
-        parse_java(&doc.text).ok_or_else(|| Error::Invalid("当前文件不是 Java 类型".into()))?;
-    let project = ctx
-        .project()
-        .ok_or_else(|| Error::Invalid("没有打开的项目".into()))?;
-    let entity_name = java
-        .base_mapper_entity
-        .clone()
-        .ok_or_else(|| Error::Invalid("Mapper 未继承 BaseMapper<T>".into()))?;
-    let entity = crate::project::entity_for_mapper(&project, &java)
-        .ok_or_else(|| Error::Invalid(format!("找不到实体 {entity_name}")))?;
-    let insert_at = java.body_end;
-    let text = crud_methods(&entity);
-    editor.apply_edits(
-        doc.version,
-        &[TextEdit {
-            range: crate::text::range(&doc.text, insert_at, insert_at),
-            text,
-        }],
-    )?;
-    Ok("已生成 MyBatis-Plus CRUD 方法".into())
+    Ok("已生成 @Param".into())
 }
 
 #[cfg(test)]
@@ -901,17 +898,20 @@ mod tests {
             &java,
             method,
         )
-        .unwrap()
-        .expect("应返回编辑或新建文件");
+        .unwrap();
         assert!(path.ends_with("DemoMapper.xml"));
-        let edits = edits.expect("已有 XML 时应返回插入编辑而不是重写文件");
         assert_eq!(edits.len(), 1);
         assert!(
             edits[0].text.contains("<delete id=\"deleteById\""),
             "{}",
             edits[0].text
         );
-        assert!(edits[0].text.contains("DELETE FROM"));
+        // 没有实体推不出表名，只给标签；delete 不能带 resultType。
+        assert!(
+            edits[0]
+                .text
+                .contains("<delete id=\"deleteById\">\n        <!-- TODO")
+        );
     }
 
     #[test]
@@ -929,11 +929,158 @@ mod tests {
             &java,
             method,
         )
-        .unwrap()
-        .expect("应创建 XML");
-        assert!(edits.is_none(), "新建 XML 时内容已写入，不应返回编辑");
+        .unwrap();
+        assert!(edits.is_empty(), "新建 XML 时内容已写入，不应返回编辑");
+        assert_eq!(path, "src/main/resources/mapper/OrderMapper.xml");
         let text = project.read_file(&path).unwrap();
         assert!(text.contains("namespace=\"example.OrderMapper\""));
         assert!(text.contains("id=\"selectById\""));
+    }
+
+    const ORDER: &str = "package a.entity;\nimport java.math.BigDecimal;\npublic class Order {\n  @TableId\n  private Long id;\n  private String orderNo;\n}";
+
+    #[test]
+    fn a_new_xml_goes_next_to_its_siblings_in_another_module() {
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/p"));
+        mock.add_file("/p/api/order/src/main/java/a/entity/Order.java", ORDER);
+        let mapper = "package a.dao;\nimport a.entity.Order;\nimport a.dto.Row;\npublic interface OrderMapper extends BaseMapper<Order> {\n  Order selectOneByOrderNo(String orderNo);\n  List<Row> pageRows(Long id);\n  int closeAll(Long id);\n  int updateFlag(Long id);\n}";
+        let path = "/p/api/order/src/main/java/a/dao/OrderMapper.java";
+        mock.add_file(path, mapper);
+        mock.add_file(
+            "/p/order/src/main/resources/mapper/order/UserMapper.xml",
+            "<mapper namespace=\"a.dao.UserMapper\"></mapper>",
+        );
+        mock.on_search(|query, _| {
+            assert_eq!(query.include, ["*.xml"]);
+            let hit = |path: &str| openidea_plugin::TextMatch {
+                location: openidea_plugin::Location {
+                    path: path.into(),
+                    range: Default::default(),
+                },
+                line: String::new(),
+            };
+            Ok(openidea_plugin::TextSearch {
+                matches: if query.pattern == "namespace=\"a.dao." {
+                    vec![
+                        hit("/p/order/target/classes/mapper/order/UserMapper.xml"),
+                        hit("/p/order/src/main/resources/mapper/order/UserMapper.xml"),
+                    ]
+                } else {
+                    Vec::new()
+                },
+                limit_hit: false,
+            })
+        });
+        let project = host::project_of(path).unwrap();
+        let java = parse_java(mapper).unwrap();
+        let xml_path = ensure_mapper_xml(&project, path, &java).unwrap();
+        assert_eq!(
+            xml_path,
+            "/p/order/src/main/resources/mapper/order/OrderMapper.xml"
+        );
+        let xml = project.read_file(&xml_path).unwrap();
+        for part in [
+            "<id column=\"id\" property=\"id\"/>",
+            "<result column=\"order_no\" property=\"orderNo\"/>",
+            "<select id=\"selectOneByOrderNo\" resultMap=\"BaseResultMap\">",
+            "order_no = #{orderNo,jdbcType=VARCHAR}",
+            "<select id=\"pageRows\" resultType=\"a.dto.Row\">",
+            "<update id=\"updateFlag\">",
+        ] {
+            assert!(xml.contains(part), "{part} not in\n{xml}");
+        }
+        assert!(parse_mapper(&xml).unwrap().statements.len() == 4);
+    }
+
+    #[test]
+    fn a_new_xml_without_siblings_goes_to_the_mapper_module() {
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/p"));
+        let mapper = "package a.dao;\npublic interface OrderMapper {}";
+        let path = "/p/order/src/main/java/a/dao/OrderMapper.java";
+        mock.add_file(path, mapper);
+        let project = host::project_of(path).unwrap();
+        let java = parse_java(mapper).unwrap();
+        assert_eq!(
+            ensure_mapper_xml(&project, path, &java).unwrap(),
+            "/p/order/src/main/resources/mapper/OrderMapper.xml"
+        );
+    }
+
+    #[test]
+    fn param_annotations_keep_the_spacing_and_bring_their_import() {
+        let source = "package a;\n\npublic interface M {\n  int f(IPage<A> page, Long id, @Param(\"x\") String x);\n}";
+        let java = parse_java(source).unwrap();
+        let mut edits = param_edits(source, &java, &java.methods[0]);
+        edits.sort_by_key(|e| std::cmp::Reverse((e.range.start.line, e.range.start.character)));
+        let mut out = source.to_owned();
+        for edit in &edits {
+            let at = openidea_plugin::text::offset(&out, edit.range.start).unwrap();
+            out.insert_str(at, &edit.text);
+        }
+        assert!(
+            out.contains("f(IPage<A> page, @Param(\"id\") Long id, @Param(\"x\") String x)"),
+            "{out}"
+        );
+        assert_eq!(
+            out.matches("import org.apache.ibatis.annotations.Param;")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn table_code_compiles_on_its_own_and_lands_in_the_module() {
+        let mock = MockHost::install();
+        let project = mock.invocation().project().unwrap();
+        let settings = GenSettings {
+            module_dir: "order/order-service/".into(),
+            table_prefix: "t_".into(),
+            ..GenSettings::load()
+        };
+        let column = |name: &str, ty: &str| DatabaseColumn {
+            name: name.into(),
+            data_type: ty.into(),
+            primary_key: name == "id",
+            ..Default::default()
+        };
+        let columns = [
+            column("id", "int8"),
+            column("amount", "numeric(10,2)"),
+            column("created_at", "timestamp(6) without time zone"),
+            column("due", "date"),
+            column("paid", "tinyint(1)"),
+            column("lasts", "interval"),
+        ];
+        let files = render_bundle(&project, "t_order", &columns, &settings).unwrap();
+        let file = |kind: &str| files.iter().find(|f| f.kind == kind).unwrap();
+        let entity = &file("entity").content;
+        for part in [
+            "import java.math.BigDecimal;",
+            "import java.time.LocalDate;",
+            "import java.time.LocalDateTime;",
+            "private Long id;",
+            "private LocalDate due;",
+            "private Boolean paid;",
+            "private String lasts;",
+        ] {
+            assert!(entity.contains(part), "{part} not in\n{entity}");
+        }
+        assert_eq!(
+            file("xml").path,
+            "order/order-service/src/main/resources/mapper/OrderMapper.xml"
+        );
+        assert!(
+            file("xml")
+                .content
+                .contains("<id column=\"id\" property=\"id\"/>")
+        );
+        assert!(file("xml").content.contains("id, amount, created_at"));
+        assert!(
+            files
+                .iter()
+                .all(|f| f.path.starts_with("order/order-service/src/main/"))
+        );
     }
 }

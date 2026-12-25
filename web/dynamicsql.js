@@ -22,11 +22,12 @@ export function renderDynamicSql(root, appState) {
     state.sql = "";
     state.result = null;
   }
-  if (state.selected && state.paramsFor !== state.selected) {
-    state.params = JSON.stringify(defaultParams(appState.snapshot, selectedStatement(allStatements)), null, 2);
-    state.paramsFor = state.selected;
-  }
   const current = selectedStatement(allStatements);
+  if (current && state.paramsFor !== state.selected) {
+    state.paramsFor = state.selected;
+    state.params = "{}";
+    void loadParams(root, appState, current);
+  }
   const statements = filterStatements(allStatements, state.filter);
   const sources = appState.snapshot.connectedSources || [];
   if (!state.sourceId && sources.length) state.sourceId = sources[0].sourceId;
@@ -64,7 +65,6 @@ export function renderDynamicSql(root, appState) {
           <strong>${text(zh, "参数与求值", "Parameters & Evaluation")}</strong>
           <div class="mb-row">
             <select id="ds-source" class="mb-select">
-              <option value="">${text(zh, "（默认数据源）", "(Default source)")}</option>
               ${sources
                 .map(
                   (source) =>
@@ -75,7 +75,7 @@ export function renderDynamicSql(root, appState) {
             <button id="ds-render" class="mb-btn primary" ${!current || state.busy ? "disabled" : ""}>${text(zh, "渲染 SQL", "Render SQL")}</button>
             <button id="ds-copy" class="mb-btn" ${!state.sql ? "disabled" : ""}>${text(zh, "复制", "Copy")}</button>
             <button id="ds-output" class="mb-btn" ${!state.sql ? "disabled" : ""}>Output</button>
-            <button id="ds-run" class="mb-btn" ${!state.sql || !state.sourceId ? "disabled" : ""}>${text(zh, "执行", "Run")}</button>
+            <button id="ds-run" class="mb-btn" ${!state.sql || !state.sourceId || state.busy || current?.kind !== "select" ? "disabled" : ""} title="${escapeHtml(text(zh, "只能执行 SELECT", "SELECT only"))}">${text(zh, "执行", "Run")}</button>
           </div>
           <textarea id="ds-params" class="mb-textarea" spellcheck="false">${escapeHtml(state.params)}</textarea>
           <div class="mb-empty">${text(
@@ -156,24 +156,18 @@ function statementListHtml(statements, zh) {
     .join("");
 }
 
-function defaultParams(snapshot, statement) {
-  if (!statement) return {};
-  const mapper = (snapshot.mappers || []).find((item) => item.fqn === statement.namespace);
-  const method = (mapper?.methods || []).find((item) => item.name === statement.id);
-  const out = {};
-  for (const param of method?.params || []) {
-    out[param.name] = sampleValue(param.javaType);
+// 语句用到的参数由后端按 Mapper 方法的类型给出，对象参数带上用到的字段。
+async function loadParams(root, appState, statement) {
+  try {
+    const response = await bridge.rpc("dynamicParams", { path: statement.path, id: statement.id });
+    // 等待期间换了语句，或用户已经开始填，就不再覆盖。
+    if (state.selected !== statement.key || state.params !== "{}") return;
+    state.params = JSON.stringify(response.params || {}, null, 2);
+    const editor = root.querySelector("#ds-params");
+    if (editor) editor.value = state.params;
+  } catch (error) {
+    appState.toast(errorMessage(error));
   }
-  return out;
-}
-
-function sampleValue(type) {
-  const name = String(type || "").toLowerCase();
-  if (name.includes("string") || name.includes("date")) return "";
-  if (name.includes("bool")) return false;
-  if (name.includes("list") || name.includes("collection") || name.includes("set")) return [];
-  if (name.includes("int") || name.includes("long") || name.includes("short") || name.includes("double") || name.includes("float")) return 0;
-  return null;
 }
 
 function bind(root, appState, statements) {
@@ -210,7 +204,7 @@ function bind(root, appState, statements) {
     output.onclick = async () => {
       try {
         await bridge.rpc("sendToOutput", {
-          channel: "MyBatisX-R Dynamic SQL",
+          channel: "MyBatisX Dynamic SQL",
           text: `${state.sql};`,
           clear: false,
         });

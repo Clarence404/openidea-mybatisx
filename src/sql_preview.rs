@@ -30,19 +30,35 @@ pub fn preview_at_caret(ctx: &Invocation, arg: Option<&str>) -> Result<String, E
         Some(json) => {
             serde_json::from_str(json).map_err(|_| Error::Invalid("参数必须是 JSON 对象".into()))?
         }
-        None => Value::Object(Default::default()),
+        None => Value::Null,
     };
-    let sql = render_with_mapper(&doc.text, &mapper, statement, &params)?;
+    let sql = if params.is_null() {
+        sketch(&doc.text, &mapper, statement)?
+    } else {
+        render_with_mapper(&doc.text, &mapper, statement, &params)?
+    };
     // 预览是主功能，复制只是附带便利；剪贴板未授权时仍应展示结果，
     // 因此降级为多行对话框，避免整个命令因权限失败。
     if host::copy_to_clipboard(&sql).is_ok() {
         return Ok(sql);
     }
-    host::input_multiline(
-        "MyBatisX-R SQL 预览（未授权剪贴板，可手动复制）",
-        Some(&sql),
-    )?;
+    host::input_multiline("MyBatisX SQL 预览（未授权剪贴板，可手动复制）", Some(&sql))?;
     Ok("已打开 SQL 预览；剪贴板未授权，未自动复制".into())
+}
+
+/// 没有参数时的预览：所有条件都算成立，`#{…}` 原样保留。
+pub fn sketch(source: &str, mapper: &MapperXml, statement: &XmlNode) -> Result<String, Error> {
+    let ctx = RenderContext {
+        source,
+        mapper,
+        params: &Value::Null,
+        dialect: SqlDialect::Standard,
+        sketch: true,
+    };
+    let sql = ctx.render(statement, &BTreeMap::new(), 0)?;
+    // 去掉标签后会留下空行。
+    let lines: Vec<_> = sql.lines().filter(|l| !l.trim().is_empty()).collect();
+    Ok(lines.join("\n").trim().to_owned())
 }
 
 pub fn render_with_mapper(
@@ -70,6 +86,7 @@ pub fn render_with_mapper_for_dialect(
         mapper,
         params,
         dialect,
+        sketch: false,
     };
     let sql = ctx.render(statement, &BTreeMap::new(), 0)?;
     let sql = sql.trim();
@@ -109,6 +126,7 @@ struct RenderContext<'a> {
     mapper: &'a MapperXml,
     params: &'a Value,
     dialect: SqlDialect,
+    sketch: bool,
 }
 
 impl RenderContext<'_> {
@@ -204,6 +222,11 @@ impl RenderContext<'_> {
         locals: &BTreeMap<String, Value>,
         depth: usize,
     ) -> Result<String, Error> {
+        if self.sketch {
+            let body = self.render_children(node, locals, depth)?;
+            let part = |name| node.attr_value(name).unwrap_or("");
+            return Ok(format!("{}{}{}", part("open"), body.trim(), part("close")));
+        }
         let collection = node.attr_value("collection").unwrap_or("");
         let value = self
             .resolve(collection, locals)
@@ -265,6 +288,11 @@ impl RenderContext<'_> {
         while let Some(start) = next_placeholder(rest) {
             out.push_str(&decode_entities(&rest[..start])?);
             let (kind, expr, end) = parse_placeholder(&rest[start..])?;
+            if self.sketch && self.resolve(expr, locals).is_none() {
+                out.push_str(&rest[start..start + end]);
+                rest = &rest[start + end..];
+                continue;
+            }
             let value = self
                 .resolve(expr, locals)
                 .ok_or_else(|| Error::Invalid(format!("缺少参数：{expr}")))?;
@@ -280,7 +308,7 @@ impl RenderContext<'_> {
     }
 
     fn test(&self, test: &str, locals: &BTreeMap<String, Value>) -> Result<bool, Error> {
-        if test.trim().is_empty() {
+        if self.sketch || test.trim().is_empty() {
             return Ok(true);
         }
         let mut parser = ExprParser::new(test, self.params, locals);
@@ -408,14 +436,15 @@ fn quote_string(value: &str, dialect: SqlDialect) -> String {
             let escaped = value.replace('\\', "\\\\").replace('\'', "''");
             format!("'{escaped}'")
         }
-        // E'' 显式启用反斜杠转义，不受 standard_conforming_strings 设置影响。
-        SqlDialect::Postgres => {
+        // E'' 显式启用反斜杠转义，不受 standard_conforming_strings 设置影响；
+        // 没有反斜杠时两种写法等价，用普通引号更好读。
+        SqlDialect::Postgres if value.contains('\\') => {
             let escaped = value.replace('\\', "\\\\").replace('\'', "''");
             format!("E'{escaped}'")
         }
         // N'' 保留 SQL Server 的 Unicode 字符。
         SqlDialect::SqlServer => format!("N'{}'", value.replace('\'', "''")),
-        SqlDialect::Oracle | SqlDialect::Sqlite | SqlDialect::Standard => {
+        SqlDialect::Postgres | SqlDialect::Oracle | SqlDialect::Sqlite | SqlDialect::Standard => {
             format!("'{}'", value.replace('\'', "''"))
         }
     }
@@ -867,4 +896,33 @@ fn tokenize(text: &str) -> Vec<Token> {
         index += ch.len_utf8();
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sketch_needs_no_parameters() {
+        let xml = r##"<mapper namespace="a.M"><select id="x">select * from t
+<where>
+<if test="a != null">and a = #{a,jdbcType=VARCHAR}</if>
+<if test="ids.size() > 0">and id in <foreach collection="ids" item="i" open="(" separator="," close=")">#{i}</foreach></if>
+</where></select></mapper>"##;
+        let mapper = parse_mapper(xml).unwrap();
+        let sql = sketch(xml, &mapper, &mapper.statements[0]).unwrap();
+        let flat = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(
+            flat.to_lowercase(),
+            "select * from t where a = #{a,jdbctype=varchar} and id in (#{i})"
+        );
+    }
+
+    #[test]
+    fn postgres_strings_are_escaped_only_when_needed() {
+        let quote = |value: &str| quote_string(value, SqlDialect::Postgres);
+        assert_eq!(quote("1"), "'1'");
+        assert_eq!(quote("it's"), "'it''s'");
+        assert_eq!(quote(r"a\' or 1=1"), r"E'a\\'' or 1=1'");
+    }
 }

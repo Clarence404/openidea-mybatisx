@@ -37,6 +37,7 @@ const CHECK_ICON = `
 `;
 
 let activeDropdown = null;
+let submitForm = null;
 
 function send(message) {
   host?.postMessage?.(JSON.stringify(message));
@@ -346,7 +347,7 @@ function render(payload) {
         </span>
         <div class="actions">
           <button class="button" type="button" id="cancel">取消</button>
-          <button class="button primary" type="submit" id="submit">${PLAY_ICON}<span>运行 SQL</span></button>
+          <button class="button primary" type="button" id="submit">${PLAY_ICON}<span>运行 SQL</span></button>
         </div>
       </footer>
     </form>
@@ -396,13 +397,13 @@ function render(payload) {
       if (isNull) {
         valueInput.placeholder = "NULL";
       } else if (kind === "boolean") {
-        valueInput.placeholder = "true / false";
+        valueInput.placeholder = "true / false，留空为 NULL";
       } else if (kind === "array") {
-        valueInput.placeholder = 'JSON 数组，如 [1, 2] 或 ["a", "b"]';
+        valueInput.placeholder = '如 [1, 2] 或 ["a", "b"]，留空为 NULL';
       } else if (kind === "number") {
-        valueInput.placeholder = "请输入数字";
+        valueInput.placeholder = "数字，留空为 NULL";
       } else {
-        valueInput.placeholder = "请输入值";
+        valueInput.placeholder = "留空为 NULL";
       }
     };
     const initialType = validParamTypes.has(row.dataset.type) ? row.dataset.type : "string";
@@ -426,8 +427,9 @@ function render(payload) {
     document.querySelector("#submit")?.focus();
   }
 
-  form.onsubmit = (event) => {
-    event.preventDefault();
+  // 页面在不允许提交表单的沙盒里（没有 allow-forms），submit 事件不会触发，只能靠点击。
+  submitForm = () => {
+    if (document.querySelector("#submit")?.disabled) return;
     closeActiveDropdown(false);
     error.hidden = true;
     setSubmitting(true);
@@ -438,7 +440,21 @@ function render(payload) {
         value: control.valueInput.value,
       };
     }
-    send({ op: "submit", config: configDropdown.value, params: values });
+    send({
+      op: "submit",
+      path: payload.path,
+      statementId: payload.statementId,
+      config: configDropdown.value,
+      params: values,
+    });
+  };
+  document.querySelector("#submit").onclick = () => submitForm();
+  // 单行输入框里按回车也会触发表单提交，同样被沙盒拦下。
+  form.onkeydown = (event) => {
+    if (event.key !== "Enter" || event.ctrlKey || event.metaKey) return;
+    if (!event.target.classList?.contains("param-value")) return;
+    event.preventDefault();
+    submitForm();
   };
 }
 
@@ -468,10 +484,9 @@ window.addEventListener("keydown", (event) => {
     }
   }
   if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
-    const form = document.querySelector("#form");
-    if (form) {
+    if (submitForm) {
       event.preventDefault();
-      form.requestSubmit();
+      submitForm();
     }
   }
 });

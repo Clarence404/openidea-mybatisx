@@ -19,6 +19,8 @@ struct SqlConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SqlParamType {
     String,
+    Number,
+    Boolean,
     Array,
 }
 
@@ -26,6 +28,8 @@ impl SqlParamType {
     fn as_str(self) -> &'static str {
         match self {
             Self::String => "string",
+            Self::Number => "number",
+            Self::Boolean => "boolean",
             Self::Array => "array",
         }
     }
@@ -39,6 +43,7 @@ struct SqlParamSpec {
 
 /// 等待表单提交的 SQL 运行请求。
 pub struct PendingSqlRun {
+    path: String,
     source: String,
     mapper: MapperXml,
     statement: XmlNode,
@@ -47,6 +52,14 @@ pub struct PendingSqlRun {
 }
 
 impl PendingSqlRun {
+    #[cfg(test)]
+    fn types(&self) -> Vec<(&str, &str)> {
+        self.params
+            .iter()
+            .map(|p| (p.name.as_str(), p.default_type.as_str()))
+            .collect()
+    }
+
     pub fn has_parameters(&self) -> bool {
         !self.params.is_empty()
     }
@@ -68,20 +81,151 @@ pub fn start_at_caret(ctx: &Invocation, argument: Option<&str>) -> Result<Pendin
     let doc = editor.document()?;
     let mapper = parse_mapper(&doc.text).ok_or_else(|| Error::Invalid("不是 Mapper XML".into()))?;
     let statement = select_statement(&doc.text, &mapper, editor.selections()?, argument)?;
-    ensure_safe_statement(&doc.text, &mapper, statement)?;
+    let id = statement
+        .attr_value("id")
+        .ok_or_else(|| Error::Invalid("语句缺少 id".into()))?;
+    prepare(ctx, &editor.path(), id)
+}
+
+/// 按文件和语句 id 准备运行请求。插件闲置几分钟就会被回收，内存里的请求随之丢失，
+/// 所以弹窗提交时带上这两个值重新准备，也能用上期间对 XML 的修改。
+pub fn prepare(ctx: &Invocation, path: &str, id: &str) -> Result<PendingSqlRun, Error> {
     let project = ctx
         .project()
         .ok_or_else(|| Error::Invalid("没有打开的项目".into()))?;
-
-    let params = collect_statement_params(&doc.text, &mapper, statement);
+    let source = project.read_file(path)?;
+    let mapper = parse_mapper(&source).ok_or_else(|| Error::Invalid("不是 Mapper XML".into()))?;
+    let statement = mapper
+        .statement(id)
+        .cloned()
+        .ok_or_else(|| Error::Invalid(format!("找不到 SQL 语句：{id}")))?;
+    ensure_safe_statement(&source, &mapper, &statement)?;
+    let mut params = collect_statement_params(&source, &mapper, &statement);
+    apply_java_types(&project, &source, &mapper, &statement, &mut params);
     let configs = discover_configs(&project)?;
     ensure_configs(&configs)?;
     Ok(PendingSqlRun {
-        source: doc.text.clone(),
-        mapper: mapper.clone(),
-        statement: statement.clone(),
+        path: path.to_owned(),
+        source,
+        mapper,
+        statement,
         configs,
         params,
+    })
+}
+
+/// 动态 SQL 页的初始参数：语句用到的每个参数给一个示例值，对象参数按字段展开。
+pub fn sample_params(ctx: &Invocation, path: &str, id: &str) -> Result<Value, Error> {
+    let project = ctx
+        .project()
+        .ok_or_else(|| Error::Invalid("没有打开的项目".into()))?;
+    let source = project.read_file(path)?;
+    let mapper = parse_mapper(&source).ok_or_else(|| Error::Invalid("不是 Mapper XML".into()))?;
+    let statement = mapper
+        .statement(id)
+        .cloned()
+        .ok_or_else(|| Error::Invalid(format!("找不到 SQL 语句：{id}")))?;
+    let mut params = collect_statement_params(&source, &mapper, &statement);
+    apply_java_types(&project, &source, &mapper, &statement, &mut params);
+    let names: Vec<_> = params.iter().map(|p| p.name.clone()).collect();
+    let mut root = Map::new();
+    for spec in &params {
+        // `req != null` 和 `req.name` 同时出现时，`req` 是对象，由它的字段带出来。
+        let prefix = format!("{}.", spec.name);
+        if names.iter().any(|name| name.starts_with(&prefix)) {
+            continue;
+        }
+        let value = match spec.default_type {
+            SqlParamType::String => json!(""),
+            SqlParamType::Number => json!(0),
+            SqlParamType::Boolean => json!(false),
+            SqlParamType::Array => json!([sample_item(&source, &statement, &spec.name)]),
+        };
+        insert_parameter(&mut root, &spec.name, value)?;
+    }
+    Ok(Value::Object(root))
+}
+
+/// `<foreach>` 的一个元素：用到 `item.xxx` 时是对象，否则是一个值。
+fn sample_item(source: &str, node: &XmlNode, collection: &str) -> Value {
+    fn find<'a>(node: &'a XmlNode, collection: &str) -> Option<&'a XmlNode> {
+        if node.tag == "foreach" && node.attr_value("collection").map(str::trim) == Some(collection)
+        {
+            return Some(node);
+        }
+        node.children.iter().find_map(|n| find(n, collection))
+    }
+    let Some(foreach) = find(node, collection) else {
+        return json!(0);
+    };
+    let prefix = format!("{}.", foreach.attr_value("item").unwrap_or("item").trim());
+    let mut fields = Map::new();
+    for reference in param_refs(&source[foreach.start..foreach.end]) {
+        if let Some(field) = reference.expr.trim().strip_prefix(&prefix) {
+            let _ = insert_parameter(&mut fields, field, json!(""));
+        }
+    }
+    if fields.is_empty() {
+        json!(0)
+    } else {
+        Value::Object(fields)
+    }
+}
+
+/// 按 Mapper 方法的参数类型预选：`Integer` 选数字、`Boolean` 选布尔、集合选数组。
+fn apply_java_types(
+    project: &openidea_plugin::Project,
+    source: &str,
+    mapper: &MapperXml,
+    statement: &XmlNode,
+    params: &mut [SqlParamSpec],
+) {
+    let method = mapper
+        .namespace
+        .as_deref()
+        .and_then(|ns| crate::project::find_java_by_namespace(project, ns))
+        .and_then(|(_, text)| crate::java::parse_java(&text))
+        .and_then(|java| {
+            let id = statement.attr_value("id")?;
+            java.methods.into_iter().find(|m| m.name == id)
+        });
+    let Some(method) = method else {
+        return;
+    };
+    let body = &source[statement.start..statement.end];
+    let names = crate::features::statement_names(project, &method, body);
+    for spec in params {
+        let known = names.iter().find(|(name, _)| *name == spec.name);
+        let ty = match (known, method.params.as_slice()) {
+            (Some((_, ty)), _) => ty.as_str(),
+            // 唯一的简单参数，SQL 里用什么名字都行。
+            (None, [param]) if crate::project::is_scalar(crate::project::base_type(&param.ty)) => {
+                param.ty.as_str()
+            }
+            _ => continue,
+        };
+        if let Some(kind) = param_type_of(ty) {
+            spec.default_type = kind;
+        }
+    }
+}
+
+fn param_type_of(ty: &str) -> Option<SqlParamType> {
+    let ty = ty.trim();
+    if ty.ends_with("[]") {
+        return Some(SqlParamType::Array);
+    }
+    let simple = ty.split('<').next()?.trim().rsplit('.').next()?;
+    Some(match simple {
+        "int" | "long" | "short" | "byte" | "double" | "float" | "Integer" | "Long" | "Short"
+        | "Byte" | "Double" | "Float" | "BigDecimal" | "BigInteger" | "Number" => {
+            SqlParamType::Number
+        }
+        "boolean" | "Boolean" => SqlParamType::Boolean,
+        "List" | "Collection" | "Set" => SqlParamType::Array,
+        "String" | "char" | "Character" | "Date" | "LocalDate" | "LocalDateTime" | "LocalTime"
+        | "Timestamp" => SqlParamType::String,
+        _ => return None,
     })
 }
 
@@ -89,6 +233,7 @@ pub fn start_at_caret(ctx: &Invocation, argument: Option<&str>) -> Result<Pendin
 pub fn dialog_payload(pending: &PendingSqlRun) -> Value {
     json!({
         "op": "init",
+        "path": pending.path,
         "statementId": pending.statement.attr_value("id").unwrap_or("SQL"),
         "statementTag": pending.statement.tag.to_ascii_lowercase(),
         "sqlPreview": statement_sql_preview(&pending.source, &pending.statement),
@@ -780,6 +925,8 @@ fn form_parameters(params: &[SqlParamSpec], fields: &Value) -> Result<Value, Err
             .and_then(Value::as_str)
             .unwrap_or(spec.default_type.as_str());
         let raw = field.get("value").and_then(Value::as_str).unwrap_or("");
+        // 留空就是没传：空字符串会让 `<if test="name != null">` 误成立。
+        let kind = if raw.trim().is_empty() { "null" } else { kind };
         let value = match kind {
             "number" => {
                 let parsed: Value = serde_json::from_str(raw)
@@ -1211,7 +1358,7 @@ fn ensure_configs(configs: &[SqlConfig]) -> Result<(), Error> {
     Ok(())
 }
 
-const SOURCE_NAME_PREFIX: &str = "MyBatisX-R / ";
+const SOURCE_NAME_PREFIX: &str = "MyBatisX / ";
 const PRODUCTION_PROFILES: &[&str] = &["prod", "production", "prd", "release", "uat"];
 const IGNORED_DIRS: &[&str] = &[
     "target",
@@ -2567,6 +2714,78 @@ fn connect_config(project: &openidea_plugin::Project, config: &SqlConfig) -> Res
     Err(last_error.unwrap_or_else(|| Error::Invalid("数据库连接失败".into())))
 }
 
+/// 面板里点「执行」：只放行单条查询，写语句请用户到查询控制台自己执行。
+///
+/// 日志里的 SQL 可能是 UPDATE / DELETE，误点一下就会改数据。
+pub fn execute_query(
+    ctx: &Invocation,
+    source_id: &str,
+    sql: &str,
+    max_rows: u32,
+) -> Result<openidea_plugin::DatabaseQueryResult, Error> {
+    let project = ctx
+        .project()
+        .ok_or_else(|| Error::Invalid("没有打开的项目".into()))?;
+    let choice = find_source(&project, source_id)?;
+    ensure_readonly_query(sql, SqlDialect::from_driver(&choice.source.driver))?;
+    let source_id = ensure_connected(ctx, &choice)?;
+    project.database_execute_query(&source_id, sql, Some(max_rows))
+}
+
+/// 在查询控制台打开 SQL，不执行。
+pub fn open_console(ctx: &Invocation, source_id: &str, sql: Option<&str>) -> Result<(), Error> {
+    let project = ctx
+        .project()
+        .ok_or_else(|| Error::Invalid("没有打开的项目".into()))?;
+    let choice = find_source(&project, source_id)?;
+    let source_id = ensure_connected(ctx, &choice)?;
+    project.database_open_console(&source_id, sql, None)
+}
+
+fn find_source(
+    project: &openidea_plugin::Project,
+    source_id: &str,
+) -> Result<crate::project::SourceChoice, Error> {
+    crate::project::data_source_choices(project)
+        .into_iter()
+        .find(|choice| choice.source.source_id == source_id)
+        .ok_or_else(|| Error::Invalid("请选择数据源".into()))
+}
+
+/// 没连接时，插件自己建的数据源直接连上；别的只能由用户连接。
+fn ensure_connected(
+    ctx: &Invocation,
+    choice: &crate::project::SourceChoice,
+) -> Result<String, Error> {
+    if choice.connected {
+        Ok(choice.source.source_id.clone())
+    } else if choice.source.name.starts_with(SOURCE_NAME_PREFIX) {
+        connect_by_name(ctx, &choice.source.name)
+    } else {
+        Err(Error::Invalid(format!(
+            "数据源「{}」还没连接，请先在 Database 工具窗口连接",
+            choice.source.name
+        )))
+    }
+}
+
+/// 连接插件自己建的数据源，返回宿主的连接 id。
+///
+/// 宿主只让插件连接它自己建的数据源；按名称找回对应的配置，和运行 SQL 用同一条路径（生产配置已排除）。
+pub fn connect_by_name(ctx: &Invocation, name: &str) -> Result<String, Error> {
+    let project = ctx
+        .project()
+        .ok_or_else(|| Error::Invalid("没有打开的项目".into()))?;
+    let configs = discover_configs(&project)?;
+    let mut matches = configs.iter().filter(|c| c.source.name == name);
+    match (matches.next(), matches.next()) {
+        (Some(config), None) => connect_config(&project, config),
+        _ => Err(Error::Invalid(format!(
+            "找不到数据源「{name}」对应的配置文件，请在 Database 工具窗口里连接它"
+        ))),
+    }
+}
+
 /// 同步插件数据源；宿主数据源文件只由宿主维护，插件不直接改写。
 fn upsert_config_source(
     project: &openidea_plugin::Project,
@@ -2633,6 +2852,40 @@ mod tests {
     };
     use crate::sql_preview::{SqlDialect, render_with_mapper, render_with_mapper_for_dialect};
     use crate::xml::parse_mapper;
+
+    #[test]
+    fn parameter_types_come_from_the_mapper_method() {
+        let mock = MockHost::install();
+        mock.add_file("/project/a/Req.java", "package a;\npublic class Req {\n  private String name;\n  private Integer orgId;\n  private Boolean isPublic;\n  private List<Integer> viewAc;\n}");
+        mock.add_file("/project/a/BoardMapper.java", "package a;\npublic interface BoardMapper {\n  List<B> page(@Param(\"req\") Req req, @Param(\"userId\") Long userId);\n  B one(Long key);\n}");
+        mock.add_file(
+            "/project/src/main/resources/application-dev.yml",
+            "spring:\n  datasource:\n    url: jdbc:mysql://127.0.0.1:3306/app\n",
+        );
+        mock.add_file("/project/B.xml", "<mapper namespace=\"a.BoardMapper\">\n<select id=\"page\">select 1 where u = #{userId}\n<if test=\"req.name != null\">and n = #{req.name}</if>\n<if test=\"req.isPublic != null\">and p = #{req.isPublic}</if> and o = #{req.orgId}\n<foreach collection=\"req.viewAc\" item=\"i\">#{i}</foreach></select>\n<select id=\"one\">select 1 where id = #{id}</select></mapper>");
+        let ctx = mock.invocation();
+        let page = super::prepare(&ctx, "/project/B.xml", "page").unwrap();
+        assert_eq!(
+            page.types(),
+            [
+                ("req.isPublic", "boolean"),
+                ("req.name", "string"),
+                ("req.orgId", "number"),
+                ("req.viewAc", "array"),
+                ("userId", "number"),
+            ]
+        );
+        let one = super::prepare(&ctx, "/project/B.xml", "one").unwrap();
+        assert_eq!(one.types(), [("id", "number")]);
+        // 留空一律是 NULL，不管选了什么类型。
+        let blank = |kind: &str| json!({"id": {"type": kind, "value": " "}});
+        for kind in ["string", "number", "array"] {
+            assert_eq!(
+                form_parameters(&one.params, &blank(kind)).unwrap(),
+                json!({"id": null})
+            );
+        }
+    }
 
     #[test]
     fn parses_spring_properties() {
@@ -3190,13 +3443,13 @@ mod tests {
         disambiguate_source_names(&mut configs);
         assert_eq!(
             configs[0].source.name,
-            "MyBatisX-R / module-a/application-dev.yml"
+            "MyBatisX / module-a/application-dev.yml"
         );
         assert_eq!(
             configs[1].source.name,
-            "MyBatisX-R / module-b/application-dev.yml"
+            "MyBatisX / module-b/application-dev.yml"
         );
-        assert_eq!(configs[2].source.name, "MyBatisX-R / application-local.yml");
+        assert_eq!(configs[2].source.name, "MyBatisX / application-local.yml");
     }
 
     #[test]
@@ -3409,7 +3662,7 @@ mod tests {
         assert_eq!(dev.source.database.as_deref(), Some("dev"));
         assert_eq!(dev.source.user.as_deref(), Some("dev"));
         assert_eq!(dev.password.as_deref(), Some("devpass"));
-        assert!(dev.source.name.starts_with("MyBatisX-R / "));
+        assert!(dev.source.name.starts_with("MyBatisX / "));
         assert!(
             configs
                 .iter()
@@ -3423,7 +3676,7 @@ mod tests {
         assert_eq!(local.source.database.as_deref(), Some("product"));
         assert_eq!(
             local.source.name,
-            "MyBatisX-R / product-service/application-local.yml"
+            "MyBatisX / product-service/application-local.yml"
         );
     }
 

@@ -6,16 +6,12 @@ export function renderSqlLog(root, state) {
   const zh = state.isZh;
   const log = state.log;
   const snapshot = state.snapshot;
-  if (!log.dialect) log.dialect = snapshot.defaultDialect || "mysql";
   if (!log.sourceId && snapshot.connectedSources.length) {
     log.sourceId = snapshot.connectedSources[0].sourceId;
   }
   root.innerHTML = `
     <div class="mb-card">
       <div class="mb-row">
-        <select id="sql-dialect" class="mb-select">
-          ${dialectOptions(log.dialect)}
-        </select>
         <input id="sql-ignored" class="mb-input" style="flex:1" value="${escapeHtml(log.ignored)}"
           placeholder="${escapeHtml(text(zh, "忽略表名（逗号分隔，如 sys_log）", "Ignore tables (comma-separated)"))}" />
         <button class="mb-btn primary" data-action="restore">${text(zh, "还原可执行 SQL", "Restore SQL")}</button>
@@ -34,16 +30,12 @@ export function renderSqlLog(root, state) {
 
   const input = root.querySelector("#sql-log-input");
   const ignored = root.querySelector("#sql-ignored");
-  const dialect = root.querySelector("#sql-dialect");
   input.value = log.raw;
   input.oninput = () => {
     log.raw = input.value;
   };
   ignored.oninput = () => {
     log.ignored = ignored.value;
-  };
-  dialect.onchange = () => {
-    log.dialect = dialect.value;
   };
 
   const draw = () => {
@@ -58,7 +50,6 @@ export function renderSqlLog(root, state) {
         if (action === "restore") {
           const response = await bridge.rpc("convertSqlLog", {
             log: input.value,
-            dialect: log.dialect,
             ignoredTables: ignored.value,
           });
           log.entries = response.entries || [];
@@ -69,7 +60,6 @@ export function renderSqlLog(root, state) {
           draw();
         } else if (action === "clipboard") {
           const response = await bridge.rpc("readClipboardLog", {
-            dialect: log.dialect,
             ignoredTables: ignored.value,
           });
           log.raw = response.raw || "";
@@ -122,7 +112,7 @@ export function renderSqlLog(root, state) {
         state.toast(text(zh, "已在查询控制台打开", "Opened in Query Console"));
       } else if (button.dataset.entryAction === "output") {
         await bridge.rpc("sendToOutput", {
-          channel: "MyBatisX-R SQL Log",
+          channel: "MyBatisX SQL Log",
           text: `${entry.executableSql};`,
           clear: false,
         });
@@ -143,22 +133,10 @@ export function renderSqlLog(root, state) {
   draw();
 }
 
-function dialectOptions(current) {
-  return [
-    ["mysql", "MySQL"],
-    ["postgresql", "PostgreSQL"],
-    ["oracle", "Oracle"],
-    ["sqlserver", "SQL Server"],
-  ]
-    .map(([value, label]) => `<option value="${value}" ${value === current ? "selected" : ""}>${label}</option>`)
-    .join("");
-}
-
 function sourceOptions(snapshot, current, zh) {
   if (!snapshot.connectedSources.length) return "";
   return `
     <select id="sql-source" class="mb-select">
-      <option value="">${text(zh, "（默认数据源）", "(Default source)")}</option>
       ${snapshot.connectedSources
         .map(
           (source) =>
@@ -195,7 +173,7 @@ function entriesHtml(log, zh) {
             </div>
             <div class="mb-row">
               <button class="mb-btn" data-entry-action="copy" data-index="${index}">${text(zh, "复制 SQL", "Copy SQL")}</button>
-              <button class="mb-btn primary" data-entry-action="run" data-index="${index}">${text(zh, "执行 SQL", "Run on DB")}</button>
+              <button class="mb-btn primary" data-entry-action="run" data-index="${index}" ${!["insert", "update", "delete"].includes(entry.kind) ? "" : `disabled title="${escapeHtml(text(zh, "写语句请在查询控制台里执行", "Run statements that write from the Console"))}"`}>${text(zh, "执行 SQL", "Run on DB")}</button>
               <button class="mb-btn" data-entry-action="console" data-index="${index}">${text(zh, "查询控制台", "Console")}</button>
               <button class="mb-btn" data-entry-action="output" data-index="${index}">Output</button>
             </div>
@@ -250,7 +228,7 @@ async function copyAll(log, state) {
 async function sendAllToOutput(log, state) {
   if (!log.entries.length) return;
   await bridge.rpc("sendToOutput", {
-    channel: "MyBatisX-R SQL Log",
+    channel: "MyBatisX SQL Log",
     text: log.entries.map((entry, index) => `-- #${index + 1}\n${entry.executableSql};`).join("\n\n"),
     clear: true,
   });

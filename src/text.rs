@@ -4,10 +4,18 @@ use openidea_plugin::{Position, Range};
 
 /// 字节区间转编辑器 Range。
 pub fn range(text: &str, start: usize, end: usize) -> Range {
-    let len = text.len();
-    let start = start.min(len);
-    let end = end.min(len);
-    Range::new(position(text, start), position(text, end))
+    // 算错的偏移可能落在中文字符中间；退到字符边界，宁可偏一点也不能让插件崩溃。
+    let boundary = |mut at: usize| {
+        at = at.min(text.len());
+        while !text.is_char_boundary(at) {
+            at -= 1;
+        }
+        at
+    };
+    Range::new(
+        position(text, boundary(start)),
+        position(text, boundary(end)),
+    )
 }
 
 /// 光标位置转字节偏移。

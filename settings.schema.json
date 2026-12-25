@@ -1,9 +1,15 @@
 {
   "properties": {
+    "moduleDir": {
+      "type": "string",
+      "title": "代码生成到哪个模块",
+      "description": "从数据库生成代码时的模块目录，相对项目根目录，例如 order/order-service。单模块项目留空。",
+      "default": ""
+    },
     "mapperXmlDir": {
       "type": "string",
       "title": "Mapper XML 目录",
-      "description": "生成 Mapper XML 时使用的项目相对目录。留空时与接口同目录，找不到 resources 时使用 src/main/resources/mapper。",
+      "description": "新建 Mapper XML 的目录，相对于接口所在模块。同包其他 Mapper 已有 XML 时，放到它们旁边。",
       "default": "src/main/resources/mapper"
     },
     "basePackage": {

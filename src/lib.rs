@@ -1,16 +1,17 @@
-//! MyBatisX-R for OpenIDEA：Mapper/XML 导航、补全、诊断、代码生成与格式化。
+//! MyBatisX for OpenIDEA：Mapper/XML 导航、补全、诊断、代码生成与格式化。
 mod codegen;
 mod diagnostics;
 mod features;
+mod file_icons;
 mod format;
 mod index;
 mod injection;
 mod java;
 mod language;
-mod naming;
 mod project;
 mod rename;
 mod search;
+mod smartjpa;
 mod sql_log;
 mod sql_preview;
 mod sql_run;
@@ -37,8 +38,16 @@ struct MybatisX {
 
 impl Plugin for MybatisX {
     fn activate(&mut self, _ctx: &openidea_plugin::Context) -> Result<(), Error> {
-        host::log(openidea_plugin::LogLevel::Info, "MyBatisX-R 已激活");
+        host::log(openidea_plugin::LogLevel::Info, "MyBatisX 已激活");
+        let _ = host::schedule(file_icons::TIMER, file_icons::DELAY_MS);
         Ok(())
+    }
+
+    fn handle_events(&mut self, events: &[openidea_plugin::Event], _ctx: &Invocation) {
+        let due = |e: &openidea_plugin::Event| matches!(e, openidea_plugin::Event::Timer(id) if id == file_icons::TIMER);
+        if events.iter().any(due) {
+            file_icons::show_all();
+        }
     }
 
     fn run_command(
@@ -50,13 +59,12 @@ impl Plugin for MybatisX {
         match id {
             "refresh" => {
                 view::refresh_panel(ctx)?;
-                Ok(Some("已刷新 MyBatisX-R".into()))
+                Ok(Some("已刷新 MyBatisX".into()))
             }
             "open-counterpart" => counterpart(ctx).map(Some),
             "generate-mapper-xml" => generate_xml(ctx).map(Some),
             "generate-statement" => codegen::generate_statement_command(ctx).map(Some),
             "generate-param" => codegen::generate_param_command(ctx).map(Some),
-            "generate-crud" => codegen::generate_crud_command(ctx).map(Some),
             "generate-code" => generate_code(ctx, arg).map(Some),
             "format-sql" => format_current(ctx).map(Some),
             "open-source" => open_source(ctx, arg).map(Some),
@@ -66,7 +74,10 @@ impl Plugin for MybatisX {
             "to-lower-camel" => convert_selection_case(ctx, false).map(Some),
             "to-upper-camel" => convert_selection_case(ctx, true).map(Some),
             "run-sql-statement" => {
+                // 要读项目里的各个数据源配置；大项目或磁盘慢时会超过普通命令的 5 秒。
+                let task = host::begin_task("准备运行 SQL", false);
                 let pending = sql_run::start_at_caret(ctx, arg)?;
+                drop(task);
                 let has_parameters = pending.has_parameters();
                 let payload = sql_run::dialog_payload(&pending);
                 self.pending_sql = Some(pending);
@@ -136,12 +147,17 @@ impl MybatisX {
                 }
             }
             "submit" => {
-                let Some(pending) = self.pending_sql.as_ref() else {
-                    return Ok(());
-                };
                 let config = message["config"].as_str().unwrap_or("");
                 let fields = message.get("params").cloned().unwrap_or(Value::Null);
-                match sql_run::execute_pending(ctx, pending, config, &fields) {
+                let path = message["path"].as_str().unwrap_or("");
+                let id = message["statementId"].as_str().unwrap_or("");
+                // 连接和查询可能超过普通调用的 5 秒；任务期间放宽到 60 秒。
+                let task = host::begin_task(&format!("运行 SQL：{id}"), false);
+                task.report(0, None, Some("连接数据库并查询"));
+                let executed = sql_run::prepare(ctx, path, id)
+                    .and_then(|pending| sql_run::execute_pending(ctx, &pending, config, &fields));
+                drop(task);
+                match executed {
                     Ok(execution) => {
                         let result = execution.message.clone();
                         self.pending_sql = None;
@@ -252,12 +268,14 @@ impl openidea_plugin::providers::Providers for MybatisX {
         provider.resolve_code_action(doc, action)
     }
 
-    fn line_markers(
+    fn completion_list(
         &mut self,
         doc: &openidea_plugin::providers::Document,
-    ) -> Vec<openidea_plugin::providers::LineMarker> {
+        at: openidea_plugin::Position,
+        trigger: Option<&str>,
+    ) -> openidea_plugin::providers::CompletionList {
         let mut provider = features::FeatureProvider;
-        provider.line_markers(doc)
+        provider.completion_list(doc, at, trigger)
     }
 }
 
@@ -419,6 +437,35 @@ fn statement_id_at(java: &java::JavaType, xml_text: &str, byte: usize) -> Option
 #[cfg(test)]
 mod counterpart_tests {
     use super::*;
+
+    /// 闲置回收后内存里没有待运行的请求，提交仍要有结果或明确的错误，不能没反应。
+    #[test]
+    fn a_submit_after_the_plugin_was_reclaimed_still_answers() {
+        use openidea_plugin::mock::MockHost;
+        use openidea_plugin::views::{ViewEvent, Views};
+        let mock = MockHost::install();
+        mock.add_file(
+            "/project/M.xml",
+            "<mapper namespace=\"a.M\"><select id=\"q\">select 1</select></mapper>",
+        );
+        let submit = |id: &str| {
+            let message = json!({"op": "submit", "path": "/project/M.xml", "statementId": id, "config": "", "params": {}});
+            let event = ViewEvent::Message(message.to_string());
+            MybatisX::default()
+                .handle("sql-params", event, &mock.invocation())
+                .unwrap();
+            let messages = mock.view_messages();
+            let last: Value = serde_json::from_str(&messages.last().unwrap().1).unwrap();
+            (
+                last["op"].clone(),
+                last["message"].as_str().unwrap().to_owned(),
+            )
+        };
+        let (op, message) = submit("nope");
+        assert_eq!(op, "error");
+        assert!(message.contains("找不到 SQL 语句：nope"));
+        assert!(submit("q").1.contains("数据源配置"));
+    }
 
     #[test]
     fn mapper_method_targets_matching_xml_id() {
@@ -593,7 +640,7 @@ fn generate_code(ctx: &Invocation, arg: Option<&str>) -> Result<String, Error> {
     let files = codegen::generate_from_table(&project, &table, &schema_info.columns, &settings)?;
     host::notify(
         NotificationLevel::Info,
-        "MyBatisX-R 代码生成",
+        "MyBatisX 代码生成",
         &format!("已生成 {} 个文件", files.len()),
     );
     Ok(files.join("\n"))
@@ -651,6 +698,7 @@ fn choose_source(project: &Project) -> Result<(String, String), Error> {
 register_plugin!(
     MybatisX,
     providers,
+    completion_list,
     views,
     indexing,
     diagnostics,

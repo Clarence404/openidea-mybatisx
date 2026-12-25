@@ -1,4 +1,4 @@
-//! MyBatisX-R Web 面板：JSON 快照和 RPC 桥接，页面资源位于 `web/`。
+//! MyBatisX Web 面板：JSON 快照和 RPC 桥接，页面资源位于 `web/`。
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::collections::{HashMap, HashSet};
@@ -26,7 +26,7 @@ impl Views for PanelView {
         _viewport: Option<Viewport>,
         _ctx: &Invocation,
     ) -> Result<View, Error> {
-        Ok(View::message("MyBatisX-R"))
+        Ok(View::message("MyBatisX"))
     }
 
     fn handle(&mut self, view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
@@ -41,6 +41,7 @@ impl Views for PanelView {
         };
         match message["op"].as_str().unwrap_or("") {
             "ready" => {
+                let _task = host::begin_task("MyBatisX: 读取 Mapper", false);
                 let payload = json!({
                     "op": "init",
                     "locale": host::locale(),
@@ -52,6 +53,24 @@ impl Views for PanelView {
                 let id = message["id"].as_u64().unwrap_or(0);
                 let method = message["method"].as_str().unwrap_or("");
                 let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
+                // 要扫描项目、连数据库的请求可能超过普通调用的 5 秒；任务期间放宽到 60 秒。
+                let slow = matches!(
+                    method,
+                    "getSnapshot"
+                        | "refreshIndex"
+                        | "wrapperChains"
+                        | "renderWrapper"
+                        | "executeSql"
+                        | "openInDbConsole"
+                        | "dynamicParams"
+                        | "codegenConnect"
+                        | "codegenSchemas"
+                        | "codegenTables"
+                        | "codegenTable"
+                        | "previewCode"
+                        | "generateCode"
+                );
+                let _task = slow.then(|| host::begin_task(&format!("MyBatisX: {method}"), false));
                 let reply = match handle_rpc(method, &params, ctx) {
                     Ok(data) => json!({"op": "rpc-result", "id": id, "ok": true, "data": data}),
                     Err(error) => {
@@ -118,9 +137,6 @@ fn handle_rpc(method: &str, params: &Value, ctx: &Invocation) -> Result<Value, E
             Ok(json!({"copied": true}))
         }
         "executeSql" => {
-            let project = ctx
-                .project()
-                .ok_or_else(|| Error::Invalid("没有打开的项目".into()))?;
             let source_id = params["sourceId"]
                 .as_str()
                 .filter(|value| !value.is_empty())
@@ -130,19 +146,15 @@ fn handle_rpc(method: &str, params: &Value, ctx: &Invocation) -> Result<Value, E
                 .filter(|value| !value.trim().is_empty())
                 .ok_or_else(|| Error::Invalid("SQL 为空".into()))?;
             let max_rows = params["maxRows"].as_u64().unwrap_or(100).min(1000) as u32;
-            let result = project.database_execute_query(source_id, sql, Some(max_rows))?;
+            let result = crate::sql_run::execute_query(ctx, source_id, sql, max_rows)?;
             serde_json::to_value(result).map_err(|error| Error::Invalid(error.to_string()))
         }
         "openInDbConsole" => {
-            let project = ctx
-                .project()
-                .ok_or_else(|| Error::Invalid("没有打开的项目".into()))?;
             let source_id = params["sourceId"]
                 .as_str()
                 .filter(|value| !value.is_empty())
                 .ok_or_else(|| Error::Invalid("请选择数据源".into()))?;
-            let sql = params["sql"].as_str();
-            project.database_open_console(source_id, sql, None)?;
+            crate::sql_run::open_console(ctx, source_id, params["sql"].as_str())?;
             Ok(json!({"opened": true}))
         }
         "sendToOutput" => {
@@ -162,12 +174,22 @@ fn handle_rpc(method: &str, params: &Value, ctx: &Invocation) -> Result<Value, E
             Ok(json!({"result": value}))
         }
         "codegenOptions" => codegen_options(ctx),
+        "codegenConnect" => {
+            let name = params["name"].as_str().unwrap_or("");
+            let source_id = crate::sql_run::connect_by_name(ctx, name)?;
+            Ok(json!({"sourceId": source_id}))
+        }
         "codegenSchemas" => codegen_schemas(params, ctx),
         "codegenTables" => codegen_tables(params, ctx),
         "codegenTable" => codegen_table(params, ctx),
         "previewCode" => codegen_preview(params, ctx, false),
         "generateCode" => codegen_preview(params, ctx, true),
         "renderDynamicSql" => render_dynamic_sql(params, ctx),
+        "dynamicParams" => {
+            let path = params["path"].as_str().unwrap_or("");
+            let id = params["id"].as_str().unwrap_or("");
+            Ok(json!({"params": crate::sql_run::sample_params(ctx, path, id)?}))
+        }
         "wrapperChains" => analyze_wrappers(params, ctx),
         "renderWrapper" => render_wrapper(params, ctx),
         "templates" => Ok(json!({"templates": templates::all()})),
@@ -207,7 +229,17 @@ fn codegen_options(ctx: &Invocation) -> Result<Value, Error> {
     let project = ctx
         .project()
         .ok_or_else(|| Error::Invalid("没有打开的项目".into()))?;
-    let sources = crate::project::connected_data_sources(&project);
+    let sources: Vec<_> = crate::project::data_source_choices(&project)
+        .into_iter()
+        .map(|choice| {
+            json!({
+                "sourceId": choice.source.source_id,
+                "name": choice.source.name,
+                "driver": choice.source.driver,
+                "connected": choice.connected,
+            })
+        })
+        .collect();
     Ok(json!({
         "settings": GenSettings::load().to_json(),
         "sources": sources,
@@ -297,7 +329,7 @@ fn codegen_preview(params: &Value, ctx: &Invocation, write: bool) -> Result<Valu
     }))
 }
 
-fn render_dynamic_sql(params: &Value, ctx: &Invocation) -> Result<Value, Error> {
+pub(crate) fn render_dynamic_sql(params: &Value, ctx: &Invocation) -> Result<Value, Error> {
     let project = ctx
         .project()
         .ok_or_else(|| Error::Invalid("没有打开的项目".into()))?;
@@ -333,7 +365,7 @@ fn wrapper_sources(params: &Value, ctx: &Invocation) -> Vec<(String, String)> {
     if let Some(editor) = ctx.editor()
         && editor.language() == "java"
         && let Ok(doc) = editor.document()
-        && doc.text.contains("Wrapper")
+        && (doc.text.contains("Wrapper") || doc.text.contains("lambdaQuery"))
     {
         files.push((editor.path(), doc.text));
         return files;
@@ -342,27 +374,25 @@ fn wrapper_sources(params: &Value, ctx: &Invocation) -> Vec<(String, String)> {
         return files;
     };
     // 用宿主文本搜索先筛出含 Wrapper 的文件，避免逐个读取项目里所有 Java。
-    let mut candidates: Vec<String> = Vec::new();
-    for needle in ["LambdaQueryWrapper", "QueryWrapper", "LambdaUpdateWrapper"] {
-        let query = openidea_plugin::TextQuery {
-            pattern: needle.into(),
-            regex: false,
-            case_sensitive: true,
-            whole_word: false,
-            include: vec!["*.java".into()],
-            exclude: vec![],
-        };
-        if let Ok(found) = project.search_text(&query, 200) {
-            candidates.extend(found.matches.into_iter().map(|m| m.location.path));
-        }
-    }
+    let query = openidea_plugin::TextQuery {
+        pattern: r"(Query|Update)Wrapper\b|\blambda(Query|Update)\(".into(),
+        regex: true,
+        case_sensitive: true,
+        whole_word: false,
+        include: vec!["*.java".into()],
+        exclude: vec![],
+    };
+    let mut candidates: Vec<String> = project
+        .search_text(&query, 10_000)
+        .map(|found| found.matches)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| m.location.path)
+        .collect();
     candidates.sort();
     candidates.dedup();
-    for path in candidates.into_iter().take(80) {
-        let Ok(text) = project.read_file(&path) else {
-            continue;
-        };
-        if text.contains("QueryWrapper") || text.contains("UpdateWrapper") {
+    for path in candidates.into_iter().take(1_000) {
+        if let Ok(text) = project.read_file(&path) {
             files.push((path, text));
         }
     }
@@ -383,36 +413,14 @@ fn wrapper_entities(
     map
 }
 
-fn entities_json(entities: &HashMap<String, crate::wrapper::EntityInfo>) -> Value {
-    let mut out = serde_json::Map::new();
-    for (name, info) in entities {
-        out.insert(
-            name.clone(),
-            json!({
-                "table": info.table,
-                "columns": info.columns.iter().map(|(property, column)| json!({
-                    "property": property, "column": column,
-                })).collect::<Vec<_>>(),
-            }),
-        );
-    }
-    Value::Object(out)
-}
-
-fn analyze_wrappers(params: &Value, ctx: &Invocation) -> Result<Value, Error> {
+pub(crate) fn analyze_wrappers(params: &Value, ctx: &Invocation) -> Result<Value, Error> {
     let sources = wrapper_sources(params, ctx);
     let mut chains = Vec::new();
     for (path, text) in &sources {
         chains.extend(crate::wrapper::analyze(text, path));
     }
-    let names: BTreeSet<String> = chains.iter().map(|chain| chain.entity.clone()).collect();
-    let entities = ctx
-        .project()
-        .map(|project| wrapper_entities(&project, &names))
-        .unwrap_or_default();
     Ok(json!({
         "chains": chains.iter().map(crate::wrapper::Chain::to_json).collect::<Vec<_>>(),
-        "entities": entities_json(&entities),
         "files": sources.iter().map(|(path, _)| path).collect::<Vec<_>>(),
     }))
 }
@@ -505,7 +513,7 @@ fn sql_kind(sql: &str) -> &'static str {
 /// 面板快照缓存：按项目 generation 复用结果，避免每次打开面板都重扫全部 Mapper。
 ///
 /// `refresh` 为真时忽略缓存重新扫描（用户点了「刷新索引」）。
-fn build_snapshot(ctx: &Invocation, refresh: bool) -> Value {
+pub(crate) fn build_snapshot(ctx: &Invocation, refresh: bool) -> Value {
     let Some(project) = ctx.project() else {
         return empty_snapshot();
     };
@@ -675,13 +683,16 @@ fn build_snapshot(ctx: &Invocation, refresh: bool) -> Value {
                     // MB105/MB106：`${}` 注入风险与缺少 WHERE 的写语句。
                     for statement in &xml.statements {
                         let body = node_body(&mapper.xml_text, statement);
+                        // 正文从开始标签之后算起，偏移要加在正文起点上。
+                        let body_at = opening_tag_end(&mapper.xml_text, statement.start)
+                            .unwrap_or(statement.start);
                         for r in crate::xml::param_refs(body) {
                             if r.kind == '$' {
                                 issues.push(issue_json(
                                     path,
                                     &mapper.xml_text,
-                                    statement.start + r.start,
-                                    statement.start + r.end,
+                                    body_at + r.start,
+                                    body_at + r.end,
                                     "warning",
                                     "MB105",
                                     "不建议使用 ${} 文本拼接，存在 SQL 注入风险",
@@ -708,7 +719,10 @@ fn build_snapshot(ctx: &Invocation, refresh: bool) -> Value {
         }
     }
 
-    let sources = crate::project::connected_data_sources(&project);
+    let sources: Vec<_> = crate::project::data_source_choices(&project)
+        .into_iter()
+        .map(|choice| choice.source)
+        .collect();
     let default_dialect = sources
         .first()
         .map(|source| dialect_of(&source.driver))
@@ -908,11 +922,6 @@ public class UserQueryService {
         assert_eq!(chain["entity"], "UserAccount");
         assert_eq!(chain["kind"], "select");
         assert_eq!(chain["toggles"].as_array().unwrap().len(), 2);
-        assert_eq!(
-            analysis["entities"]["UserAccount"]["columns"][1]["column"],
-            "user_id"
-        );
-
         let rendered = rpc(
             &mock,
             2,
@@ -975,8 +984,115 @@ public class UserQueryService {
     }
 
     #[test]
+    fn codegen_lists_connected_sources_first_and_marks_the_rest() {
+        let mock = MockHost::install();
+        let root = mock.invocation().project().unwrap().root().unwrap();
+        mock.add_file(
+            ".openidea/data-sources.toml",
+            "[[data-source]]\nid = \"a\"\nname = \"MyBatisX / a\"\ndriver = \"postgres\"\n[[data-source]]\nid = \"b\"\nname = \"b\"\ndriver = \"mysql\"\n",
+        );
+        mock.set_connected_data_sources(
+            &root,
+            vec![openidea_plugin::ConnectedDataSource {
+                source_id: "b".into(),
+                name: "b".into(),
+                driver: "mysql".into(),
+                database: None,
+            }],
+        );
+        let options = codegen_options(&mock.invocation()).unwrap();
+        let seen: Vec<_> = options["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                (
+                    s["sourceId"].as_str().unwrap(),
+                    s["connected"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(seen, [("b", true), ("a", false)]);
+    }
+
+    #[test]
+    fn running_sql_from_the_panel_refuses_writes() {
+        let mock = MockHost::install();
+        let root = mock.invocation().project().unwrap().root().unwrap();
+        mock.set_connected_data_sources(
+            &root,
+            vec![openidea_plugin::ConnectedDataSource {
+                source_id: "b".into(),
+                name: "b".into(),
+                driver: "postgres".into(),
+                database: None,
+            }],
+        );
+        mock.set_database_query_result(&root, "b", "select 1", Default::default());
+        let run = |sql: &str| {
+            let params = json!({"sourceId": "b", "sql": sql});
+            handle_rpc("executeSql", &params, &mock.invocation())
+        };
+        for sql in [
+            "delete from t where id = 1",
+            "UPDATE t SET a = 1",
+            "select 1; delete from t",
+            "with x as (delete from t returning *) select * from x",
+        ] {
+            let error = run(sql).unwrap_err().to_string();
+            assert!(!error.contains("denied"), "{sql}: {error}");
+        }
+        assert!(run("select 1").is_ok());
+    }
+
+    #[test]
+    fn issue_ranges_are_exact_next_to_chinese_text() {
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/issues"));
+        mock.add_file(
+            "/issues/a/UserMapper.java",
+            "package a;\npublic interface UserMapper { void find(); }",
+        );
+        let xml = "<mapper namespace=\"a.UserMapper\">\n<select id=\"find\">\n select 1 -- 之后按后台排序\n order by ${sort} -- 排序后\n</select></mapper>";
+        mock.add_file("/issues/r/User.xml", xml);
+        mock.on_search(|_, _| {
+            Ok(openidea_plugin::TextSearch {
+                matches: vec![openidea_plugin::TextMatch {
+                    location: openidea_plugin::Location {
+                        path: "/issues/r/User.xml".into(),
+                        range: Default::default(),
+                    },
+                    line: r#"<mapper namespace="a.UserMapper">"#.into(),
+                }],
+                limit_hit: false,
+            })
+        });
+        let snapshot = build_snapshot(&mock.invocation(), true);
+        let issue = snapshot["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["code"] == "MB105")
+            .unwrap();
+        assert_eq!(issue["range"]["start"], json!({"line": 3, "character": 10}));
+        assert_eq!(issue["range"]["end"], json!({"line": 3, "character": 17}));
+    }
+
+    #[test]
     fn snapshot_lists_mapper_statements_and_is_stable() {
         let mock = MockHost::install();
+        mock.on_search(|_, _| {
+            Ok(openidea_plugin::TextSearch {
+                matches: vec![openidea_plugin::TextMatch {
+                    location: openidea_plugin::Location {
+                        path: "src/main/resources/mapper/UserMapper.xml".into(),
+                        range: Default::default(),
+                    },
+                    line: r#"<mapper namespace="example.UserMapper">"#.into(),
+                }],
+                limit_hit: false,
+            })
+        });
         mock.add_file(
             "src/main/java/example/UserMapper.java",
             "package example; @Mapper interface UserMapper { void find(); }",

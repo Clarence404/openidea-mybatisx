@@ -5,6 +5,14 @@ function send(message) {
   host?.postMessage?.(JSON.stringify(message));
 }
 
+// 语句开头的空白已去掉，其余各行还带着 XML 里的缩进，显示前对齐。
+function dedent(sql) {
+  const [first, ...rest] = sql.split("\n");
+  const indents = rest.filter((line) => line.trim()).map((line) => line.search(/\S/));
+  const cut = indents.length ? Math.min(...indents) : 0;
+  return [first, ...rest.map((line) => line.slice(cut))].join("\n");
+}
+
 function escapeHtml(value) {
   return String(value ?? "")
     .replaceAll("&", "&amp;")
@@ -52,7 +60,7 @@ function render(payload) {
       </header>
       <details class="sql">
         <summary>查看执行 SQL</summary>
-        <pre>${escapeHtml(payload.sql || "")}</pre>
+        <pre>${escapeHtml(dedent(payload.sql || ""))}</pre>
       </details>
       ${payload.hasMore ? '<div class="notice">结果超过 100 行，当前仅显示前 100 行。</div>' : ""}
       ${columns.length ? `

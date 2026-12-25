@@ -1,5 +1,5 @@
 //! 项目级 MyBatis 关联：Mapper 接口与 XML 的互相查找、实体属性解析。
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, OnceLock};
 
 use openidea_plugin::{ConnectedDataSource, Location, Project, TextQuery};
@@ -30,20 +30,47 @@ impl MapperFile {
     }
 }
 
-/// 当前工程可用的数据源。
+/// 工程里的一个数据源，以及它此刻是否连着。
+#[derive(Clone, Debug)]
+pub struct SourceChoice {
+    pub source: ConnectedDataSource,
+    pub connected: bool,
+}
+
+/// 工程的数据源：已连接的在前，再加上 `.openidea` 里配置了但还没连接的。
 ///
-/// OpenIDEA 某些版本已经建立数据库连接，但插件 API 的
-/// `connected_data_sources` 仍返回空列表。此时回退读取 `.openidea` 中的
-/// 非敏感配置，至少让代码生成能够发起连接并读取表结构；密码不在该文件里。
-pub fn connected_data_sources(project: &Project) -> Vec<ConnectedDataSource> {
-    let sources = project.connected_data_sources().unwrap_or_default();
-    if !sources.is_empty() {
-        return sources;
+/// 配置文件不含密码。没连接的读不了表结构，由页面提示用户连接，这里不自动连。
+pub fn data_source_choices(project: &Project) -> Vec<SourceChoice> {
+    let mut out: Vec<_> = project
+        .connected_data_sources()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|source| SourceChoice {
+            source,
+            connected: true,
+        })
+        .collect();
+    let text = project
+        .read_file(".openidea/data-sources.toml")
+        .unwrap_or_default();
+    for source in parse_data_sources(&text) {
+        if !out.iter().any(|c| c.source.source_id == source.source_id) {
+            out.push(SourceChoice {
+                source,
+                connected: false,
+            });
+        }
     }
-    let Ok(text) = project.read_file(".openidea/data-sources.toml") else {
-        return Vec::new();
-    };
-    parse_data_sources(&text)
+    out
+}
+
+/// 已经连接、可以直接读表结构的数据源。
+pub fn connected_data_sources(project: &Project) -> Vec<ConnectedDataSource> {
+    data_source_choices(project)
+        .into_iter()
+        .filter(|choice| choice.connected)
+        .map(|choice| choice.source)
+        .collect()
 }
 
 fn parse_data_sources(text: &str) -> Vec<ConnectedDataSource> {
@@ -100,25 +127,70 @@ fn toml_string(value: &str) -> String {
 }
 
 /// 读取一个 Mapper 接口及其 XML。
-pub fn load_mapper(project: &Project, java_path: &str) -> Option<MapperFile> {
+pub fn load_mapper(project: &Project, java_path: &str, all: &MapperXmls) -> Option<MapperFile> {
     let java_text = project.read_file(java_path).ok()?;
     let java = parse_java(&java_text)?;
     if !java.is_mapper() {
         return None;
     }
-    let (xml_path, xml) = find_xml(project, &java);
-    let xml_text = xml_path
-        .as_ref()
+    let linked = all.by_namespace.get(&java.fqn);
+    // namespace 写错时按同名文件找，供检查提示；此时不算关联上。
+    let path = linked.or_else(|| {
+        let suffix = format!("/{}.xml", java.name);
+        all.by_namespace.values().find(|p| p.ends_with(&suffix))
+    });
+    let xml_text = path
         .and_then(|p| project.read_file(p).ok())
         .unwrap_or_default();
+    let xml = parse_mapper(&xml_text);
     Some(MapperFile {
         java_path: java_path.to_owned(),
         java_text,
         java,
-        xml_path,
+        xml_path: linked.filter(|_| xml.is_some()).cloned(),
         xml,
         xml_text,
     })
+}
+
+/// 项目里全部 Mapper XML。一次搜索得到：逐个 Mapper 去搜，几百个就会超过 5 秒被宿主中断。
+#[derive(Debug, Default)]
+pub struct MapperXmls {
+    /// namespace → 文件。
+    pub by_namespace: BTreeMap<String, String>,
+}
+
+pub fn mapper_xmls(project: &Project) -> MapperXmls {
+    let query = TextQuery {
+        pattern: r#"namespace\s*=\s*["'][\w.$]+["']"#.into(),
+        regex: true,
+        case_sensitive: true,
+        whole_word: false,
+        include: vec!["*.xml".into()],
+        exclude: vec![],
+    };
+    let mut found: Vec<_> = project
+        .search_text(&query, 10_000)
+        .map(|found| found.matches)
+        .unwrap_or_default();
+    found.sort_by(|a, b| a.location.path.cmp(&b.location.path));
+    let mut out = MapperXmls::default();
+    for hit in found {
+        let path = hit.location.path;
+        // `<cache-ref namespace="…">` 指的是别的 Mapper；构建产物是源文件的副本。
+        if hit.line.contains("cache-ref") || path.contains("/target/") || path.contains("/build/") {
+            continue;
+        }
+        let namespace = hit
+            .line
+            .split("namespace")
+            .nth(1)
+            .and_then(|rest| rest.split(['"', '\'']).nth(1));
+        if let Some(namespace) = namespace {
+            out.by_namespace.entry(namespace.to_owned()).or_insert(path);
+        }
+    }
+    out
 }
 
 /// 按 namespace 找 Mapper 接口。
@@ -262,9 +334,10 @@ pub fn scan_mappers(project: &Project, limit: u32) -> Vec<MapperFile> {
         .find_files("**/*Mapper.java", limit)
         .unwrap_or_default();
     paths.sort();
+    let all = mapper_xmls(project);
     let mut out = Vec::new();
     for path in paths {
-        if let Some(mapper) = load_mapper(project, &path) {
+        if let Some(mapper) = load_mapper(project, &path, &all) {
             out.push(mapper);
         }
     }
@@ -274,9 +347,9 @@ pub fn scan_mappers(project: &Project, limit: u32) -> Vec<MapperFile> {
 /// 项目里的 Java 类名（按文件名的简单类名去重），用于 `resultType` 等补全。
 ///
 /// 结果按项目 generation 缓存：补全在编辑路径上，不能每次都遍历全部 Java 文件。
-pub fn project_class_names(project: &Project) -> Vec<String> {
+pub fn project_class_names(project: &Project) -> Vec<(String, String)> {
     /// 项目根路径 + generation + 类名列表；路径必须参与键，不同项目的 generation 会重复。
-    type ClassNameCache = Mutex<Option<(String, u64, Vec<String>)>>;
+    type ClassNameCache = Mutex<Option<(String, u64, Vec<(String, String)>)>>;
     static CACHE: OnceLock<ClassNameCache> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(None));
     let generation = project.generation().unwrap_or(0);
@@ -289,28 +362,28 @@ pub fn project_class_names(project: &Project) -> Vec<String> {
         return names.clone();
     }
     let mut names = BTreeSet::new();
-    if let Ok(paths) = project.find_files("**/*.java", 400) {
-        for path in paths {
-            let Some(name) = path
-                .rsplit('/')
-                .next()
-                .and_then(|f| f.strip_suffix(".java"))
-            else {
-                continue;
-            };
-            if !name.is_empty() {
-                names.insert(name.to_owned());
-            }
+    for path in project.find_files("**/*.java", 20_000).unwrap_or_default() {
+        let path = path.replace('\\', "/");
+        let Some(file) = path.strip_suffix(".java") else {
+            continue;
+        };
+        if file.contains("/src/test/") {
+            continue;
         }
+        let name = file.rsplit('/').next().unwrap_or(file).to_owned();
+        // 包名直接取自目录，不逐个读文件。
+        let fqn = file
+            .split_once("src/main/java/")
+            .map_or_else(|| name.clone(), |(_, rest)| rest.replace('/', "."));
+        names.insert((name, fqn));
     }
-    let names: Vec<String> = names.into_iter().collect();
+    let names: Vec<_> = names.into_iter().collect();
     if let Ok(mut guard) = cache.lock() {
         *guard = Some((root, generation, names.clone()));
     }
     names
 }
 
-/// 解析 `#{...}` / `${...}` 表达式指向的 Java 字段。
 pub fn resolve_property(
     project: &Project,
     method: &Method,
@@ -417,16 +490,6 @@ pub fn table_of(entity: &JavaType, prefix: &str) -> String {
         }
     }
     name
-}
-
-/// 主键字段：@TableId 优先，其次 id。
-pub fn id_field(entity: &JavaType) -> Option<&crate::java::Field> {
-    entity
-        .fields
-        .iter()
-        .find(|f| f.annotation("TableId").is_some())
-        .or_else(|| entity.fields.iter().find(|f| f.name == "id"))
-        .or_else(|| entity.fields.first())
 }
 
 #[cfg(test)]

@@ -67,43 +67,21 @@ pub fn format_mapper(text: &str) -> Vec<TextEdit> {
     format_mapper_xml(&doc)
 }
 
+/// 只改语句里的 SQL 关键字大小写，换行和缩进保持原样。
 fn format_mapper_xml(doc: &Document) -> Vec<TextEdit> {
     let Some(xml) = parse_mapper(&doc.text) else {
         return Vec::new();
     };
     let mut edits = Vec::new();
     for stmt in &xml.statements {
-        let open_end = match doc.text[stmt.start..stmt.end].find('>') {
-            Some(i) => stmt.start + i + 1,
-            None => continue,
-        };
-        let close = match doc.text[stmt.start..stmt.end].rfind("</") {
-            Some(i) => stmt.start + i,
-            None => continue,
-        };
-        if open_end >= close {
-            continue;
-        }
-        let body = &doc.text[open_end..close];
-        if !body.contains('<') {
-            let formatted = format_sql(body);
-            let formatted = format!("\n        {}\n    ", formatted.trim());
-            if formatted != body {
+        for (start, end) in sql_ranges(&doc.text[stmt.start..stmt.end]) {
+            let (start, end) = (stmt.start + start, stmt.start + end);
+            let source = &doc.text[start..end];
+            let formatted = crate::format::uppercase_sql(source);
+            if formatted != source {
                 edits.push(TextEdit {
-                    range: crate::text::range(&doc.text, open_end, close),
+                    range: crate::text::range(&doc.text, start, end),
                     text: formatted,
-                });
-            }
-            continue;
-        }
-        for (start, end, text_block) in sql_text_blocks(body) {
-            let formatted = format_sql(&text_block);
-            if formatted.trim() != text_block.trim() {
-                let indent = leading_indent(&text_block);
-                let replacement = format!("\n{indent}{}\n{indent}", formatted.trim());
-                edits.push(TextEdit {
-                    range: crate::text::range(&doc.text, open_end + start, open_end + end),
-                    text: replacement,
                 });
             }
         }
@@ -111,46 +89,38 @@ fn format_mapper_xml(doc: &Document) -> Vec<TextEdit> {
     edits
 }
 
-fn leading_indent(text: &str) -> String {
-    text.chars()
-        .take_while(|c| c.is_whitespace() && *c != '\n')
-        .collect()
-}
-
-/// 动态标签之间的纯文本 SQL 片段。
-fn sql_text_blocks(body: &str) -> Vec<(usize, usize, String)> {
+/// 标签之间的 SQL 文本；标签、注释和 CDATA 的边界不算。
+fn sql_ranges(body: &str) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
-    let mut depth = 0i32;
-    let mut start = 0;
-    let mut i = 0;
-    while i < body.len() {
-        // 逐字节扫描时用 ASCII 判断标签起点，避免落在中文字符内部触发 panic。
-        if body.as_bytes()[i] == b'<' {
-            if depth == 0 && start < i {
-                let text = body[start..i].to_owned();
-                if text.trim().len() > 8 {
-                    out.push((start, i, text));
+    let mut at = 0;
+    while at < body.len() {
+        let rest = &body[at..];
+        if let Some(inner) = rest.strip_prefix("<![CDATA[") {
+            let from = at + "<![CDATA[".len();
+            let len = inner.find("]]>").unwrap_or(inner.len());
+            out.push((from, from + len));
+            at = (from + len + 3).min(body.len());
+        } else if rest.starts_with("<!--") {
+            at = rest.find("-->").map_or(body.len(), |i| at + i + 3);
+        } else if rest.starts_with('<') {
+            let mut quote = None;
+            let close = rest.char_indices().find(|&(_, c)| {
+                match (quote, c) {
+                    (Some(q), c) if c == q => quote = None,
+                    (None, '"' | '\'') => quote = Some(c),
+                    (None, '>') => return true,
+                    _ => {}
                 }
-            }
-            if body.as_bytes().get(i + 1) == Some(&b'/') {
-                depth -= 1;
-            } else if !body[i..].starts_with("<!--") && !body[i..].starts_with("<![CDATA[") {
-                depth += 1;
-            }
-            if let Some(end) = body[i..].find('>') {
-                i += end + 1;
-                start = i;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    if depth == 0 && start < body.len() {
-        let text = body[start..].to_owned();
-        if text.trim().len() > 8 {
-            out.push((start, body.len(), text));
+                false
+            });
+            at = close.map_or(body.len(), |(i, _)| at + i + 1);
+        } else {
+            let end = rest.find('<').map_or(body.len(), |i| at + i);
+            out.push((at, end));
+            at = end;
         }
     }
+    out.retain(|&(start, end)| !body[start..end].trim().is_empty());
     out
 }
 
@@ -198,5 +168,20 @@ mod tests {
         let source = "<mapper namespace=\"example.DemoMapper\"><select id=\"find\">select id from demo <!-- 已检查高风险站点 --></select></mapper>";
         let edits = format_mapper(source);
         assert_eq!(edits.len(), 1);
+    }
+
+    #[test]
+    fn mapper_formatting_keeps_layout_tags_and_literals() {
+        let source = "<mapper namespace=\"a.M\">\n    <select id=\"x\">\n        select *\n        from t where a = 'and or' <!-- and -->\n        <if test=\"a > 1 and b\">\n            and b <![CDATA[ < 1 and c ]]>\n        </if>\n    </select>\n</mapper>";
+        let mut out = source.to_owned();
+        for edit in format_mapper(source).iter().rev() {
+            let start = openidea_plugin::text::offset(source, edit.range.start).unwrap();
+            let end = openidea_plugin::text::offset(source, edit.range.end).unwrap();
+            out.replace_range(start..end, &edit.text);
+        }
+        assert_eq!(
+            out,
+            "<mapper namespace=\"a.M\">\n    <select id=\"x\">\n        SELECT *\n        FROM t WHERE a = 'and or' <!-- and -->\n        <if test=\"a > 1 and b\">\n            AND b <![CDATA[ < 1 AND c ]]>\n        </if>\n    </select>\n</mapper>"
+        );
     }
 }

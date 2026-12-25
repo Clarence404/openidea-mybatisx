@@ -3,17 +3,14 @@ use std::collections::BTreeSet;
 
 use openidea_plugin::language_features::{Document as LanguageDocument, GutterAction};
 use openidea_plugin::providers::{
-    CodeAction, CompletionItem, CompletionKind, Document, LineMarker, Providers,
+    CodeAction, CompletionItem, CompletionKind, CompletionList, Document, Providers,
 };
 use openidea_plugin::{
     Diagnostic, Error, Location, NotificationLevel, Position, Range, Severity, TextEdit, host,
 };
 
 use crate::java::{JavaType, Method, parse_java};
-use crate::naming::{parse_method_name, where_clause};
-use crate::project::{
-    base_type, find_java_by_namespace, find_xml, is_scalar, resolve_property, table_of,
-};
+use crate::project::{base_type, find_java_by_namespace, find_xml, is_scalar, resolve_property};
 use crate::text::{byte_at, line_of, range, word_span};
 use crate::xml::{column_to_property, param_refs, parse_mapper, test_identifiers};
 
@@ -46,8 +43,21 @@ impl Providers for FeatureProvider {
         match doc.language.as_str() {
             "xml" => xml_completion(doc, byte),
             "java" => java_completion(doc, byte),
-            "sql" => sql_completion(),
+            "sql" => embedded_completion(doc, at).unwrap_or_else(sql_completion),
             _ => Vec::new(),
+        }
+    }
+
+    /// 方法名提示依赖已经写了什么，Java 里每输入一段都重新问。
+    fn completion_list(
+        &mut self,
+        doc: &Document,
+        at: Position,
+        trigger: Option<&str>,
+    ) -> CompletionList {
+        CompletionList {
+            items: self.completion(doc, at, trigger),
+            incomplete: matches!(doc.language.as_str(), "java" | "xml"),
         }
     }
 
@@ -71,6 +81,15 @@ impl Providers for FeatureProvider {
         let Some(java) = parse_java(&doc.text) else {
             return Ok(action);
         };
+        if let Some(name) = data.strip_prefix("smart-sql:") {
+            let project = host::project_of(&doc.path)
+                .ok_or_else(|| Error::Invalid("文件不在项目里".into()))?;
+            let edits =
+                crate::smartjpa::edits(&project, &doc.path, &doc.text, name).inspect_err(|e| {
+                    host::notify(NotificationLevel::Warning, "MyBatisX", &e.to_string());
+                })?;
+            return Ok(CodeAction { edits, ..action });
+        }
         if let Some(method_name) = data.strip_prefix("generate-sql:") {
             let Some(method) = java.methods.iter().find(|m| m.name == method_name) else {
                 return Ok(action);
@@ -78,12 +97,15 @@ impl Providers for FeatureProvider {
             let Some(ann) = method.sql_annotation().map(|(_, a)| a) else {
                 return Ok(action);
             };
-            let entity = host::project_of(&doc.path).and_then(|project| {
-                java.base_mapper_entity.as_deref().and_then(|name| {
-                    crate::project::find_java_by_name(&project, name).map(|(_, t)| t)
-                })
-            });
-            let Some(sql) = statement_sql(entity.as_ref(), method) else {
+            let sql = host::project_of(&doc.path)
+                .and_then(|project| crate::smartjpa::mapping_for(&project, &java, None))
+                .and_then(|mapping| crate::smartjpa::annotation_sql(&method.name, &mapping));
+            let Some(sql) = sql else {
+                host::notify(
+                    NotificationLevel::Warning,
+                    "MyBatisX",
+                    &format!("无法从方法名 {} 推导 SQL", method.name),
+                );
                 return Ok(action);
             };
             // 注解参数整体替换，避免在括号内再拼字符串。
@@ -108,7 +130,7 @@ impl Providers for FeatureProvider {
             let Some(method) = java.methods.iter().find(|m| m.name == method_name) else {
                 return Ok(action);
             };
-            let edits = crate::codegen::param_edits(&doc.text, method);
+            let edits = crate::codegen::param_edits(&doc.text, &java, method);
             if edits.is_empty() {
                 return Ok(action);
             }
@@ -123,32 +145,22 @@ impl Providers for FeatureProvider {
             let Some(project) = host::project_of(&doc.path) else {
                 return Ok(action);
             };
-            let result =
+            let (path, edits) =
                 crate::codegen::generate_statement_edits(&project, &doc.path, &java, method)?;
-            let Some((path, edits)) = result else {
+            if edits.is_empty() {
+                host::notify(
+                    NotificationLevel::Info,
+                    "MyBatisX",
+                    &format!("已创建 {path}，其中包含语句 {}", method.name),
+                );
                 return Ok(action);
-            };
-            if let Some(edits) = edits {
-                let mut resolved = action;
-                resolved.edits = vec![(path, edits)];
-                return Ok(resolved);
             }
-            host::notify(
-                NotificationLevel::Info,
-                "MyBatisX-R 生成语句",
-                &format!("已创建 {} 并生成语句 {}", path, method.name),
-            );
-            return Ok(action);
+            return Ok(CodeAction {
+                edits: vec![(path, edits)],
+                ..action
+            });
         }
         Ok(action)
-    }
-
-    fn line_markers(&mut self, doc: &Document) -> Vec<LineMarker> {
-        match doc.language.as_str() {
-            "java" => java_line_markers(doc),
-            "xml" => xml_line_markers(doc),
-            _ => Vec::new(),
-        }
     }
 }
 
@@ -440,7 +452,10 @@ fn resolve_xml_column(
     })
 }
 
-fn find_xml_text(project: &openidea_plugin::Project, java: &JavaType) -> Option<(String, String)> {
+pub(crate) fn find_xml_text(
+    project: &openidea_plugin::Project,
+    java: &JavaType,
+) -> Option<(String, String)> {
     let (path, _) = find_xml(project, java);
     let path = path?;
     let text = project.read_file(&path).ok()?;
@@ -487,85 +502,225 @@ fn resolve_xml_property(
     None
 }
 
-fn xml_completion(doc: &Document, byte: usize) -> Vec<CompletionItem> {
-    let (line_start, _) = crate::text::line_bounds(&doc.text, byte);
-    let line = &doc.text[line_start..byte];
-    let mut items = Vec::new();
-    if line.trim_start().starts_with("</")
-        || line.trim_start().starts_with('<') && !line.contains(' ')
-    {
-        for tag in [
-            "select",
-            "insert",
-            "update",
-            "delete",
-            "resultMap",
-            "sql",
-            "include",
-            "if",
-            "foreach",
-            "where",
-            "set",
-        ] {
-            items.push(CompletionItem::new(tag, CompletionKind::Keyword));
+/// 光标所在的属性：标签名、属性名、值的起点。
+fn attribute_at(text: &str, byte: usize) -> Option<(&str, &str, usize)> {
+    let open = text[..byte].rfind('<')?;
+    let head = &text[open + 1..byte];
+    let mut quote: Option<(char, usize)> = None;
+    for (i, c) in head.char_indices() {
+        match quote {
+            Some((q, _)) if c == q => quote = None,
+            None if matches!(c, '"' | '\'') => quote = Some((c, i)),
+            None if c == '>' => return None,
+            _ => {}
         }
-        return items;
     }
-    if line.contains("resultType=\"") || line.contains("parameterType=\"") {
-        if let Some(project) = host::project_of(&doc.path) {
-            for name in crate::project::project_class_names(&project) {
-                items.push(CompletionItem::new(&name, CompletionKind::Class));
-            }
+    let (_, at) = quote?;
+    let name = head[..at].trim_end().strip_suffix('=')?.trim_end();
+    let name = name.rsplit(char::is_whitespace).next()?;
+    let tag = head.split(char::is_whitespace).next()?;
+    Some((tag, name, open + 1 + at + 1))
+}
+
+/// 光标在 `#{…}` / `${…}` 里时，表达式的起点。
+fn placeholder_at(text: &str, byte: usize) -> Option<usize> {
+    let before = &text[..byte];
+    let open = before.rfind("#{").max(before.rfind("${"))? + 2;
+    (!before[open..].contains(['}', '\n', '<'])).then_some(open)
+}
+
+/// 语句里可以引用的名字与类型：参数（及其属性）、foreach 与 bind 的局部变量。
+pub(crate) fn statement_names(
+    project: &openidea_plugin::Project,
+    method: &Method,
+    body: &str,
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let fields = |ty: &str| -> Vec<(String, String)> {
+        let ty = base_type(ty);
+        if is_scalar(ty) || matches!(ty, "Object" | "Map" | "List" | "Collection" | "Set") {
+            return Vec::new();
         }
-        return items;
-    }
-    if line.contains("test=\"") {
-        if let Some(xml) = parse_mapper(&doc.text)
-            && let Some(project) = host::project_of(&doc.path)
-            && let Some(ns) = xml.namespace.as_deref()
-            && let Some((_, java_text)) = find_java_by_namespace(&project, ns)
-            && let Some(java) = parse_java(&java_text)
-        {
-            for method in &java.methods {
-                for param in &method.params {
-                    let mut item = CompletionItem::new(&param.name, CompletionKind::Variable);
-                    item.detail = Some(param.ty.clone());
-                    items.push(item);
-                }
-            }
+        crate::smartjpa::entity_mapping(project, ty)
+            .map(|m| m.columns.into_iter().map(|c| (c.property, c.ty)).collect())
+            .unwrap_or_default()
+    };
+    let element = |ty: &str| {
+        ty.split_once('<')
+            .map(|(_, inner)| inner.trim_end_matches('>').trim().to_owned())
+            .or_else(|| ty.strip_suffix("[]").map(str::to_owned))
+    };
+    let single = matches!(method.params.as_slice(), [p] if !p.has_annotation("Param"));
+    for param in method.params.iter().filter(|p| !p.is_special()) {
+        let own = fields(&param.ty);
+        if single && !own.is_empty() {
+            out.extend(own);
+            continue;
         }
-        return items;
+        out.push((param.binding().to_owned(), param.ty.clone()));
+        out.extend(
+            own.into_iter()
+                .map(|(name, ty)| (format!("{}.{name}", param.binding()), ty)),
+        );
     }
-    if (line.contains("#{") || line.contains("${"))
-        && let Some(xml) = parse_mapper(&doc.text)
-        && let Some(project) = host::project_of(&doc.path)
-        && let Some(ns) = xml.namespace.as_deref()
-        && let Some((_, java_text)) = find_java_by_namespace(&project, ns)
-        && let Some(java) = parse_java(&java_text)
-    {
-        let stmt = xml
-            .statements
+    for (tag, _) in crate::xml::tags(body, "foreach") {
+        let collection = crate::xml::attribute(tag, "collection").unwrap_or("");
+        let ty = method
+            .params
             .iter()
-            .find(|s| byte >= s.start && byte <= s.end)
-            .and_then(|s| s.attr_value("id"))
-            .and_then(|id| java.methods.iter().find(|m| m.name == id));
-        if let Some(method) = stmt {
-            for param in &method.params {
-                items.push(CompletionItem::new(&param.name, CompletionKind::Variable));
-                if let Some(ty) = crate::project::resolve_param_type(&project, param) {
-                    for field in ty.fields {
-                        let mut item = CompletionItem::new(
-                            &format!("{}.{}", param.name, field.name),
-                            CompletionKind::Field,
-                        );
-                        item.detail = Some(field.ty.clone());
-                        items.push(item);
-                    }
-                }
-            }
+            .find(|p| p.binding() == collection || single)
+            .and_then(|p| element(&p.ty))
+            .unwrap_or_default();
+        if let Some(item) = crate::xml::attribute(tag, "item") {
+            out.push((item.to_owned(), ty.clone()));
+            out.extend(
+                fields(&ty)
+                    .into_iter()
+                    .map(|(name, ty)| (format!("{item}.{name}"), ty)),
+            );
         }
     }
-    items
+    for name in crate::xml::local_vars(body) {
+        if !out.iter().any(|(n, _)| *n == name) {
+            out.push((name, String::new()));
+        }
+    }
+    out
+}
+
+fn xml_completion(doc: &Document, byte: usize) -> Vec<CompletionItem> {
+    let text = &doc.text;
+    let item = |label: &str, kind: CompletionKind, detail: &str, from: usize| {
+        let mut item = CompletionItem::new(label, kind);
+        item.detail = (!detail.is_empty()).then(|| detail.to_owned());
+        item.replace = Some(range(text, from, byte));
+        // 排在编辑器自带的模板前面。
+        item.sort_text = Some(format!("0{label}"));
+        item
+    };
+    let Some(project) = host::project_of(&doc.path) else {
+        return Vec::new();
+    };
+    // 没写完的 XML 也要能提示，所以按最近的开始标签定位，不要求整个文件能解析。
+    let namespace = crate::xml::tags(text, "mapper")
+        .next()
+        .and_then(|(tag, _)| crate::xml::attribute(tag, "namespace"));
+    let Some(namespace) = namespace else {
+        return Vec::new();
+    };
+    let java =
+        || find_java_by_namespace(&project, namespace).and_then(|(_, text)| parse_java(&text));
+    let names = || -> Vec<(String, String)> {
+        let start = ["<select", "<insert", "<update", "<delete"]
+            .iter()
+            .filter_map(|tag| text[..byte].rfind(tag))
+            .max();
+        let Some(start) = start else {
+            return Vec::new();
+        };
+        let id = crate::xml::tags(&text[start..], &text[start + 1..start + 7])
+            .next()
+            .and_then(|(tag, _)| crate::xml::attribute(tag, "id"));
+        let method = java().and_then(|j| j.methods.into_iter().find(|m| Some(&*m.name) == id));
+        method
+            .map(|m| statement_names(&project, &m, &text[start..byte]))
+            .unwrap_or_default()
+    };
+    if let Some(open) = placeholder_at(text, byte) {
+        return names()
+            .into_iter()
+            .map(|(name, ty)| item(&name, CompletionKind::Variable, &ty, open))
+            .collect();
+    }
+    let Some((tag, attribute, from)) = attribute_at(text, byte) else {
+        return Vec::new();
+    };
+    let ids = |tag: &str| -> Vec<CompletionItem> {
+        crate::xml::tags(text, tag)
+            .filter_map(|(t, _)| crate::xml::attribute(t, "id"))
+            .map(|id| item(id, CompletionKind::Variable, "", from))
+            .collect()
+    };
+    match (tag, attribute) {
+        (_, "resultType" | "parameterType" | "type" | "ofType" | "javaType" | "namespace") => {
+            let typed = text[from..byte]
+                .rsplit('.')
+                .next()
+                .unwrap_or("")
+                .to_lowercase();
+            crate::project::project_class_names(&project)
+                .into_iter()
+                .filter(|(name, _)| name.to_lowercase().contains(&typed))
+                .take(200)
+                .map(|(name, fqn)| {
+                    let mut item = item(&name, CompletionKind::Class, &fqn, from);
+                    item.insert_text = fqn;
+                    item.filter_text = Some(text[from..byte].to_owned());
+                    item
+                })
+                .collect()
+        }
+        (_, "resultMap" | "extends") => ids("resultMap"),
+        ("include", "refid") => ids("sql"),
+        ("select" | "insert" | "update" | "delete", "id") => java()
+            .map(|java| {
+                java.methods
+                    .iter()
+                    .filter(|m| m.is_abstract() && !m.has_annotation_sql())
+                    .filter(|m| !text.contains(&format!("id=\"{}\"", m.name)))
+                    .map(|m| item(&m.name, CompletionKind::Method, &m.return_type, from))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        ("if" | "when", "test") => {
+            let from = text[from..byte]
+                .rfind(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.')))
+                .map_or(from, |i| from + i + 1);
+            names()
+                .into_iter()
+                .map(|(name, ty)| item(&name, CompletionKind::Variable, &ty, from))
+                .collect()
+        }
+        ("foreach", "collection") => names()
+            .into_iter()
+            .filter(|(_, ty)| ty.contains('<') || ty.ends_with("[]"))
+            .map(|(name, ty)| item(&name, CompletionKind::Variable, &ty, from))
+            .collect(),
+        ("id" | "result" | "association" | "collection", "property" | "column") => {
+            let entity = crate::xml::enclosing_result_map_type(text, byte)
+                .and_then(|ty| crate::smartjpa::entity_mapping(&project, &ty));
+            entity
+                .map(|m| m.columns)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|c| {
+                    let label = if attribute == "property" {
+                        &c.property
+                    } else {
+                        &c.column
+                    };
+                    item(label, CompletionKind::Field, &c.ty, from)
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// OI 把语句里的 SQL 当作嵌入语言，只问 SQL 的补全；这里回到完整的 XML 上回答。
+fn embedded_completion(doc: &Document, at: Position) -> Option<Vec<CompletionItem>> {
+    if !doc.path.ends_with(".xml") {
+        return None;
+    }
+    let text = host::project_of(&doc.path)?.read_file(&doc.path).ok()?;
+    let byte = byte_at(&text, at)?;
+    placeholder_at(&text, byte)?;
+    let xml = Document {
+        language: "xml".into(),
+        text,
+        ..doc.clone()
+    };
+    Some(xml_completion(&xml, byte))
 }
 
 fn sql_completion() -> Vec<CompletionItem> {
@@ -599,33 +754,15 @@ fn java_completion(doc: &Document, byte: usize) -> Vec<CompletionItem> {
         return Vec::new();
     }
     let (line_start, _) = crate::text::line_bounds(&doc.text, byte);
-    let line = &doc.text[line_start..byte];
-    if !line
-        .trim_start()
-        .starts_with(|c: char| c.is_alphabetic() || c == '@')
-    {
-        return Vec::new();
+    if doc.text[line_start..byte].trim_start().starts_with('@') {
+        return [
+            "@Select", "@Insert", "@Update", "@Delete", "@Param", "@Mapper", "@Results",
+        ]
+        .iter()
+        .map(|ann| CompletionItem::new(ann, CompletionKind::Keyword))
+        .collect();
     }
-    let mut items = Vec::new();
-    for (label, detail) in [
-        ("selectById", "根据主键查询"),
-        ("selectList", "条件列表查询"),
-        ("selectPage", "分页查询"),
-        ("insert", "插入一条记录"),
-        ("updateById", "按主键更新"),
-        ("deleteById", "按主键删除"),
-        ("count", "统计数量"),
-    ] {
-        let mut item = CompletionItem::new(label, CompletionKind::Method);
-        item.detail = Some(detail.into());
-        items.push(item);
-    }
-    for ann in [
-        "@Select", "@Insert", "@Update", "@Delete", "@Param", "@Mapper", "@Results",
-    ] {
-        items.push(CompletionItem::new(ann, CompletionKind::Keyword));
-    }
-    items
+    crate::smartjpa::completion(doc, &java, byte)
 }
 
 fn java_code_actions(doc: &Document, selection: Range) -> Vec<CodeAction> {
@@ -637,6 +774,22 @@ fn java_code_actions(doc: &Document, selection: Range) -> Vec<CodeAction> {
     }
     let mut out = Vec::new();
     let byte = byte_at(&doc.text, selection.start).unwrap_or(0);
+    let smart = |name: &str| CodeAction {
+        title: "MyBatisX: 按方法名生成 SQL".into(),
+        kind: Some("quickfix".into()),
+        preferred: true,
+        edits: vec![],
+        data: Some(format!("smart-sql:{name}")),
+    };
+    if let Some(crate::smartjpa::Target::Bare(start, end)) =
+        crate::smartjpa::target(&doc.text, &java, byte)
+    {
+        let name = &doc.text[start..end];
+        if crate::smartjpa::looks_generable(name) {
+            out.push(smart(name));
+        }
+        return out;
+    }
     let method = java
         .methods
         .iter()
@@ -646,7 +799,7 @@ fn java_code_actions(doc: &Document, selection: Range) -> Vec<CodeAction> {
             && ann.args.trim().is_empty()
         {
             out.push(CodeAction {
-                title: "MyBatisX-R: 生成 SQL".into(),
+                title: "MyBatisX: 生成 SQL".into(),
                 kind: Some("quickfix".into()),
                 preferred: true,
                 edits: vec![],
@@ -655,7 +808,7 @@ fn java_code_actions(doc: &Document, selection: Range) -> Vec<CodeAction> {
         }
         // 光标处的抽象方法没有 XML 语句时，一键在 Mapper XML 中补上语句。
         if method.is_abstract()
-            && method.sql_annotation().is_none()
+            && !method.has_annotation_sql()
             && let Some(project) = host::project_of(&doc.path)
         {
             let (_, xml) = find_xml(&project, &java);
@@ -663,8 +816,11 @@ fn java_code_actions(doc: &Document, selection: Range) -> Vec<CodeAction> {
                 .as_ref()
                 .is_none_or(|xml| xml.statement(&method.name).is_none());
             if missing {
+                if crate::smartjpa::looks_generable(&method.name) {
+                    out.push(smart(&method.name));
+                }
                 out.push(CodeAction {
-                    title: "MyBatisX-R: 在 Mapper XML 中生成语句".into(),
+                    title: "MyBatisX: 在 Mapper XML 中生成语句".into(),
                     kind: Some("quickfix".into()),
                     preferred: true,
                     edits: vec![],
@@ -672,85 +828,17 @@ fn java_code_actions(doc: &Document, selection: Range) -> Vec<CodeAction> {
                 });
             }
         }
-        if method.params.len() > 1 && !method.params.iter().all(|p| p.has_annotation("Param")) {
+        if method.params.len() > 1
+            && !crate::codegen::param_edits(&doc.text, &java, method).is_empty()
+        {
             out.push(CodeAction {
-                title: "MyBatisX-R: 生成 @Param 注解".into(),
+                title: "MyBatisX: 生成 @Param 注解".into(),
                 kind: Some("quickfix".into()),
                 preferred: false,
                 edits: vec![],
                 data: Some(format!("params:{}", method.name)),
             });
         }
-    }
-    out
-}
-
-fn java_line_markers(doc: &Document) -> Vec<LineMarker> {
-    let Some(java) = parse_java(&doc.text) else {
-        return Vec::new();
-    };
-    if !java.is_mapper() {
-        return Vec::new();
-    }
-    let Some(project) = host::project_of(&doc.path) else {
-        return Vec::new();
-    };
-    let Some((path, xml_text)) = find_xml_text(&project, &java) else {
-        return Vec::new();
-    };
-    let Some(xml) = parse_mapper(&xml_text) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for method in &java.methods {
-        if let Some(stmt) = xml.statement(&method.name) {
-            out.push(LineMarker {
-                line: line_of(&doc.text, method.name_start),
-                icon: Some("navigate".into()),
-                tooltip: format!("跳转到 {}", stmt.attr_value("id").unwrap_or(&method.name)),
-                target: Some(Location {
-                    path: path.clone(),
-                    range: range(&xml_text, stmt.start, stmt.start + 1),
-                }),
-            });
-        }
-    }
-    out
-}
-
-fn xml_line_markers(doc: &Document) -> Vec<LineMarker> {
-    let Some(xml) = parse_mapper(&doc.text) else {
-        return Vec::new();
-    };
-    let Some(project) = host::project_of(&doc.path) else {
-        return Vec::new();
-    };
-    let Some(ns) = xml.namespace.as_deref() else {
-        return Vec::new();
-    };
-    let Some((path, java_text)) = find_java_by_namespace(&project, ns) else {
-        return Vec::new();
-    };
-    let Some(java) = parse_java(&java_text) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for stmt in &xml.statements {
-        let Some(id) = stmt.attr_value("id") else {
-            continue;
-        };
-        let Some(method) = java.methods.iter().find(|m| m.name == id) else {
-            continue;
-        };
-        out.push(LineMarker {
-            line: line_of(&doc.text, stmt.start),
-            icon: Some("navigate".into()),
-            tooltip: format!("跳转到 {id}"),
-            target: Some(Location {
-                path: path.clone(),
-                range: range(&java_text, method.name_start, method.name_end),
-            }),
-        });
     }
     out
 }
@@ -840,19 +928,32 @@ pub fn xml_diagnostics(doc: &Document) -> Vec<Diagnostic> {
             continue;
         };
         let body = &doc.text[stmt.start..stmt.end];
-        let mut known = BTreeSet::new();
-        for param in &method.params {
-            known.insert(param.name.clone());
-        }
-        for var in crate::xml::local_vars(body) {
-            known.insert(var);
-        }
+        // `param1`、`_parameter`、`list` 等是 MyBatis 总会给的名字。
+        let builtin = |name: &str| {
+            matches!(
+                name,
+                "_parameter" | "_databaseId" | "list" | "collection" | "array" | "ew"
+            ) || ["param", "arg"].iter().any(|p| {
+                name.strip_prefix(p)
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            })
+        };
+        let known: BTreeSet<String> = method
+            .params
+            .iter()
+            .map(|p| p.binding().to_owned())
+            .chain(crate::xml::local_vars(body))
+            .collect();
         for r in param_refs(body) {
             let head = r.expr.split('.').next().unwrap_or("");
-            if head.is_empty() || head == "item" || known.contains(head) {
+            // `${@cn.hutool.StrUtil@f(x)}` 是静态方法调用，不是参数。
+            if head.is_empty() || r.expr.starts_with('@') || builtin(head) || known.contains(head) {
                 continue;
             }
-            if method.params.len() == 1 && !is_scalar(base_type(&method.params[0].ty)) {
+            // 唯一的参数没写 @Param 时：对象直接引用属性，简单类型用什么名字都行。
+            if let [param] = method.params.as_slice()
+                && !param.has_annotation("Param")
+            {
                 continue;
             }
             let start = stmt.start + r.expr_start;
@@ -889,7 +990,7 @@ fn xml_statement_inspections(
             out.push(
                 Diagnostic::new(
                     range(&doc.text, stmt.start + r.start, stmt.start + r.end),
-                    Severity::Warning,
+                    Severity::Info,
                     format!(
                         "${} 是文本直拼，存在 SQL 注入风险；建议改用 #{{}} 参数占位符",
                         r.expr
@@ -1016,7 +1117,7 @@ pub fn java_diagnostics(doc: &Document) -> Vec<Diagnostic> {
     let (_, xml) = find_xml(&project, &java);
     let mut out = wrapper_out;
     for method in &java.methods {
-        if !method.is_abstract() || method.sql_annotation().is_some() {
+        if !method.is_abstract() || method.has_annotation_sql() {
             continue;
         }
         let exists = xml
@@ -1075,57 +1176,6 @@ pub fn java_symbols(doc: &Document) -> Vec<openidea_plugin::language_features::D
         .collect()
 }
 
-/// 生成方法对应的 SQL（供代码操作与命令共用）。
-pub fn statement_sql(entity: Option<&JavaType>, method: &Method) -> Option<String> {
-    let parsed = parse_method_name(&method.name)?;
-    let table = entity
-        .map(|e| table_of(e, ""))
-        .unwrap_or_else(|| "table_name".into());
-    let columns = entity
-        .map(|e| e.fields.iter().map(|f| f.name.clone()).collect::<Vec<_>>())
-        .unwrap_or_default();
-    let sql = match parsed.action.as_str() {
-        "select" | "count" | "exists" => {
-            let cols = if columns.is_empty() {
-                "*".to_owned()
-            } else {
-                columns.join(", ")
-            };
-            let select = if parsed.action == "count" {
-                "COUNT(*)".to_owned()
-            } else if parsed.distinct {
-                format!("DISTINCT {cols}")
-            } else {
-                cols
-            };
-            format!(
-                "SELECT {select}\n        FROM {table}{}{}",
-                where_clause(&parsed),
-                crate::naming::order_clause(&parsed)
-            )
-        }
-        "update" => {
-            let sets: Vec<String> = columns
-                .iter()
-                .filter(|c| !parsed.conditions.iter().any(|cond| &cond.property == *c))
-                .map(|c| format!("{c} = #{{{c}}}"))
-                .collect();
-            format!(
-                "UPDATE {table}\n        SET {}{}",
-                if sets.is_empty() {
-                    "updated_at = NOW()".to_owned()
-                } else {
-                    sets.join(",\n            ")
-                },
-                where_clause(&parsed)
-            )
-        }
-        "delete" => format!("DELETE FROM {table}{}", where_clause(&parsed)),
-        _ => return None,
-    };
-    Some(sql)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1158,22 +1208,93 @@ mod tests {
     #[test]
     fn mapper_completion_and_missing_statement_diagnostic() {
         let mock = MockHost::install();
-        let source =
-            "package example;\n@Mapper public interface DemoMapper { void findById(Long id); }";
+        mock.set_project_root(Some("/project"));
+        mock.add_file(
+            "/project/Demo.java",
+            "package example;\npublic class Demo {\n  @TableId\n  private Long id;\n}",
+        );
+        let source = "package example;\n@Mapper public interface DemoMapper extends BaseMapper<Demo> {\n  void findById(Long id);\n  selectB\n}";
         mock.open_editor("/project/DemoMapper.java", "java", source, &[]);
         let doc = mock.provider_document().unwrap();
-        let completion = FeatureProvider.completion(
-            &doc,
-            crate::text::range(source, source.find("findById").unwrap(), source.len()).start,
-            None,
-        );
-        assert!(completion.iter().any(|item| item.label == "selectById"));
+        let at = source.find("selectB").unwrap() + "selectB".len();
+        let list =
+            FeatureProvider.completion_list(&doc, crate::text::range(source, at, at).start, None);
+        assert!(list.incomplete);
+        assert!(list.items.iter().any(|item| item.label == "selectBy"));
         let diagnostics = java_diagnostics(&doc);
         assert!(
             diagnostics
                 .iter()
                 .any(|item| item.message.contains("findById"))
         );
+    }
+
+    /// 把 `|` 当作光标，返回演示 Mapper XML 在该处的提示。
+    fn xml_labels(statement: &str) -> Vec<String> {
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/p"));
+        mock.add_file(
+            "/p/a/Order.java",
+            "package a;\npublic class Order {\n  private Long id;\n  private String orderNo;\n}",
+        );
+        mock.add_file("/p/a/OrderMapper.java", "package a;\npublic interface OrderMapper extends BaseMapper<Order> {\n  int close(@Param(\"key\") Long id);\n  int save(Order order);\n  int all(List<Order> list);\n}");
+        let source = format!("<mapper namespace=\"a.OrderMapper\">\n{statement}\n</mapper>");
+        let at = source.find('|').unwrap();
+        let source = source.replacen('|', "", 1);
+        mock.open_editor("/p/OrderMapper.xml", "xml", &source, &[]);
+        let doc = mock.provider_document().unwrap();
+        xml_completion(&doc, at)
+            .into_iter()
+            .map(|i| i.label)
+            .collect()
+    }
+
+    #[test]
+    fn placeholders_offer_the_statement_parameters() {
+        let close = |body: &str| {
+            xml_labels(&format!(
+                "<update id=\"close\">\n  update t where id = {body}\n</update>"
+            ))
+        };
+        assert_eq!(close("#{k|}"), ["key"]);
+        assert_eq!(close("#{|}"), ["key"]);
+        assert_eq!(close("#{|"), ["key"]);
+        assert_eq!(close("#{key} and x = |"), Vec::<String>::new());
+        let save = xml_labels("<insert id=\"save\">\n insert into t values (#{|})\n</insert>");
+        assert_eq!(save, ["id", "orderNo"]);
+        let all = xml_labels(
+            "<insert id=\"all\">\n<foreach collection=\"list\" item=\"it\">\n(#{|})\n</foreach>\n</insert>",
+        );
+        assert!(
+            all.contains(&"it".to_owned()) && all.contains(&"it.orderNo".to_owned()),
+            "{all:?}"
+        );
+    }
+
+    #[test]
+    fn result_map_properties_offer_the_entity_fields() {
+        let of = |tag: &str| {
+            xml_labels(&format!(
+                "<resultMap id=\"m\" type=\"a.Order\">\n  {tag}\n</resultMap>"
+            ))
+        };
+        assert_eq!(
+            of("<result column=\"x\" property=\"o|\"/>"),
+            ["id", "orderNo"]
+        );
+        assert_eq!(of("<result column=\"|\"/>"), ["id", "order_no"]);
+    }
+
+    #[test]
+    fn a_bare_method_name_offers_the_smart_sql_action() {
+        let mock = MockHost::install();
+        let source = "package example.mapper;\npublic interface DemoMapper {\n  selectById\n  int other();\n}";
+        mock.open_editor("/project/DemoMapper.java", "java", source, &[]);
+        let doc = mock.provider_document().unwrap();
+        let at = source.find("selectById").unwrap() + 3;
+        let actions = java_code_actions(&doc, crate::text::range(source, at, at));
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].data.as_deref(), Some("smart-sql:selectById"));
     }
 
     #[test]
@@ -1196,20 +1317,56 @@ mod tests {
     #[test]
     fn xml_completion_offers_project_class_names() {
         let mock = MockHost::install();
-        mock.add_file(
-            "/project/ProvincePo.java",
-            "package example; class ProvincePo {}",
-        );
-        mock.add_file(
-            "/project/AreaMapper.java",
-            "package example; @Mapper interface AreaMapper { void find(); }",
-        );
-        let text = "<mapper namespace=\"example.AreaMapper\"><select id=\"find\" resultType=\"";
-        mock.open_editor("/project/AreaMapper.xml", "xml", text, &[]);
+        mock.set_project_root(Some("/p"));
+        mock.add_file("/p/m/src/main/java/a/b/UserDto.java", "");
+        let source =
+            "<mapper namespace=\"a.M\">\n<select id=\"x\" resultType=\"User\"></select></mapper>";
+        mock.open_editor("/p/M.xml", "xml", source, &[]);
         let doc = mock.provider_document().unwrap();
-        let at = crate::text::range(text, text.len(), text.len()).start;
-        let items = FeatureProvider.completion(&doc, at, None);
-        assert!(items.iter().any(|item| item.label == "ProvincePo"));
+        let items = xml_completion(&doc, source.find("User").unwrap() + 4);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].label, "UserDto");
+        assert_eq!(items[0].insert_text, "a.b.UserDto");
+    }
+
+    #[test]
+    fn placeholders_complete_inside_embedded_sql() {
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/p"));
+        mock.add_file(
+            "/p/a/DemoMapper.java",
+            "package a;\npublic interface DemoMapper {\n  int f(Long key);\n}",
+        );
+        let xml = "<mapper namespace=\"a.DemoMapper\">\n<update id=\"f\">update t where id = #{k}</update></mapper>";
+        mock.add_file("/p/M.xml", xml);
+        let at = xml.find("#{k").unwrap() + 3;
+        let doc = Document {
+            path: "/p/M.xml".into(),
+            language: "sql".into(),
+            version: 1,
+            text: xml.replace(|c| c != '\n', " "),
+        };
+        let items = FeatureProvider.completion(&doc, range(xml, at, at).start, None);
+        let labels: Vec<_> = items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels, ["key"]);
+    }
+
+    #[test]
+    fn known_names_are_not_reported_as_unknown_parameters() {
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/p"));
+        mock.add_file("/p/a/DemoMapper.java", "package a;\npublic interface DemoMapper {\n  int f(@Param(\"key\") Long id, @Param(\"rows\") List<A> rows);\n  int one(Long id);\n  int bad(@Param(\"a\") Long a);\n  int all();\n}");
+        let xml = "<mapper namespace=\"a.DemoMapper\">\n<update id=\"f\">update t where id = #{key} and x = #{param2} ${@a.B@c(key)} <bind name=\"b\" value=\"1\"/> #{b}\n<foreach collection=\"rows\" item=\"row\" index=\"i\">#{row.id} #{i}<foreach collection=\"row.xs\" item=\"x\">#{x}</foreach></foreach></update>\n<update id=\"one\">update t where id = #{anything}</update>\n<update id=\"bad\">update t where a = #{b}</update>\n<update id=\"all\">update t</update></mapper>";
+        mock.open_editor("/p/M.xml", "xml", xml, &[]);
+        let doc = mock.provider_document().unwrap();
+        let messages: Vec<_> = xml_diagnostics(&doc)
+            .into_iter()
+            .map(|d| d.message)
+            .collect();
+        assert_eq!(messages.len(), 3, "{messages:?}");
+        assert!(messages[0].contains("文本直拼"));
+        assert!(messages[1].contains("无法解析参数 b"));
+        assert!(messages[2].contains("没有 WHERE"));
     }
 
     #[test]
@@ -1217,7 +1374,7 @@ mod tests {
         let mock = MockHost::install();
         mock.add_file(
             "/project/AreaMapper.java",
-            "package example; @Mapper interface AreaMapper { void find(Long id); }",
+            "package example; @Mapper interface AreaMapper { void find(@Param(\"id\") Long id); }",
         );
         let text = "<mapper namespace=\"example.AreaMapper\"><select id=\"find\">SELECT * FROM t WHERE a = #{missing}</select></mapper>";
         mock.open_editor("/project/AreaMapper.xml", "xml", text, &[]);
@@ -1404,5 +1561,227 @@ mod tests {
                 .any(|d| d.code.as_deref() == Some("mybatisx.wrapper-null")),
             "应报告 eq(col, null)，实际：{found:?}"
         );
+    }
+
+    /// 在真实项目上统计检查结果，找误报：`MYBATIS_PROJECT=目录 cargo test real_project -- --ignored --nocapture`。
+    #[test]
+    #[ignore = "needs MYBATIS_PROJECT"]
+    fn real_project_inspections() {
+        let root = std::env::var("MYBATIS_PROJECT").unwrap().replace('\\', "/");
+        let mock = MockHost::install();
+        mock.set_project_root(Some(&root));
+        let (mut dirs, mut files) = (vec![std::path::PathBuf::from(&root)], Vec::new());
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let (path, name) = (
+                    entry.path(),
+                    entry.file_name().to_string_lossy().into_owned(),
+                );
+                if path.is_dir() {
+                    if !name.starts_with('.') && name != "target" && name != "test" {
+                        dirs.push(path);
+                    }
+                } else if name.ends_with(".java") || name.ends_with(".xml") {
+                    let Ok(text) = std::fs::read_to_string(&path) else {
+                        continue;
+                    };
+                    let path = path.to_string_lossy().replace('\\', "/");
+                    mock.add_file(&path, &text);
+                    files.push((path, text));
+                }
+            }
+        }
+        let xml: Vec<_> = files
+            .iter()
+            .filter(|(p, _)| p.ends_with(".xml"))
+            .cloned()
+            .collect();
+        mock.on_search(move |query, _| {
+            let matches = xml.iter().filter_map(|(path, text)| {
+                let needle = if query.regex {
+                    "namespace="
+                } else {
+                    query.pattern.as_str()
+                };
+                let line = text.lines().find(|line| line.contains(needle))?;
+                Some((path, line))
+            });
+            Ok(openidea_plugin::TextSearch {
+                matches: matches
+                    .map(|(path, line)| openidea_plugin::TextMatch {
+                        location: Location {
+                            path: path.clone(),
+                            range: Range::default(),
+                        },
+                        line: line.to_owned(),
+                    })
+                    .collect(),
+                limit_hit: false,
+            })
+        });
+        // 逐个文件跑一遍其余功能，记下会崩溃的。
+        let mut crashed = std::collections::BTreeMap::<String, Vec<String>>::new();
+        let mut run = |what: &str, path: &str, f: &dyn Fn()| {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
+                let name = path.rsplit('/').next().unwrap().to_owned();
+                crashed.entry(what.to_owned()).or_default().push(name);
+            }
+        };
+        for (path, text) in &files {
+            use openidea_plugin::language_features::{Injections, LanguageFeatures};
+            let language = if path.ends_with(".xml") {
+                "xml"
+            } else {
+                "java"
+            };
+            let doc = LanguageDocument {
+                path: path.clone(),
+                language: language.into(),
+                version: 1,
+                text: text.clone(),
+            };
+            run("injections", path, &|| {
+                crate::injection::MybatisInjections.injections(&doc);
+            });
+            run("symbols", path, &|| {
+                crate::language::MybatisLanguage.document_symbols(&doc);
+            });
+            if language == "xml" {
+                run("format", path, &|| {
+                    crate::language::format_mapper(text);
+                });
+                run("gutter", path, &|| {
+                    xml_gutter_actions(&doc);
+                });
+                run("sketch", path, &|| {
+                    if let Some(xml) = parse_mapper(text) {
+                        for statement in &xml.statements {
+                            let _ = crate::sql_preview::sketch(text, &xml, statement);
+                        }
+                    }
+                });
+                // 每隔一段问一次补全，覆盖标签、属性、占位符和中文注释。
+                run("completion", path, &|| {
+                    let positions = text.char_indices().map(|(i, _)| i).step_by(997);
+                    for at in positions.take(12) {
+                        attribute_at(text, at);
+                        placeholder_at(text, at);
+                    }
+                });
+            } else {
+                run("wrapper", path, &|| {
+                    crate::wrapper::null_condition_calls(text);
+                });
+                if text.contains("Wrapper") {
+                    run("wrapper-panel", path, &|| {
+                        let params = serde_json::json!({ "path": path });
+                        let _ = crate::view::analyze_wrappers(&params, &mock.invocation());
+                    });
+                }
+            }
+        }
+        println!("crashed: {crashed:?}");
+        // 面板快照走遍全部 Mapper，用来找中文等多字节字符引起的崩溃。
+        let snapshot = crate::view::build_snapshot(&mock.invocation(), true);
+        println!(
+            "snapshot: mappers {}, xml {}, issues {}",
+            snapshot["mappers"].as_array().unwrap().len(),
+            snapshot["xmlMappers"].as_array().unwrap().len(),
+            snapshot["issues"].as_array().map_or(0, Vec::len)
+        );
+        // 面板的动态 SQL 页：每条语句用页面给的默认参数渲染一次。
+        let mut render = std::collections::BTreeMap::<String, Vec<String>>::new();
+        for mapper in snapshot["xmlMappers"].as_array().unwrap() {
+            for statement in mapper["statements"].as_array().unwrap() {
+                let values = crate::sql_run::sample_params(
+                    &mock.invocation(),
+                    mapper["path"].as_str().unwrap(),
+                    statement["id"].as_str().unwrap(),
+                )
+                .unwrap_or_default();
+                let params = serde_json::json!({ "path": mapper["path"], "id": statement["id"], "params": values });
+                let key = match crate::view::render_dynamic_sql(&params, &mock.invocation()) {
+                    Ok(_) => "ok".to_owned(),
+                    Err(e) => e.to_string().chars().take(22).collect(),
+                };
+                render
+                    .entry(key)
+                    .or_default()
+                    .push(statement["id"].to_string());
+            }
+        }
+        for (key, ids) in &render {
+            println!(
+                "dynamic {key}: {} {:?}",
+                ids.len(),
+                &ids[..ids.len().min(3)]
+            );
+        }
+        // Wrapper 页：每条链渲染一次。
+        let mut wrappers = std::collections::BTreeMap::<String, usize>::new();
+        for (path, text) in files
+            .iter()
+            .filter(|(p, t)| p.ends_with(".java") && t.contains("Wrapper"))
+        {
+            for chain in crate::wrapper::analyze(text, path) {
+                let out = crate::wrapper::render(&chain, &Default::default(), &Default::default())
+                    .to_json();
+                *wrappers.entry("chains".into()).or_default() += 1;
+                for name in out["skipped"].as_array().unwrap() {
+                    *wrappers.entry(format!("skipped {name}")).or_default() += 1;
+                }
+                for name in out["warnings"].as_array().unwrap() {
+                    let short: String = name.as_str().unwrap().chars().take(16).collect();
+                    *wrappers.entry(format!("warn {short}")).or_default() += 1;
+                }
+                if wrappers["chains"] % 400 == 1 {
+                    println!(
+                        "sample {}",
+                        out["sql"]
+                            .as_str()
+                            .unwrap_or("")
+                            .replace('\n', " ")
+                            .chars()
+                            .take(260)
+                            .collect::<String>()
+                    );
+                }
+            }
+        }
+        let mut top: Vec<_> = wrappers.into_iter().collect();
+        top.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+        println!("wrappers {:?}", &top[..top.len().min(16)]);
+        let mut counts = std::collections::BTreeMap::<String, Vec<String>>::new();
+        for (path, text) in files.iter().filter(|(p, _)| p.contains("Mapper.")) {
+            let language = if path.ends_with(".xml") {
+                "xml"
+            } else {
+                "java"
+            };
+            let doc = Document {
+                path: path.clone(),
+                language: language.into(),
+                version: 1,
+                text: text.clone(),
+            };
+            let found = if language == "xml" {
+                xml_diagnostics(&doc)
+            } else {
+                java_diagnostics(&doc)
+            };
+            for d in found {
+                let file = path.rsplit('/').next().unwrap();
+                counts
+                    .entry(format!("{language} {}", d.code.clone().unwrap_or_default()))
+                    .or_default()
+                    .push(format!("{file}:{} {}", d.range.start.line + 1, d.message));
+            }
+        }
+        for (code, found) in counts {
+            println!("{code}: {}", found.len());
+            for line in found.iter().step_by((found.len() / 8).max(1)).take(9) {
+                println!("    {line}");
+            }
+        }
     }
 }
