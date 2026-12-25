@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.8
+
+- The data sources in the project's configuration files, such as `application-dev.yml`, are listed before
+  they were ever connected. Production profiles are still left out.
+
+## 0.3.7
+
+- Code generation: search the schemas and tables by typing a name or a comment. No table is chosen until
+  you choose one, and a refresh keeps your choice.
+
 ## 0.3.6
 
 - An open panel follows a change of language within a few seconds. It used to keep the language it was

@@ -648,6 +648,52 @@ textarea {
   min-width: 0;
 }
 
+.mb-combo {
+  position: relative;
+}
+
+.mb-combo-list {
+  position: absolute;
+  z-index: 20;
+  top: calc(100% + 2px);
+  left: 0;
+  right: 0;
+  max-height: 260px;
+  overflow: auto;
+  padding: 4px;
+  border: 1px solid var(--mb-border);
+  border-radius: 4px;
+  background: var(--mb-bg-input);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+}
+
+.mb-combo-list[hidden] {
+  display: none;
+}
+
+.mb-combo-option {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  padding: 4px 6px;
+  border-radius: 3px;
+  color: var(--mb-fg-strong);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.mb-combo-option small {
+  color: var(--mb-fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mb-combo-option:hover,
+.mb-combo-option.active {
+  background: var(--mb-bg-hover);
+}
+
 .mb-span-2 {
   grid-column: span 2;
 }

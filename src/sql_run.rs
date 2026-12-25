@@ -2882,7 +2882,11 @@ fn find_source(
 ) -> Result<crate::project::SourceChoice, Error> {
     crate::project::data_source_choices(project)
         .into_iter()
-        .find(|choice| choice.source.source_id == source_id)
+        // 页面还拿着旧 id 时，数据源可能已经连上、换成了宿主的 id，按名称找。
+        .find(|choice| {
+            choice.source.source_id == source_id
+                || source_id.strip_prefix(CONFIG_ID_PREFIX) == Some(&choice.source.name)
+        })
         .ok_or_else(|| Error::Invalid(tr!("请选择数据源", "Choose a data source")))
 }
 
@@ -2902,6 +2906,23 @@ fn ensure_connected(
             choice.source.name
         )))
     }
+}
+
+/// 配置文件里的数据源还没在宿主登记，没有连接 id，用名称代替。
+const CONFIG_ID_PREFIX: &str = "config:";
+
+/// 项目配置文件里的数据源（不含生产配置），dev 在前。
+pub fn config_sources(project: &openidea_plugin::Project) -> Vec<ConnectedDataSource> {
+    discover_configs(project)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|config| ConnectedDataSource {
+            source_id: format!("{CONFIG_ID_PREFIX}{}", config.source.name),
+            name: config.source.name,
+            driver: config.source.driver,
+            database: config.source.database,
+        })
+        .collect()
 }
 
 /// 连接插件自己建的数据源，返回宿主的连接 id。

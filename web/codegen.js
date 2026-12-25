@@ -1,4 +1,5 @@
 import { bridge } from "./bridge.js";
+import { bindCombo, comboHtml } from "./combo.js";
 import { text } from "./i18n.js";
 import { errorMessage, escapeHtml } from "./util.js";
 
@@ -182,9 +183,11 @@ async function loadSchemas(root, appState) {
   try {
     const response = await bridge.rpc("codegenSchemas", { sourceId: state.sourceId });
     state.schemas = response.schemas || [];
-    state.schema = state.schemas[0] || "";
+    // 刷新后保留原来选的；第一次优先 public。
+    if (!state.schemas.includes(state.schema)) {
+      state.schema = state.schemas.includes("public") ? "public" : state.schemas[0] || "";
+    }
     state.tables = [];
-    state.table = "";
     state.tableInfo = null;
     state.files = [];
     state.previewed = false;
@@ -206,7 +209,8 @@ async function loadTables(root, appState) {
       schema: state.schema,
     });
     state.tables = response.tables || [];
-    state.table = state.tables[0]?.name || "";
+    // 不替用户选表：自动选中第一张，容易没留意就生成了它。
+    if (!state.tables.some((table) => table.name === state.table)) state.table = "";
     state.tableInfo = null;
     state.files = [];
     state.previewed = false;
@@ -248,7 +252,7 @@ function sourceCard(zh) {
       <div class="mb-grid">
         <label class="mb-field">
           <span>${text(zh, "数据源", "Source")}</span>
-          <select id="cg-source" class="mb-select">
+          <select id="cg-source" class="mb-select" ${state.sources.length ? "" : "disabled"}>
             ${state.sources
               .map(
                 (source) =>
@@ -259,25 +263,11 @@ function sourceCard(zh) {
         </label>
         <label class="mb-field">
           <span>Schema</span>
-          <select id="cg-schema" class="mb-select" ${state.schemas.length ? "" : "disabled"}>
-            ${state.schemas
-              .map(
-                (schema) =>
-                  `<option value="${escapeHtml(schema)}" ${schema === state.schema ? "selected" : ""}>${escapeHtml(schema)}</option>`,
-              )
-              .join("")}
-          </select>
+          ${comboHtml("cg-schema", state.schema, text(zh, "输入搜索", "Type to search"), !state.schemas.length)}
         </label>
         <label class="mb-field mb-span-2">
-          <span>${text(zh, "数据表", "Table")}</span>
-          <select id="cg-table" class="mb-select" ${state.tables.length ? "" : "disabled"}>
-            ${state.tables
-              .map(
-                (table) =>
-                  `<option value="${escapeHtml(table.name)}" ${table.name === state.table ? "selected" : ""}>${escapeHtml(table.name)}${table.comment ? ` · ${escapeHtml(table.comment)}` : ""}</option>`,
-              )
-              .join("")}
-          </select>
+          <span>${text(zh, "数据表", "Table")}${state.tables.length ? ` (${state.tables.length})` : ""}</span>
+          ${comboHtml("cg-table", state.table, text(zh, "选择数据表，可输入表名或注释搜索", "Choose a table. Type a name or comment to search"), !state.tables.length)}
         </label>
       </div>
       ${connectNotice(zh)}
@@ -286,8 +276,8 @@ function sourceCard(zh) {
         !state.sources.length && !state.loading
           ? `<div class="mb-empty">${text(
               zh,
-              "没有已连接的数据源，请先在 Database 工具窗口连接。",
-              "No connected source. Connect one in the Database tool window first.",
+              "项目配置文件里没有找到数据源（不读取生产配置）。可以在 Database 工具窗口连接一个，再点刷新索引。",
+              "No data source was found in the project's configuration (production is never read). Connect one in the Database tool window, then refresh.",
             )}</div>`
           : ""
       }
@@ -482,24 +472,22 @@ function bind(root, appState) {
       await loadSchemas(root, appState);
     };
   }
-  if (schema) {
-    schema.onchange = async () => {
-      state.schema = schema.value;
-      state.table = "";
-      state.tableInfo = null;
-      state.files = [];
-      state.previewed = false;
-      await loadTables(root, appState);
-    };
-  }
-  if (table) {
-    table.onchange = async () => {
-      state.table = table.value;
-      state.files = [];
-      state.previewed = false;
-      await loadTable(root, appState);
-    };
-  }
+  const zh = appState.isZh;
+  bindCombo(schema, state.schemas.map((name) => ({ value: name })), state.schema, zh, async (value) => {
+    state.schema = value;
+    state.table = "";
+    state.tableInfo = null;
+    state.files = [];
+    state.previewed = false;
+    await loadTables(root, appState);
+  });
+  const tables = state.tables.map((item) => ({ value: item.name, detail: item.comment }));
+  bindCombo(table, tables, state.table, zh, async (value) => {
+    state.table = value;
+    state.files = [];
+    state.previewed = false;
+    await loadTable(root, appState);
+  });
   root.querySelectorAll("[data-setting]").forEach((input) => {
     input.oninput = () => {
       const key = input.dataset.setting;

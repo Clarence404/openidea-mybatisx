@@ -66,6 +66,7 @@ impl Views for PanelView {
                         | "executeSql"
                         | "openInDbConsole"
                         | "dynamicParams"
+                        | "codegenOptions"
                         | "codegenConnect"
                         | "codegenSchemas"
                         | "codegenTables"
@@ -1079,6 +1080,35 @@ public class UserQueryService {
             assert!(!error.contains("denied"), "{sql}: {error}");
         }
         assert!(run("select 1").is_ok());
+    }
+
+    #[test]
+    fn codegen_lists_sources_of_the_project_configuration() {
+        let mock = MockHost::install();
+        // 若依的写法：url 在 druid.master 下面，slave 是空的。
+        let yml = |db: &str| {
+            format!(
+                "spring:\n  datasource:\n    type: com.alibaba.druid.pool.DruidDataSource\n    druid:\n      master:\n        url: jdbc:mysql://localhost:3306/{db}?useSSL=false\n        username: demo\n      slave:\n        enabled: false\n        url:\n"
+            )
+        };
+        mock.add_file(
+            "ruoyi-admin/src/main/resources/application-dev.yml",
+            &yml("shop-dev"),
+        );
+        mock.add_file(
+            "ruoyi-admin/src/main/resources/application-prod.yml",
+            &yml("shop"),
+        );
+        let options = codegen_options(&mock.invocation()).unwrap();
+        let sources = options["sources"].as_array().unwrap();
+        assert_eq!(sources.len(), 1, "生产配置不列出：{sources:?}");
+        assert_eq!(sources[0]["driver"], "mysql");
+        assert_eq!(sources[0]["connected"], false);
+        let name = sources[0]["name"].as_str().unwrap();
+        assert!(
+            name.starts_with("MyBatisX / ") && name.contains("application-dev.yml"),
+            "{name}"
+        );
     }
 
     #[test]

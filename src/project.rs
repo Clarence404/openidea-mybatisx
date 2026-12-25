@@ -37,10 +37,26 @@ pub struct SourceChoice {
     pub connected: bool,
 }
 
-/// 工程的数据源：已连接的在前，再加上 `.openidea` 里配置了但还没连接的。
+/// 工程的数据源：连接过的，再加上项目配置文件（`application-dev.yml` 等）里写着、还没连接过的。
+///
+/// 只列出来，连不连由用户点。
+pub fn data_source_choices(project: &Project) -> Vec<SourceChoice> {
+    let mut out = registered_sources(project);
+    for source in crate::sql_run::config_sources(project) {
+        if !out.iter().any(|c| c.source.name == source.name) {
+            out.push(SourceChoice {
+                source,
+                connected: false,
+            });
+        }
+    }
+    out
+}
+
+/// 已连接的在前，再加上 `.openidea` 里登记了但还没连接的。
 ///
 /// 配置文件不含密码。没连接的读不了表结构，由页面提示用户连接，这里不自动连。
-pub fn data_source_choices(project: &Project) -> Vec<SourceChoice> {
+fn registered_sources(project: &Project) -> Vec<SourceChoice> {
     let mut out: Vec<_> = project
         .connected_data_sources()
         .unwrap_or_default()
@@ -66,7 +82,7 @@ pub fn data_source_choices(project: &Project) -> Vec<SourceChoice> {
 
 /// 已经连接、可以直接读表结构的数据源。
 pub fn connected_data_sources(project: &Project) -> Vec<ConnectedDataSource> {
-    data_source_choices(project)
+    registered_sources(project)
         .into_iter()
         .filter(|choice| choice.connected)
         .map(|choice| choice.source)
