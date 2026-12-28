@@ -31,4 +31,4 @@
 
 [文档和源码](https://github.com/Clarence404/openidea-mybatisx) · [反馈问题](https://github.com/Clarence404/openidea-mybatisx/issues)
 
-基于 iSaddam 的 [MyBatisX-R](https://github.com/iSaddam/OpenIdea-MybatisX)，图标和方法名规则来自 [MybatisX](https://github.com/baomidou/MybatisX)。本插件与这两个项目没有隶属关系。
+基于 iSaddam 的 [MyBatisX-R](https://github.com/iSaddam/OpenIdea-MybatisX)，图标和方法名规则来自 [MybatisX](https://github.com/baomidou/MybatisX)（也常写作 MyBatis-X、MyBatis X）。本插件与这两个项目没有隶属关系。

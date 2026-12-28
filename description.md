@@ -31,4 +31,4 @@ Install either this plugin or MyBatisX-R, not both, or every icon appears twice.
 
 [Documentation and source](https://github.com/Clarence404/openidea-mybatisx) · [Report a problem](https://github.com/Clarence404/openidea-mybatisx/issues)
 
-Based on [MyBatisX-R](https://github.com/iSaddam/OpenIdea-MybatisX) by iSaddam. The icons and the rules for method names come from [MybatisX](https://github.com/baomidou/MybatisX). This plugin is not affiliated with either project.
+Based on [MyBatisX-R](https://github.com/iSaddam/OpenIdea-MybatisX) by iSaddam. The icons and the rules for method names come from [MybatisX](https://github.com/baomidou/MybatisX), also spelled MyBatis-X or MyBatis X. This plugin is not affiliated with either project.
