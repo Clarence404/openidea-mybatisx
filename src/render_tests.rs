@@ -1118,10 +1118,90 @@ fn formatting_a_file_keeps_literals_and_the_last_newline() {
         "select * from (\nselect 1\nfrom t\n) x\nwhere a in (\n1,\n2\n)",
         "select case\nwhen a then (1)\nend\nfrom t\n\n\n\nwhere (a)\nand (\nb = '('\n)\n",
         "create table t (\nid int, -- (\nname varchar(20)\n);\nselect 'x\n  y'\n",
+        "/*\n*/ select a\n b\n  end",
     ] {
         let once = format_sql(source);
         assert_eq!(format_sql(&once), once, "{source}");
     }
+}
+
+/// 排一次的结果；再排一次不能有变化。
+fn script(source: &str) -> String {
+    let once = format_sql(source);
+    assert_eq!(format_sql(&once), once, "{source}");
+    once
+}
+
+#[test]
+fn rows_and_table_options_do_not_shift_the_rest_of_a_script() {
+    assert_eq!(
+        script(
+            "delete from t;\n\ninsert into t (id, name) values\n(1, 'a'),\n(2, 'b (');\n\ncreate table u (\n  id bigint, -- (\n  primary key (id)\n) engine=innodb comment='(';\nupdate u set id = 1;\n"
+        ),
+        "DELETE FROM t;\n\nINSERT INTO t (id, name) VALUES\n(1, 'a'),\n(2, 'b (');\n\ncreate table u (\n    id bigint, -- (\n    primary key (id)\n) engine=innodb comment='(';\nUPDATE u SET id = 1;\n"
+    );
+    // 字符串跨行时，后半行里的 `);` 也算数。
+    assert_eq!(
+        script("insert into t values ('a (\n  b);', 1);\ninsert into t values (2);"),
+        "INSERT INTO t VALUES ('a (\n  b);', 1);\nINSERT INTO t VALUES (2);"
+    );
+}
+
+#[test]
+fn every_statement_of_a_script_starts_afresh() {
+    // 查询后面没写分号时，GO、空行和顶格写的 SELECT、END 之类也表示新的一条。
+    assert_eq!(
+        script(
+            "select a\nfrom t\ngo\ncreate table u\n(\nid int\n)\non [primary]\ngo\nselect b\nfrom t\n\n-- 说明\nexec p\nbegin\nselect c\nfrom t\nupdate t set c = 1\nselect d\nfrom t\nend"
+        ),
+        "SELECT a\n    FROM t\ngo\ncreate table u\n(\n    id int\n)\nON [primary]\ngo\nSELECT b\n    FROM t\n\n-- 说明\nexec p\nbegin\nSELECT c\n    FROM t\nUPDATE t SET c = 1\nSELECT d\n    FROM t\nend"
+    );
+}
+
+#[test]
+fn indented_lines_outside_queries_stay_one_level_in() {
+    // 看不出是续行还是新语句，也看不出在不在存储过程里，所以照原来有没有缩进。
+    assert_eq!(
+        script(
+            "exec p\n      'a', N'b';\nalter table t\n  alter column c drop not null,\n  add constraint k primary key (id);\nupdate t set\n\ta = 1\nwhere id = 1;"
+        ),
+        "exec p\n    'a', N'b';\nalter table t\n    alter column c drop NOT NULL,\n    add constraint k primary key (id);\nUPDATE t SET\n    a = 1\nWHERE id = 1;"
+    );
+    assert_eq!(
+        script(
+            "create procedure p()\nbegin\n  declare a int;\n  select b\n  from t;\n  if a = 1 then\n    set a = 2;\n  end if;\nend;\n/\ndrop table t;"
+        ),
+        "create procedure p()\nbegin\n    declare a int;\n    SELECT b\n    FROM t;\n    if a = 1 THEN\n    SET a = 2;\n    end if;\nend;\n/\ndrop table t;"
+    );
+    // 整段一起缩进过，比如从 Java 代码里复制来的，只看彼此的位置。
+    assert_eq!(
+        script("    update t set\n      a = 1\n    where b = 2;\n    delete from u;"),
+        "UPDATE t SET\n    a = 1\nWHERE b = 2;\nDELETE FROM u;"
+    );
+}
+
+#[test]
+fn lines_in_parentheses_are_one_level_below_the_line_that_opened_them() {
+    assert_eq!(
+        script(
+            "select * from a\nwhere id in (\nselect b.id from b\nwhere b.x in ((1),\n(2))\n)\nand y = 1;\nselect 1"
+        ),
+        "SELECT * FROM a\n    WHERE id IN (\n        SELECT b.id FROM b\n        WHERE b.x IN ((1),\n            (2))\n    )\n    AND y = 1;\nSELECT 1"
+    );
+    assert_eq!(
+        script("with a as (\nselect 1\n),\nb as (\nselect 2\n)\nselect * from a, b"),
+        "with a AS (\n    SELECT 1\n),\nb AS (\n    SELECT 2\n)\nSELECT * FROM a, b"
+    );
+}
+
+/// mysqldump 把一张表的数据写在一行里，几百 KB 很平常；命令超过 5 秒会被宿主中断。
+#[test]
+fn a_very_long_line_is_formatted_quickly() {
+    let rows = "(1,'name','2024-01-01 10:00:00',NULL),".repeat(5400);
+    let started = std::time::Instant::now();
+    format_sql(&format!("insert into t values {rows}(2,'x');"));
+    let took = started.elapsed();
+    assert!(took.as_secs() < 1, "{} KB: {took:?}", rows.len() / 1024);
 }
 
 #[test]

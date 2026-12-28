@@ -25,7 +25,12 @@ pub fn format_range(text: &str, start: usize, end: usize) -> String {
     let kept = |at: usize| kinds.get(at).is_some_and(|kind| *kind != Kind::Code);
     let newline = newline_of(text);
     let mut out = String::new();
-    let mut indent = 0usize;
+    // 每个还没闭合的左括号所在的那一行缩进几层。
+    let mut open: Vec<usize> = Vec::new();
+    // 正在写一条查询：它从第二行起都缩进一层。
+    let mut query = false;
+    // 原文里各条语句最靠左的位置。
+    let mut margin = usize::MAX;
     let mut at = start;
     // 上一行的换行在字符串或注释里面时，这一行开头的空白属于它的内容。
     let mut inside = start > 0 && kept(start) && kept(start - 1);
@@ -33,19 +38,14 @@ pub fn format_range(text: &str, start: usize, end: usize) -> String {
         let (from, to) = (at, at + raw.trim_end_matches(['\r', '\n']).len());
         at += raw.len();
         let continues = raw.ends_with('\n') && kept(at - 1);
+        let continued = std::mem::replace(&mut inside, continues);
         let mut line = &upper[from..to];
         if !continues {
             line = line.trim_end();
         }
-        if inside {
-            out.push_str(line);
-            out.push_str(newline);
-            inside = continues;
-            continue;
-        }
-        inside = continues;
-        line = line.trim_start();
-        if line.is_empty() {
+        if !continued && line.is_empty() {
+            // 没写分号的查询靠空行分开。
+            query &= !open.is_empty();
             if !out.is_empty() && !out.ends_with(&newline.repeat(2)) {
                 out.push_str(newline);
             }
@@ -60,31 +60,74 @@ pub fn format_range(text: &str, start: usize, end: usize) -> String {
                 Kind::Comment => ' ',
             })
             .collect();
-        let code = code.trim();
-        let first = code.split(|c: char| !is_word(c)).next().unwrap_or_default();
-        let closes = code.starts_with(')') || first == "END";
-        out.push_str(&"    ".repeat(indent.saturating_sub(usize::from(closes))));
+        // SQL Server 的 GO、Oracle 的 `/` 单独占一行，和分号一样结束语句。
+        let code = match code.trim() {
+            "GO" | "/" => ";",
+            code => code,
+        };
+        // 接在跨行的注释或字符串后面的内容，看不出它在哪一列，不当作一行的开头。
+        let first = if continued {
+            ""
+        } else {
+            code.split(|c: char| !is_word(c)).next().unwrap_or_default()
+        };
+        let mut indented = false;
+        if open.is_empty() && !continued {
+            let column = line.len() - line.trim_start().len();
+            indented = column > margin;
+            if !code.is_empty() {
+                margin = margin.min(column);
+            }
+            // 前一条查询没写分号，这一条顶格写，也是新的语句。
+            query &= indented || !STATEMENTS.contains(&first);
+        }
+        let closing = code.len() - code.trim_start_matches(')').len();
+        let level = if code.starts_with(';') {
+            0
+        } else if closing > 0 && !open.is_empty() {
+            // 右括号和左括号所在的那一行对齐。
+            open[open.len().saturating_sub(closing)]
+        } else if let Some(level) = open.last() {
+            level + 1
+        } else {
+            // 别的语句看不出哪几行是续行、哪几行在存储过程里面，照原来有没有缩进。
+            usize::from(query || indented)
+        };
+        if !continued {
+            out.push_str(&"    ".repeat(level));
+            line = line.trim_start();
+        }
         out.push_str(line);
         out.push_str(newline);
-        if code.starts_with('(') || code.ends_with('(') {
-            indent += 1;
-        }
-        if code.ends_with(')') {
-            indent = indent.saturating_sub(1);
-        }
-        if first == "END" {
-            indent = indent.saturating_sub(1);
-        }
-        if matches!(
-            first,
-            "SELECT" | "FROM" | "WHERE" | "GROUP" | "ORDER" | "HAVING" | "UNION"
-        ) {
-            indent = 1;
+        query |= open.is_empty() && CLAUSES.contains(&first);
+        for ch in code.chars() {
+            match ch {
+                '(' => open.push(level),
+                ')' => {
+                    open.pop();
+                }
+                ';' => {
+                    open.clear();
+                    query = false;
+                }
+                _ => {}
+            }
         }
     }
     out.truncate(out.trim_end().len());
     out
 }
+
+/// 顶格写时开始新的语句。
+const STATEMENTS: &[&str] = &[
+    "SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "CREATE", "ALTER", "DROP", "SET", "EXEC",
+    "DECLARE", "BEGIN", "END",
+];
+
+/// 查询的各个子句。
+const CLAUSES: &[&str] = &[
+    "SELECT", "FROM", "WHERE", "GROUP", "ORDER", "HAVING", "UNION",
+];
 
 fn newline_of(text: &str) -> &'static str {
     if text.contains("\r\n") { "\r\n" } else { "\n" }
@@ -177,7 +220,8 @@ fn scan(sql: &str, backslash: bool) -> Vec<Kind> {
                 .find(close)
                 .map_or(rest.len(), |i| from + i + close.len())
         };
-        let line_end = rest.find(['\r', '\n']).unwrap_or(rest.len());
+        // 用到时才找：每个字符都找一遍的话，一行几百 KB 要几十秒。
+        let line_end = || rest.find(['\r', '\n']).unwrap_or(rest.len());
         let (len, kind) = match ch {
             '#' | '$' if rest[1..].starts_with('{') => (until(2, "}"), Kind::Literal),
             '\'' | '"' | '`' => (quoted_len(rest, ch, backslash), Kind::Literal),
@@ -186,10 +230,10 @@ fn scan(sql: &str, backslash: bool) -> Vec<Kind> {
                 Some(tag) => (until(tag.len(), tag), Kind::Literal),
                 None => (1, Kind::Code),
             },
-            '-' if rest.starts_with("--") => (line_end, Kind::Comment),
+            '-' if rest.starts_with("--") => (line_end(), Kind::Comment),
             '/' if rest.starts_with("/*") => (until(2, "*/"), Kind::Comment),
             // MySQL 的 `#` 注释；PostgreSQL 的 `#>`、`#-` 是运算符。
-            '#' if !rest[1..].starts_with(['>', '-']) => (line_end, Kind::Comment),
+            '#' if !rest[1..].starts_with(['>', '-']) => (line_end(), Kind::Comment),
             _ => (ch.len_utf8(), Kind::Code),
         };
         out[at..at + len].fill(kind);
