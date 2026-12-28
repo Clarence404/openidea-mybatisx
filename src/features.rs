@@ -203,6 +203,13 @@ impl FeatureProvider {
         if let Some(reference) = references.find(|r| (r.start..=r.end).contains(&byte)) {
             return reference_targets(&project, doc, &xml, &reference);
         }
+        // 反过来，在 `<sql id>`、`<resultMap id>` 上跳到用到它的地方。
+        for kind in [RefKind::Fragment, RefKind::ResultMap] {
+            let mut ids = xml.targets(kind).iter().filter_map(|node| node.attr("id"));
+            if let Some(id) = ids.find(|id| (id.value_start..=id.value_end).contains(&byte)) {
+                return usages(&project, doc, &xml, namespace, kind, &id.value);
+            }
+        }
         let mapper = JavaFile::of_namespace(&project, namespace);
         // resultMap 里的列名、属性名跳到那一层对象的字段或 getter。
         let scopes = object_scopes(&doc.text, byte);
@@ -226,10 +233,23 @@ impl FeatureProvider {
             return Vec::new();
         };
         let methods = MapperMethods::of(&project, mapper);
+        let on_id = byte >= id.value_start && byte <= id.value_end;
         let Some((file, method)) = methods.find(&id.value) else {
-            return Vec::new();
+            // 只给嵌套 `select="…"` 用的语句没有对应的方法。
+            return if on_id {
+                usages(
+                    &project,
+                    doc,
+                    &xml,
+                    namespace,
+                    RefKind::Statement,
+                    &id.value,
+                )
+            } else {
+                Vec::new()
+            };
         };
-        if byte >= id.value_start && byte <= id.value_end {
+        if on_id {
             return vec![file.location(method.name_start, method.name_end)];
         }
         resolve_xml_property(&project, file, method, &doc.text, byte)
@@ -281,6 +301,52 @@ fn xml_targets(
         return named;
     }
     locations(find_xmls(project, namespace))
+}
+
+/// 引用这个 id 的地方：同一个 namespace 里直接写 id，别的 Mapper 里带着 namespace。
+fn usages(
+    project: &openidea_plugin::Project,
+    doc: &Document,
+    xml: &MapperXml,
+    namespace: &str,
+    kind: RefKind,
+    id: &str,
+) -> Vec<Location> {
+    let in_file = |path: &str, text: &str, xml: &MapperXml| -> Vec<Location> {
+        let own = xml.namespace.as_deref().unwrap_or("");
+        xml.references()
+            .iter()
+            .filter(|r| r.kind == kind && r.id == id && r.namespace.unwrap_or(own) == namespace)
+            .map(|r| Location {
+                path: path.to_owned(),
+                range: range(text, r.id_start, r.end),
+            })
+            .collect()
+    };
+    // 没保存的修改以编辑器里的为准。
+    let mut out = in_file(&doc.path, &doc.text, xml);
+    let mut paths: BTreeSet<String> = find_xmls(project, namespace)
+        .files
+        .into_iter()
+        .map(|file| file.path)
+        .collect();
+    let full = format!("{namespace}.{id}");
+    let hits = cached_search(project, &full, &["*.xml"]).unwrap_or_default();
+    let root = project.root().unwrap_or_default();
+    paths.extend(
+        hits.into_iter()
+            .map(|hit| hit.location.path)
+            .filter(|path| !crate::project::is_build_output(&root, path)),
+    );
+    paths.remove(&doc.path);
+    for path in paths {
+        if let Ok(text) = project.read_file(&path)
+            && let Some(xml) = parse_mapper(&text)
+        {
+            out.extend(in_file(&path, &text, &xml));
+        }
+    }
+    out
 }
 
 fn reference_targets(

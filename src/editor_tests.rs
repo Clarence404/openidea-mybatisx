@@ -506,6 +506,56 @@ fn references_go_to_what_they_name() {
 }
 
 #[test]
+fn an_id_goes_back_to_where_it_is_used() {
+    let xml = mapper_xml(
+        "<sql id=\"cols\">id</sql>\n<sql id=\"idle\">x</sql>\n<resultMap id=\"base\" type=\"b.User\"/>\n<resultMap id=\"m\" extends=\"base\" type=\"b.User\"/>\n<select id=\"one\" resultMap=\"base\">SELECT <include refid=\"cols\"/></select>\n<select id=\"two\" resultMap=\"m\">SELECT <include refid=\"cols\"/></select>\n<select id=\"cols\" resultType=\"int\">SELECT 1</select>",
+    );
+    let _host = host(&[
+        (XML, &xml),
+        (JAVA, &mapper("  User one();\n  User two();\n  int cols();")),
+        // 同一个 Mapper 的另一个文件、别的 Mapper，和一个同名但不相干的。
+        (
+            "/p/r/more.xml",
+            &mapper_xml("<select id=\"three\">SELECT <include refid=\"cols\"/></select>"),
+        ),
+        (
+            "/p/r/dept.xml",
+            "<mapper namespace=\"a.DeptMapper\">\n<sql id=\"cols\">x</sql>\n<select id=\"d\">SELECT <include refid=\"cols\"/>,\n<include refid=\"a.UserMapper.cols\"/></select></mapper>",
+        ),
+    ]);
+    let at = |mark: &str, word: &str| {
+        let mut found = targets(XML, &xml, caret(&xml, mark, word));
+        found.sort();
+        found
+    };
+    let here = |line| (XML.to_owned(), line);
+    assert_eq!(
+        at("<sql id=\"cols", "cols"),
+        [
+            here(5),
+            here(6),
+            ("/p/r/dept.xml".to_owned(), 3),
+            ("/p/r/more.xml".to_owned(), 1),
+        ]
+    );
+    assert_eq!(at("<resultMap id=\"base", "base"), [here(4), here(5)]);
+    assert_eq!(at("<resultMap id=\"m", "m\""), [here(6)]);
+    assert!(at("<sql id=\"idle", "idle").is_empty());
+    // 语句的 id 仍然跳到方法。
+    assert_eq!(at("<select id=\"cols", "cols"), [(JAVA.to_owned(), 4)]);
+}
+
+#[test]
+fn a_nested_query_goes_back_to_its_caller() {
+    let xml = mapper_xml(
+        "<resultMap id=\"m\" type=\"b.User\"><collection property=\"roles\" select=\"rolesOf\"/></resultMap>\n<select id=\"rolesOf\">SELECT 1</select>",
+    );
+    let _host = host(&[(XML, &xml), (JAVA, &mapper(""))]);
+    let at = caret(&xml, "<select id=\"rolesOf", "rolesOf");
+    assert_eq!(targets(XML, &xml, at), [(XML.to_owned(), 1)]);
+}
+
+#[test]
 fn an_inherited_statement_goes_to_the_parent_interface() {
     let own = "package a;\npublic interface UserMapper extends CommonMapper<User> {}";
     let common = "package a;\npublic interface CommonMapper<T> {\n  default int save() { return save(null); }\n  int save(T row);\n}";

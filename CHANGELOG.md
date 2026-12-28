@@ -17,7 +17,8 @@ Code generation
 
 Editor
 
-- Go to definition for `refid`, `resultMap`, `extends` and `select`, also in other mappers.
+- Go to definition for `refid`, `resultMap`, `extends` and `select`, also in other mappers. On a `<sql>` or
+  `<resultMap>` id it goes back to where the id is used.
 - Inspections read every XML of a mapper and its parent interfaces. Nested `select=` queries, inherited methods,
   PageHelper's `_COUNT`, MapStruct and Spring Data interfaces are no longer reported.
 - Comparing a number with `''` is found in query objects and at every place in a condition.

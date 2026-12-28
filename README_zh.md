@@ -17,6 +17,14 @@
 
 图标来自后台索引，不用现查。没写 `@Mapper` 的接口，名字以 `Mapper`、`Dao` 结尾或在 `mapper`、`dao` 包下也算。
 
+## XML 里的跳转
+
+按住 Ctrl 点击：
+
+- `refid`、`resultMap`、`extends`、`select`：跳到定义，写了 namespace 的跳到别的 Mapper。
+- `<sql id>`、`<resultMap id>`：反过来跳到用到它的地方，有多处时列出来选。
+- `<select id>` 等语句：跳到 Mapper 方法。
+
 ## 按方法名生成 SQL
 
 在 Mapper 接口里直接写方法名，边写边按实体字段提示；写完按 `Alt+Enter` 选「按方法名生成 SQL」，

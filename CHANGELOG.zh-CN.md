@@ -15,7 +15,8 @@
 
 编辑器
 
-- `refid`、`resultMap`、`extends`、`select` 可以跳转到定义，也能跳到别的 Mapper。
+- `refid`、`resultMap`、`extends`、`select` 可以跳转到定义，也能跳到别的 Mapper；在 `<sql>`、`<resultMap>`
+  的 id 上可以反过来跳到用到它的地方。
 - 检查会看同一个 Mapper 的全部 XML 和父接口。嵌套的 `select=`、继承的方法、PageHelper 的 `_COUNT`、
   MapStruct 和 Spring Data 的接口不再误报。
 - 数值和 `''` 比较的检查覆盖查询对象和条件里的每个位置。

@@ -13,6 +13,8 @@ with several hundred mappers.
 
 - **Birds in the gutter** lead between mapper methods, interfaces and injected mapper fields and
   their XML statements.
+- **Ctrl+click in the XML** goes from `refid`, `resultMap`, `extends` and `select` to their definition, and from
+  a `<sql>` or `<resultMap>` id back to its uses.
 - **SQL from method names**: type `selectByIdAndAgeAfter` in a mapper, completed from the entity's
   fields, then press `Alt+Enter` to write the declaration, its imports and the XML statement.
 - **From MyBatisX-R**: XML completion and inspections, `@Param` generation, rename, SQL
