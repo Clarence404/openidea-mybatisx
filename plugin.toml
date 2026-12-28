@@ -77,7 +77,6 @@ title = "Run MyBatis SQL"
 web = "web/sql-params.html"
 width = 560
 height = 460
-popup = true
 
 [[contributes.dialogs]]
 id = "sql-results"
@@ -85,7 +84,6 @@ title = "MyBatis SQL Results"
 web = "web/sql-results.html"
 width = 1080
 height = 700
-popup = true
 
 # 不写 patterns：由 src/file_icons.rs 按文件内容逐个指定。
 [[contributes.fileIcons]]

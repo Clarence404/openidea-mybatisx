@@ -2,7 +2,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use openidea_plugin::{
-    ConnectedDataSource, Error, Invocation, NotificationLevel, PluginDataSource, host,
+    ConnectedDataSource, DatabaseQueryResult, Error, Invocation, NotificationLevel,
+    PluginDataSource, host,
 };
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -1596,28 +1597,11 @@ fn execute_rendered(
     let project = ctx
         .project()
         .ok_or_else(|| Error::Invalid(tr!("没有打开的项目", "No project is open")))?;
-    let source_id = match connect_config(&project, config) {
-        Ok(source_id) => source_id,
-        Err(error) => {
-            host::notify(
-                NotificationLevel::Error,
-                &tr!("MyBatis SQL 连接失败", "MyBatis SQL: could not connect"),
-                &error.to_string(),
-            );
-            return Err(error);
-        }
-    };
-    let result = match project.database_execute_query(&source_id, sql, Some(100)) {
-        Ok(result) => result,
-        Err(error) => {
-            host::notify(
-                NotificationLevel::Error,
-                &tr!("MyBatis SQL 执行失败", "MyBatis SQL failed"),
-                &error.to_string(),
-            );
-            return Err(error);
-        }
-    };
+    let query = |id: &str| project.database_execute_query(id, sql, Some(100));
+    let result = query_config(&project, config, query).map_err(|(title, error)| {
+        host::notify(NotificationLevel::Error, &title, &error.to_string());
+        error
+    })?;
     host::notify(
         NotificationLevel::Info,
         &tr!("MyBatis SQL 已执行", "MyBatis SQL finished"),
@@ -1889,17 +1873,21 @@ fn discover_configs(project: &openidea_plugin::Project) -> Result<Vec<SqlConfig>
         };
         parsed.push(parse_config_file(&path, &relative, &text));
     }
-    // bootstrap 激活的环境对同目录的 application 也有效。
-    let production_directories: BTreeSet<_> = parsed
+    // Spring 把一个目录和它下面的 `config/` 一起读：一个公共文件激活了生产环境，别的公共文件也是生产在用的。
+    let folder = |file: &ParsedConfigFile| {
+        let directory = file.directory.as_str();
+        directory
+            .strip_suffix("/config")
+            .unwrap_or(directory)
+            .to_owned()
+    };
+    let production_folders: BTreeSet<_> = parsed
         .iter()
-        .filter(|file| {
-            file.prefix == "bootstrap" && file.profile.is_none() && file.activates_production
-        })
-        .map(|file| file.directory.clone())
+        .filter(|file| file.profile.is_none() && file.activates_production)
+        .map(folder)
         .collect();
     parsed.retain(|file| {
-        !file.production
-            && (file.profile.is_some() || !production_directories.contains(&file.directory))
+        !file.production && (file.profile.is_some() || !production_folders.contains(&folder(file)))
     });
 
     let mut groups: BTreeMap<(String, String), Vec<ParsedConfigFile>> = BTreeMap::new();
@@ -2121,20 +2109,37 @@ fn is_ignored_path(path: &str) -> bool {
         .any(|part| IGNORED_DIRS.contains(&part.to_ascii_lowercase().as_str()))
 }
 
+/// 放配置或部署文件的目录，里面的目录名是环境。
+const CONFIG_DIRS: &[&str] = &[
+    "resources",
+    "config",
+    "configs",
+    "conf",
+    "profile",
+    "profiles",
+    "env",
+    "envs",
+    "deploy",
+    "docker",
+    "k8s",
+];
+
 fn is_production_path(path: &str) -> bool {
-    // `online`、`pre` 也可能是模块名，只有在放配置的目录里才当环境名。
+    let path = path.replace('\\', "/").to_lowercase();
+    // `online`、`pre` 也可能是业务名：`src` 前面的是模块，在放配置的目录里才当环境名。
+    let modules = path
+        .rsplit_once("/src/")
+        .map_or(0, |(modules, _)| modules.split('/').count());
     let mut in_config_dir = false;
-    path.replace('\\', "/")
-        .to_lowercase()
-        .split('/')
-        .any(|segment| {
-            let production = segment == "release" || names_production(segment, in_config_dir);
-            in_config_dir |= matches!(
-                segment,
-                "resources" | "config" | "conf" | "profile" | "profiles" | "env" | "envs"
-            );
-            production
-        })
+    path.split('/').enumerate().any(|(at, name)| {
+        let words = || name.split(|ch: char| !ch.is_ascii_alphanumeric());
+        // `resources-online`、`src/main/online` 是环境，`online-edu/config` 是业务。
+        let folder = at >= modules;
+        in_config_dir |= CONFIG_DIRS.contains(&name)
+            || (folder && words().any(|word| CONFIG_DIRS.contains(&word)));
+        let environment = in_config_dir || (folder && words().count() == 1);
+        name == "release" || names_production(name, environment)
+    })
 }
 
 /// 小写的名字里有没有生产环境：`hc-prod`、`app_online`。`non-prod` 不算。
@@ -2239,7 +2244,14 @@ fn config_profile(path: &str) -> (&'static str, Option<String>) {
 
 fn parse_config_file(path: &str, relative: &str, text: &str) -> ParsedConfigFile {
     let (prefix, profile) = config_profile(path);
-    let mut documents = parse_config_documents(path, text);
+    // Windows 的编辑器可能在开头写 BOM，留着的话第一个键认不出来。
+    let mut documents = parse_config_documents(path, text.trim_start_matches('\u{feff}'));
+    // 限定云平台的段在开发机上不生效，里面多半是生产的地址。
+    documents.retain(|document| {
+        !["on-cloud-platform", "oncloudplatform"]
+            .iter()
+            .any(|key| document.contains_key(&format!("spring.config.activate.{key}")))
+    });
     // 占位符引用的属性可能写在同一个文件的公共部分：`active: ${env}`、`env: prod`。
     let mut shared = BTreeMap::new();
     for document in &documents {
@@ -2431,7 +2443,8 @@ fn document_activates_production(
         .iter()
         .filter_map(|key| values.get(*key))
         .any(|value| value.starts_with('{') && profile_expression_contains_production(value));
-    if inline {
+    let imports = listed_value(values, "spring.config.import");
+    if inline || imports.is_some_and(|files| profile_expression_contains_production(&files)) {
         return true;
     }
     [
@@ -2475,7 +2488,18 @@ fn doc_on_profile(values: &BTreeMap<String, String>) -> Option<String> {
         "spring.profiles",
     ]
     .iter()
-    .find_map(|key| listed_value(values, key))
+    .find_map(|key| listed_value(values, key).filter(|value| !value.is_empty()))
+    // `!prod` 的段等于公共部分：被它换掉的数据源，只有生产在用。
+    .filter(|expression| !excludes_only_production(expression))
+}
+
+/// `!prod`、`!prod & !uat`：除了生产都成立。
+fn excludes_only_production(expression: &str) -> bool {
+    !expression.contains([',', '|', '('])
+        && expression.to_lowercase().split('&').all(|term| {
+            let name = term.trim().strip_prefix('!');
+            name.is_some_and(|name| names_production(name, true))
+        })
 }
 
 fn active_profiles_from_values(values: &BTreeMap<String, String>) -> Result<Vec<String>, String> {
@@ -2657,6 +2681,9 @@ const DEFAULT_SOURCES: &[&str] = &["spring.datasource", "datasource", "db"];
 /// 连接池自己的配置，和外层写的是同一个数据源，优先于外层的。
 const POOLS: &[&str] = &["druid", "hikari", "dbcp2", "tomcat"];
 
+/// 列表里的一项把名字写在里面：`- name: slave`。
+const ITEM_NAMES: &[&str] = &["name", "key", "id", "code", "env", "profile"];
+
 /// 配置里的全部数据源，主数据源在最前，名字是生产环境的不要。
 fn data_sources(values: &BTreeMap<String, String>) -> Vec<DataSourceEntry> {
     let mut urls: BTreeMap<&str, (bool, &str)> = BTreeMap::new();
@@ -2676,6 +2703,9 @@ fn data_sources(values: &BTreeMap<String, String>) -> Vec<DataSourceEntry> {
         {
             continue;
         }
+        if item_names(values, base).any(|name| names_production(&name.to_lowercase(), true)) {
+            continue;
+        }
         let entry = urls.entry(base).or_insert((pooled, url));
         if pooled && !entry.0 {
             *entry = (true, url);
@@ -2692,7 +2722,9 @@ fn data_sources(values: &BTreeMap<String, String>) -> Vec<DataSourceEntry> {
             continue;
         }
         out.push(DataSourceEntry {
-            name: data_source_name(base),
+            name: item_names(values, base)
+                .next()
+                .map_or_else(|| data_source_name(base), str::to_owned),
             base: (*base).to_owned(),
             url: (*url).to_owned(),
         });
@@ -2721,6 +2753,19 @@ fn data_sources(values: &BTreeMap<String, String>) -> Vec<DataSourceEntry> {
     out
 }
 
+/// 列表里的一项（`list[0]`）自己写的名字。
+fn item_names<'a>(
+    values: &'a BTreeMap<String, String>,
+    base: &'a str,
+) -> impl Iterator<Item = &'a str> {
+    ITEM_NAMES
+        .iter()
+        .filter(move |_| base.ends_with(']'))
+        .filter_map(move |key| values.get(&format!("{base}.{key}")))
+        .map(String::as_str)
+        .filter(|name| !name.is_empty())
+}
+
 /// `spring.datasource.dynamic.datasource.slave`、`spring.datasource.druid.slave` 都叫 `slave`。
 fn data_source_name(base: &str) -> String {
     let parts: Vec<_> = base
@@ -2737,26 +2782,29 @@ fn data_source_name(base: &str) -> String {
     name.join(".")
 }
 
-/// 数据源的用户名或密码：先看它自己和连接池下面写的。
+/// 数据源的用户名或密码：先看它自己和连接池下面写的；写了但是空的，就是没有。
 ///
-/// 只有主数据源可以用没有名字的那份；别的数据源是另一台服务器，不能把主数据源的密码发过去。
+/// 只有主数据源可以用外层没有名字的那份；别的数据源是另一台服务器，不能把主数据源的密码发过去。
 fn credential(
     values: &BTreeMap<String, String>,
     base: &str,
     names: &[&str],
     primary: bool,
 ) -> Option<String> {
-    let shared = if primary { DEFAULT_SOURCES } else { &[] };
-    std::iter::once(&base).chain(shared).find_map(|base| {
+    let outer = DEFAULT_SOURCES.iter().copied().filter(|outer| {
+        let inside = base.strip_prefix(outer);
+        primary && inside.is_some_and(|rest| rest.starts_with('.'))
+    });
+    let given = std::iter::once(base).chain(outer).find_map(|base| {
         let pools = POOLS.iter().map(|pool| format!("{base}.{pool}"));
-        pools.chain([(*base).to_owned()]).find_map(|prefix| {
-            names
-                .iter()
-                .filter_map(|name| values.get(&format!("{prefix}.{name}")))
-                .find(|value| !value.is_empty())
-                .cloned()
-        })
-    })
+        let given: Vec<_> = pools
+            .chain([base.to_owned()])
+            .flat_map(|prefix| names.iter().map(move |name| format!("{prefix}.{name}")))
+            .filter_map(|key| values.get(&key))
+            .collect();
+        (!given.is_empty()).then_some(given)
+    })?;
+    given.into_iter().find(|value| !value.is_empty()).cloned()
 }
 
 /// 展开 `${name:default}`：先找配置里的同名属性，没有再用默认值；都没有时返回名字。
@@ -3051,7 +3099,8 @@ fn parse_authority_jdbc_url(driver: &str, rest: &str) -> Option<JdbcEndpoint> {
         .rsplit_once('@')
         .map_or(authority, |(_, host)| host);
     let host_port = host_port.split(',').next().unwrap_or(host_port);
-    let (host, port) = split_host_port(host_port)?;
+    // `address=(host=…)(password=…)`：MySQL 驱动认，这里不拆，也不能把里面的密码当成主机名。
+    let (host, port) = split_host_port(host_port).filter(|(host, _)| !host.contains('('))?;
     let database = rest
         .split('/')
         .nth(1)
@@ -3307,9 +3356,8 @@ fn split_host_port(endpoint: &str) -> Option<(String, Option<u16>)> {
         if host.is_empty() {
             return None;
         }
-        if let Ok(port) = port_str.parse::<u16>() {
-            return Some((host.to_owned(), Some(port)));
-        }
+        // `root:密码/…` 的 `/` 没转义时，冒号后面是密码的开头，不是端口。
+        return Some((host.to_owned(), Some(port_str.parse().ok()?)));
     }
     Some((endpoint.to_owned(), None))
 }
@@ -3447,72 +3495,120 @@ fn parse_yaml_documents(text: &str) -> Vec<BTreeMap<String, String>> {
     documents
 }
 
+/// 按缩进读一段 YAML：键用点连起来，列表里的一项是 `list[0].url`，一行一个值的列表用逗号连起来。
 fn parse_yaml_document(lines: &[&str]) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    let mut stack: Vec<(usize, String)> = Vec::new();
-    for line in lines {
+    let mut out = BTreeMap::<String, String>::new();
+    // 缩进、完整的键、是不是列表里的一项（缩进是 `-` 的位置）。
+    let mut stack = Vec::<(usize, String, bool)>::new();
+    let mut counts = BTreeMap::<String, usize>::new();
+    // 最后一个值的缩进和键：更深的行不是键时，是它换行写的部分；`|`、`>` 下面的全是。
+    let mut last = (usize::MAX, String::new());
+    let mut block = false;
+    'lines: for line in lines {
         let raw = line.trim_end();
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let indent = raw.len() - raw.trim_start().len();
-        if trimmed.starts_with('-')
-            && trimmed
-                .as_bytes()
-                .get(1)
-                .is_none_or(u8::is_ascii_whitespace)
-        {
-            if !stack.is_empty() {
-                let full = stack
-                    .iter()
-                    .map(|(_, key)| key.as_str())
-                    .collect::<Vec<_>>()
-                    .join(".");
-                let value = unquote_yaml_scalar(
-                    strip_comment_outside_quotes(trimmed[1..].trim(), true).trim(),
-                );
-                if !value.is_empty() {
-                    out.entry(full)
-                        .and_modify(|existing: &mut String| {
-                            if !existing.is_empty() {
-                                existing.push(',');
-                            }
-                            existing.push_str(&value);
-                        })
-                        .or_insert(value);
-                }
+        let mut text = raw.trim_start();
+        let mut indent = raw.len() - text.len();
+        block &= text.is_empty() || indent > last.0;
+        while let Some(rest) = yaml_item(text).filter(|_| !block) {
+            // 上一项到此为止；列表可以和它的键对齐，键要留着。
+            while stack
+                .last()
+                .is_some_and(|(level, _, item)| *level > indent || (*level == indent && *item))
+            {
+                stack.pop();
             }
+            let list = stack.last().map_or("", |(_, path, _)| path.as_str());
+            let list = list.to_owned();
+            let content = rest.trim_start();
+            let nested = content.is_empty() || content.starts_with('#');
+            let nested = nested || yaml_item(content).is_some();
+            let flow = content.starts_with(['{', '[']);
+            if !nested && (flow || split_yaml_key_value(content).is_none()) {
+                let value = yaml_scalar(content);
+                block = value.is_none();
+                last = (indent, list.clone());
+                let value = value.unwrap_or_default();
+                let values = out.entry(list).or_default();
+                if !values.is_empty() && !value.is_empty() {
+                    values.push(',');
+                }
+                values.push_str(&value);
+                continue 'lines;
+            }
+            let count = counts.entry(list.clone()).or_default();
+            stack.push((indent, format!("{list}[{count}]"), true));
+            *count += 1;
+            indent += text.len() - content.len();
+            text = content;
+        }
+        if text.is_empty() || (text.starts_with('#') && !block) {
             continue;
         }
-        let Some((key, value)) = split_yaml_key_value(trimmed) else {
+        let Some((key, value)) = split_yaml_key_value(text).filter(|_| !block) else {
+            if indent > last.0
+                && let Some(value) = out.get_mut(&last.1)
+            {
+                if !value.is_empty() {
+                    value.push(' ');
+                }
+                let more = yaml_scalar(text).filter(|_| !block);
+                value.push_str(more.as_deref().unwrap_or(text));
+            }
             continue;
         };
         let key = unquote_yaml_scalar(key.trim()).to_ascii_lowercase();
         if key.is_empty() {
             continue;
         }
-        while stack.last().is_some_and(|(level, _)| *level >= indent) {
+        while stack.last().is_some_and(|(level, ..)| *level >= indent) {
             stack.pop();
         }
-        let value = value.trim();
-        if value.is_empty() || value.starts_with('#') {
-            stack.push((indent, key));
-            continue;
+        let path = match stack.last() {
+            Some((_, parent, _)) => {
+                // 下面还有键，就不是空值。
+                out.remove(parent);
+                format!("{parent}.{key}")
+            }
+            None => key,
+        };
+        let value = yaml_scalar(value);
+        block = value.is_none();
+        let value = value.unwrap_or_default();
+        if value.is_empty() {
+            stack.push((indent, path.clone(), false));
         }
-        let mut full = stack
-            .iter()
-            .map(|(_, key)| key.as_str())
-            .collect::<Vec<_>>()
-            .join(".");
-        if !full.is_empty() {
-            full.push('.');
-        }
-        full.push_str(&key);
-        let value = strip_comment_outside_quotes(value, true).trim();
-        out.insert(full, unquote_yaml_scalar(value));
+        last = (indent, path.clone());
+        // 空值也要记下来：开发配置里的 `password:` 要盖掉公共配置里的密码。
+        out.insert(path, value);
     }
     out
+}
+
+/// 列表里的一项 `- …`，返回后面的内容。
+fn yaml_item(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix('-')?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then_some(rest)
+}
+
+/// 一个值去掉注释和引号之后的样子；`|`、`>` 表示写在后面几行，返回 `None`。
+fn yaml_scalar(text: &str) -> Option<String> {
+    let text = strip_comment_outside_quotes(text, true).trim();
+    // `&名字` 是给别处引用的记号，不是值。
+    let text = text.strip_prefix('&').map_or(text, |anchored| {
+        let value = anchored.split_once(char::is_whitespace);
+        value.map_or("", |(_, value)| value.trim())
+    });
+    let indicator = |c: char| matches!(c, '+' | '-' | '1'..='9');
+    let header = text.strip_prefix(['|', '>']);
+    if header.is_some_and(|rest| rest.chars().all(indicator)) {
+        return None;
+    }
+    Some(match text {
+        "~" | "null" | "Null" | "NULL" => String::new(),
+        // 引用的内容不去找，当成没有值的变量：不会当密码发出去，激活的环境也按说不清处理。
+        _ if text.starts_with('*') => format!("${{{text}}}"),
+        _ => unquote_yaml_scalar(text),
+    })
 }
 
 fn split_yaml_key_value(line: &str) -> Option<(&str, &str)> {
@@ -3522,7 +3618,13 @@ fn split_yaml_key_value(line: &str) -> Option<(&str, &str)> {
             Some(expected) if ch == expected => quote = None,
             Some(_) => {}
             None if ch == '\'' || ch == '"' => quote = Some(ch),
-            None if ch == ':' => return Some((&line[..index], &line[index + 1..])),
+            None if ch == ':' => {
+                let value = &line[index + 1..];
+                // `jdbc:mysql://…` 的冒号后面没有空白，是值的一部分。
+                if value.is_empty() || value.starts_with(char::is_whitespace) {
+                    return Some((&line[..index], value));
+                }
+            }
             None => {}
         }
     }
@@ -3630,9 +3732,16 @@ fn source_id(path: &str, endpoint: &JdbcEndpoint, user: Option<&str>) -> String 
         user,
         options,
     ]);
-    let digest = Sha256::digest(target.to_string());
-    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-    format!("{}-{hex}", source_id_prefix(path))
+    format!(
+        "{}-{}",
+        source_id_prefix(path),
+        sha256_hex(&target.to_string())
+    )
+}
+
+fn sha256_hex(text: &str) -> String {
+    let digest = Sha256::digest(text);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// 删除同一个配置文件以前的数据源，连同宿主保存的密码。
@@ -3662,8 +3771,12 @@ trait SourceHost {
     fn upsert(&self, config: &SqlConfig) -> Result<(), Error>;
     fn remove(&self, id: &str) -> Result<(), Error>;
     fn set_credential(&self, id: &str, password: &str) -> Result<(), Error>;
+    /// 上次用 `set_credential` 存的是不是这个密码。之后用户可能在 IDE 里填了别的，宿主不会告诉我们。
+    fn gave_credential(&self, id: &str, password: &str) -> bool;
     fn connect(&self, id: &str) -> Result<(), Error>;
     fn connected(&self) -> Result<Vec<ConnectedDataSource>, Error>;
+    /// 按 `source` 建的数据源连着时，它在宿主里的 id。
+    fn live(&self, source: &PluginDataSource) -> Result<Option<String>, Error>;
 }
 
 impl SourceHost for openidea_plugin::Project {
@@ -3674,10 +3787,17 @@ impl SourceHost for openidea_plugin::Project {
         upsert_config_source(self, config)
     }
     fn remove(&self, id: &str) -> Result<(), Error> {
+        let _ = host::storage::delete(&credential_key(self, id));
         self.remove_data_source(id)
     }
     fn set_credential(&self, id: &str, password: &str) -> Result<(), Error> {
-        self.set_data_source_credential(id, password)
+        self.set_data_source_credential(id, password)?;
+        let _ = host::storage::set(&credential_key(self, id), &credential_note(id, password));
+        Ok(())
+    }
+    fn gave_credential(&self, id: &str, password: &str) -> bool {
+        let note = host::storage::get(&credential_key(self, id));
+        note.is_ok_and(|note| note == Some(credential_note(id, password)))
     }
     fn connect(&self, id: &str) -> Result<(), Error> {
         self.connect_data_source(id)
@@ -3685,16 +3805,85 @@ impl SourceHost for openidea_plugin::Project {
     fn connected(&self) -> Result<Vec<ConnectedDataSource>, Error> {
         self.connected_data_sources()
     }
+    fn live(&self, source: &PluginDataSource) -> Result<Option<String>, Error> {
+        crate::project::live_source(self, source)
+    }
+}
+
+/// 插件的存储不分项目，两个项目的同一个数据源 id 也可能一样。
+fn credential_key(project: &openidea_plugin::Project, id: &str) -> String {
+    let root = project.root().unwrap_or_default();
+    format!("credential:{}", sha256_hex(&format!("{root}\n{id}")))
+}
+
+/// 只记摘要的 4 位：看得出密码变没变，推不出密码。
+fn credential_note(id: &str, password: &str) -> String {
+    sha256_hex(&format!("{id}\n{password}"))[..4].to_owned()
+}
+
+/// 配置里的密码，和上次存进宿主的一样时是 `None`：不能盖掉用户后来在 IDE 里填的。
+fn new_password<'a>(
+    host: &impl SourceHost,
+    config: &'a SqlConfig,
+) -> Result<Option<&'a str>, Error> {
+    let id = &config.source.id;
+    let Some(password) = config.password.as_deref() else {
+        return Ok(None);
+    };
+    // 数据源被删掉时，宿主存的密码也一起没了。
+    let kept = host.gave_credential(id, password) && host.owned_sources()?.contains(id);
+    Ok((!kept).then_some(password))
+}
+
+/// 在配置的数据源上查询；出错时带上通知的标题。
+///
+/// 已经连着的直接用：重新连接会打开 Database 窗口，还会关掉这个数据源开着的查询控制台。
+fn query_config(
+    host: &impl SourceHost,
+    config: &SqlConfig,
+    query: impl Fn(&str) -> Result<DatabaseQueryResult, Error>,
+) -> Result<DatabaseQueryResult, (String, Error)> {
+    let connecting = |error| {
+        let title = tr!("MyBatis SQL 连接失败", "MyBatis SQL: could not connect");
+        (title, error)
+    };
+    let querying = |error| (tr!("MyBatis SQL 执行失败", "MyBatis SQL failed"), error);
+    let live = match new_password(host, config).map_err(connecting)? {
+        None => host.live(&config.source).map_err(connecting)?,
+        Some(_) => None,
+    };
+    if let Some(id) = live {
+        match query(&id) {
+            Err(error) if connection_is_gone(&error) => {}
+            result => return result.map_err(querying),
+        }
+    }
+    let id = connect_config(host, config).map_err(connecting)?;
+    query(&id).map_err(querying)
+}
+
+/// 出错是因为连接断了，不是 SQL 有问题。等到超时的不算，重来只会再等一遍。
+fn connection_is_gone(error: &Error) -> bool {
+    match error {
+        Error::Failed(message) => !message.contains("timed out"),
+        // 刚查到它连着，用的时候已经断开。
+        Error::Invalid(message) => message.starts_with("Connect the data source"),
+        // `[1045] Access denied…`：连接池要补新连接，密码已经不对了。没有权限的报错不带错误码。
+        Error::Denied(message) => message.starts_with('['),
+        _ => false,
+    }
 }
 
 /// 将配置写入宿主安全数据源并连接，密码不会进入日志或普通配置字段。
 fn connect_config(host: &impl SourceHost, config: &SqlConfig) -> Result<String, Error> {
+    let mut password = new_password(host, config)?;
     remove_replaced_sources(host, config)?;
     // 某些宿主版本在刚重建数据源后首次连接只刷新数据库树，认不出来时再连接一次即可完成握手。
     for _ in 0..2 {
-        // 每次运行都同步插件数据源，用户从数据库工具窗口删除或停用后可以自动恢复。
+        // 每次连接都同步插件数据源，用户从数据库工具窗口删除或停用后可以自动恢复。
         host.upsert(config)?;
-        if let Some(password) = config.password.as_deref() {
+        // 只存一次：第一次连接时用户可能已经在 IDE 里填了对的。
+        if let Some(password) = password.take() {
             host.set_credential(&config.source.id, password)?;
         }
         // upsert 会让宿主断开旧连接；在同步完成后再拍快照，避免把已存在的插件连接错误排除。
@@ -3721,7 +3910,7 @@ pub fn execute_query(
     source_id: &str,
     sql: &str,
     max_rows: u32,
-) -> Result<openidea_plugin::DatabaseQueryResult, Error> {
+) -> Result<DatabaseQueryResult, Error> {
     let project = ctx
         .project()
         .ok_or_else(|| Error::Invalid(tr!("没有打开的项目", "No project is open")))?;
@@ -3876,7 +4065,8 @@ mod tests {
         disambiguate_source_names, discover_configs, ensure_readonly_query, ensure_safe_statement,
         expand_placeholders, form_parameters, is_empty_sources_table_error, match_connected_source,
         parse_config, parse_jdbc_url, parse_properties, parse_toml, parse_yaml_documents,
-        profile_expression_contains_production, source_id_prefix, statement_sql_preview,
+        profile_expression_contains_production, query_config, source_id_prefix,
+        statement_sql_preview,
     };
     use crate::sql_preview::{SqlDialect, render_with_mapper, render_with_mapper_for_dialect};
     use crate::xml::parse_mapper;
@@ -4792,6 +4982,8 @@ mod tests {
     struct FakeHost {
         sources: RefCell<BTreeMap<String, PluginDataSource>>,
         passwords: RefCell<BTreeMap<String, String>>,
+        /// 插件存过的密码；`passwords` 里的可能已经被用户改掉。
+        given: RefCell<BTreeMap<String, String>>,
         connected: RefCell<BTreeSet<String>>,
         /// 每次连接时发给数据库的：主机和密码。
         logins: RefCell<Vec<(String, Option<String>)>>,
@@ -4817,10 +5009,22 @@ mod tests {
                 .ok_or_else(|| Error::NotFound(id.to_owned()))
         }
         fn set_credential(&self, id: &str, password: &str) -> Result<(), Error> {
-            self.passwords
-                .borrow_mut()
-                .insert(id.to_owned(), password.to_owned());
+            for saved in [&self.passwords, &self.given] {
+                saved
+                    .borrow_mut()
+                    .insert(id.to_owned(), password.to_owned());
+            }
             Ok(())
+        }
+        fn gave_credential(&self, id: &str, password: &str) -> bool {
+            self.given
+                .borrow()
+                .get(id)
+                .is_some_and(|given| given == password)
+        }
+        fn live(&self, source: &PluginDataSource) -> Result<Option<String>, Error> {
+            let live = self.connected.borrow().contains(&source.id);
+            Ok(live.then(|| format!("plugin-{}", source.id)))
         }
         fn connect(&self, id: &str) -> Result<(), Error> {
             let host = self.sources.borrow()[id].host.clone().unwrap_or_default();
@@ -4910,6 +5114,143 @@ mod tests {
             host.logins.borrow().last(),
             Some(&("a.test".to_owned(), Some("typed".to_owned())))
         );
+    }
+
+    #[test]
+    fn a_password_typed_in_the_ide_survives_until_the_one_in_the_file_changes() {
+        let host = FakeHost::default();
+        let login = |password: &str| {
+            let config = postgres("a.test", &format!("    password: {password}\n"));
+            connect_config(&host, &config).unwrap();
+            host.logins.borrow().last().unwrap().1.clone().unwrap()
+        };
+        assert_eq!(login("old"), "old");
+        // 登录被拒绝时 IDE 会问，用户填的存在宿主里。
+        for password in host.passwords.borrow_mut().values_mut() {
+            *password = "typed".to_owned();
+        }
+        assert_eq!(login("old"), "typed");
+        assert_eq!(login("new"), "new");
+        // 用户在 Database 窗口删掉了数据源：密码跟着没了，要重新存。
+        host.sources.borrow_mut().clear();
+        host.passwords.borrow_mut().clear();
+        assert_eq!(login("new"), "new");
+    }
+
+    /// 运行一次，查询依次报 `errors` 里的错，报完就成功；返回登录次数、查询次数、有没有结果。
+    fn runs(host: &FakeHost, config: &SqlConfig, errors: Vec<Error>) -> (usize, usize, bool) {
+        let errors = RefCell::new(errors);
+        let queries = RefCell::new(0);
+        let logins = host.logins.borrow().len();
+        let result = query_config(host, config, |_| {
+            *queries.borrow_mut() += 1;
+            let mut errors = errors.borrow_mut();
+            if errors.is_empty() {
+                return Ok(Default::default());
+            }
+            Err(errors.remove(0))
+        });
+        let logins = host.logins.borrow().len() - logins;
+        (logins, queries.into_inner(), result.is_ok())
+    }
+
+    #[test]
+    fn a_live_connection_is_used_again() {
+        let host = FakeHost::default();
+        let config = postgres("a.test", "    password: old\n");
+        assert_eq!(runs(&host, &config, vec![]), (1, 1, true));
+        assert_eq!(runs(&host, &config, vec![]), (0, 1, true));
+        // 地址或密码变了就要重新连接。
+        assert_eq!(runs(&host, &postgres("b.test", ""), vec![]), (1, 1, true));
+        let changed = postgres("b.test", "    password: new\n");
+        assert_eq!(runs(&host, &changed, vec![]), (1, 1, true));
+        assert_eq!(runs(&host, &changed, vec![]), (0, 1, true));
+    }
+
+    #[test]
+    fn a_connection_that_is_gone_is_opened_again_once() {
+        let failed = |message: &str| Error::Failed(message.into());
+        let invalid = |message: &str| Error::Invalid(message.into());
+        let denied = |message: &str| Error::Denied(message.into());
+        let host = FakeHost::default();
+        let config = postgres("a.test", "");
+        assert_eq!(runs(&host, &config, vec![]), (1, 1, true));
+        for gone in [
+            failed("connection reset by peer"),
+            invalid("Connect the data source in the Database tool window first"),
+            denied("[28P01] password authentication failed"),
+        ] {
+            let message = gone.to_string();
+            assert_eq!(runs(&host, &config, vec![gone]), (1, 2, true), "{message}");
+        }
+        // 重新连上还是不行，就到此为止。
+        let twice = vec![failed("reset"), failed("reset")];
+        assert_eq!(runs(&host, &config, twice), (1, 2, false));
+        // SQL 写错了、等到超时、没有权限，都不是连接的问题。
+        for other in [
+            invalid("[42P01] relation \"t\" does not exist"),
+            failed("Database query execution timed out"),
+            denied("database.query"),
+        ] {
+            let message = other.to_string();
+            let once = runs(&host, &config, vec![other]);
+            assert_eq!(once, (0, 1, false), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_statement_runs_on_the_connection_that_is_already_open() {
+        let mock = MockHost::install();
+        mock.add_file(
+            "/project/M.xml",
+            "<mapper namespace=\"a.M\"><select id=\"q\">select 1</select></mapper>",
+        );
+        mock.add_file(
+            &format!("/project/{DEV_YML}"),
+            "spring:\n  datasource:\n    url: jdbc:mysql://db:3306/app\n    username: u\n    password: S3cret\n",
+        );
+        let ctx = mock.invocation();
+        let project = ctx.project().unwrap();
+        let pending = super::prepare(&ctx, "/project/M.xml", "q").unwrap();
+        let config = &pending.configs[0];
+        let id = &config.source.id;
+        project.upsert_data_source(&config.source).unwrap();
+        SourceHost::set_credential(&project, id, "S3cret").unwrap();
+        let storage = format!("{:?}", mock.storage());
+        assert!(!storage.contains("S3cret"), "{storage}");
+
+        mock.set_connected_data_sources(
+            "/project",
+            vec![ConnectedDataSource {
+                source_id: "host-id".into(),
+                name: config.source.name.clone(),
+                driver: "mysql".into(),
+                database: Some("app".into()),
+            }],
+        );
+        mock.set_database_query_result("/project", "host-id", "select 1", Default::default());
+        let run = |host: &str| {
+            let table = format!(
+                "[[data-source]]\nid = \"host-id\"\nhost = \"{host}\"\nport = 3306\ndatabase = \"app\"\nurl = \"\"\npluginSourceId = \"{id}\"\n\n[data-source.options]\nhost = \"no\"\n"
+            );
+            mock.add_file(".openidea/data-sources.toml", &table);
+            super::execute_pending(&ctx, &pending, &config.key(), &json!({})).is_ok()
+        };
+        assert!(run("db"));
+        // 用户在 IDE 里把它改到了别的服务器，和弹窗里显示的不是一个库。
+        assert!(!run("other"));
+        // 别的项目里同一个 id 不能当成已经存过密码。
+        assert!(SourceHost::gave_credential(&project, id, "S3cret"));
+        assert!(!SourceHost::gave_credential(&project, id, "changed"));
+        mock.set_project_root(Some("/another"));
+        let another = mock.invocation().project().unwrap();
+        assert!(!SourceHost::gave_credential(&another, id, "S3cret"));
+    }
+
+    /// `popup = true` 的窗口在 IDE 失去焦点时会关掉：去别处复制一个 id 回来，填好的参数就没了。
+    #[test]
+    fn the_dialogs_stay_open_while_another_program_is_used() {
+        assert!(!include_str!("../plugin.toml").contains("popup"));
     }
 
     #[test]
@@ -5165,6 +5506,165 @@ mod tests {
         assert!(!offered("app/src/main/resources/online"));
         assert!(!offered("app/config/prod1"));
         assert!(!offered("deploy-prod/src/main/resources"));
+        // 模块在 `src` 前面，后面的都是环境；没有 `src` 的是部署用的目录。
+        for dir in [
+            "app/src/main/resources-online",
+            "app/src/main/resources_live",
+            "src/main/resources-pre",
+            "src/main/online",
+            // 每个环境一个工程：放配置的目录里，`src` 前面的也是环境。
+            "envs/online/src/main/resources",
+            "config/pre/app/src/main/resources",
+            "deploy/online",
+            "deploy/online-hz",
+            "docker/live",
+            "k8s/pro",
+            "online-config",
+        ] {
+            assert!(!offered(dir), "{dir}");
+        }
+        for dir in [
+            "pre-sale/src/main/resources",
+            "backend/src/live/src/main/resources",
+            "online-edu/config",
+            "pre-sale",
+            "src/main/resources-dev",
+            "deploy/dev",
+        ] {
+            assert!(offered(dir), "{dir}");
+        }
+    }
+
+    #[test]
+    fn a_base_file_that_activates_production_rules_out_the_other_base_files() {
+        let active = "spring:\n  profiles:\n    active: prod\n";
+        let source = "spring.datasource.url=jdbc:mysql://some-db:3306/app\n";
+        for (activating, text, holding, source) in [
+            (
+                "application.properties",
+                "spring.profiles.active=prod\n",
+                "application.yml",
+                SOME_SOURCE,
+            ),
+            ("application.yml", active, "application.properties", source),
+            ("application.yaml", active, "application.yml", SOME_SOURCE),
+            // Spring 把 `config/` 和它的上级目录一起读。
+            (
+                "application.yml",
+                active,
+                "config/application.yml",
+                SOME_SOURCE,
+            ),
+            (
+                "config/application.yml",
+                active,
+                "application.yml",
+                SOME_SOURCE,
+            ),
+        ] {
+            let path = |file: &str| format!("{RESOURCES}/{file}");
+            let configs = found(
+                "/project",
+                &[
+                    (&path(activating), text),
+                    (&path(holding), source),
+                    (&path("application-dev.yml"), SOME_SOURCE),
+                    ("other/src/main/resources/application.yml", SOME_SOURCE),
+                ],
+            );
+            let offered: Vec<_> = configs.iter().map(|config| config.path.as_str()).collect();
+            assert_eq!(
+                offered,
+                [
+                    "/project/src/main/resources/application-dev.yml",
+                    "/project/other/src/main/resources/application.yml",
+                ],
+                "{activating} + {holding}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_production_profile_is_seen_behind_a_byte_order_mark() {
+        let yml = format!("\u{feff}{SOME_SOURCE}  profiles:\n    active: prod\n");
+        assert!(hosts("application.yml", &yml).is_empty());
+        let properties = "\u{feff}spring.profiles.active=prod\nspring.datasource.url=jdbc:mysql://some-db:3306/app\n";
+        assert!(hosts("application.properties", properties).is_empty());
+        assert_eq!(
+            hosts("application-dev.yml", &format!("\u{feff}{SOME_SOURCE}")),
+            ["some-db"]
+        );
+    }
+
+    #[test]
+    fn a_document_for_a_cloud_platform_is_not_development() {
+        for key in ["on-cloud-platform", "onCloudPlatform"] {
+            let text = format!(
+                "{SOME_SOURCE}---\nspring:\n  config:\n    activate:\n      {key}: kubernetes\n  datasource:\n    url: jdbc:mysql://cluster-db:3306/app\n"
+            );
+            assert_eq!(hosts("application.yml", &text), ["some-db"]);
+        }
+    }
+
+    #[test]
+    fn a_source_that_only_production_uses_gives_way_to_the_one_of_the_others() {
+        let with = |condition: &str, rest: &str| {
+            let text = format!(
+                "{SOME_SOURCE}---\nspring:\n  config:\n    activate:\n      on-profile: '{condition}'\n{rest}"
+            );
+            hosts("application.yml", &text)
+        };
+        let team = "  datasource:\n    url: jdbc:mysql://team-db:3306/app\n";
+        assert_eq!(with("!prod", team), ["team-db"]);
+        assert_eq!(with("!prod & !uat", team), ["team-db"]);
+        // 这一段没有数据源，公共的那个大家都在用。
+        assert_eq!(with("!prod", "  application:\n    name: a\n"), ["some-db"]);
+        // 不激活 dev 的多半是生产；激活 prod 时 `!uat` 也成立。
+        for condition in ["!dev", "!prod | !uat"] {
+            assert_eq!(with(condition, team), ["some-db"], "{condition}");
+        }
+        // 另外还有生产的段：公共部分是不是生产在用，照样说不清。
+        let production = "---\nspring:\n  config:\n    activate:\n      on-profile: prod\n";
+        assert!(with("!prod", &format!("  a: 1\n{production}")).is_empty());
+    }
+
+    #[test]
+    fn a_profile_that_cannot_be_read_counts_as_production() {
+        for profiles in [
+            "    active:\n      prod\n",
+            "    active: >-\n      prod\n",
+            "    active: dev,\n      prod\n",
+            "    active: *env\n",
+            "    active: &env prod\n",
+        ] {
+            let text = format!("{SOME_SOURCE}  profiles:\n{profiles}");
+            assert!(hosts("application.yml", &text).is_empty(), "{text}");
+        }
+        let anchored = format!("{SOME_SOURCE}  profiles: &p\n    active: prod\n");
+        assert!(hosts("application.yml", &anchored).is_empty());
+        let imported =
+            format!("{SOME_SOURCE}  config:\n    import: classpath:application-prod.yml\n");
+        assert!(hosts("application.yml", &imported).is_empty());
+        let document = "server:\n  port: 1\n---\nspring:\n  config:\n    activate:\n      on-profile:\n        prod\n  datasource:\n    url: jdbc:mysql://some-db:3306/app\n";
+        assert!(hosts("application.yml", document).is_empty());
+    }
+
+    #[test]
+    fn a_base_file_with_its_own_source_is_offered_after_the_development_one() {
+        let text =
+            |host: &str| format!("spring:\n  datasource:\n    url: jdbc:mysql://{host}:3306/app\n");
+        let configs = found(
+            "/project",
+            &[
+                (&format!("{RESOURCES}/application.yml"), &text("base-db")),
+                (&format!("{RESOURCES}/application-dev.yml"), &text("dev-db")),
+            ],
+        );
+        let hosts: Vec<_> = configs
+            .into_iter()
+            .filter_map(|config| config.source.host)
+            .collect();
+        assert_eq!(hosts, ["dev-db", "base-db"]);
     }
 
     #[test]
@@ -5388,6 +5888,111 @@ mod tests {
         assert!(keys.contains(&format!("/project/{path}")));
     }
 
+    /// 每个数据源的名称、主机、用户名和密码。
+    fn logins(files: &[(&str, &str)]) -> Vec<[String; 4]> {
+        let files: Vec<_> = files
+            .iter()
+            .map(|(file, text)| (format!("{RESOURCES}/{file}"), *text))
+            .collect();
+        let files: Vec<_> = files.iter().map(|(p, t)| (p.as_str(), *t)).collect();
+        found("/project", &files)
+            .into_iter()
+            .map(|config| {
+                [
+                    config.source.name.replace(super::SOURCE_NAME_PREFIX, ""),
+                    config.source.host.unwrap_or_default(),
+                    config.source.user.unwrap_or_default(),
+                    config.password.unwrap_or_default(),
+                ]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sources_in_a_yaml_list_never_share_a_password() {
+        let first = "name: a\n        url: jdbc:mysql://a-db:3306/app\n        username: ua\n        password: secret-a\n";
+        let rest = "      - name: b\n        url: jdbc:mysql://b-db:3306/app\n      - name: prod\n        url: jdbc:mysql://real-db:3306/app\n      - env: online\n        url: jdbc:mysql://real-db:3306/app\n      - name: c\n        url: jdbc:mysql://c-db:3306/app\n        username: root\n        password:\n";
+        for text in [
+            format!("app:\n  config:\n    datasources:\n      - {first}{rest}"),
+            // `-` 单独一行。
+            format!("app:\n  config:\n    datasources:\n      -\n        {first}{rest}"),
+            // 和上一级的键对齐，后面还有别的键。
+            format!("app:\n  config:\n      datasources:\n      - {first}{rest}      other: 1\n"),
+        ] {
+            assert_eq!(
+                logins(&[("application-dev.yml", &text)]),
+                [
+                    ["application-dev.yml", "a-db", "ua", "secret-a"],
+                    ["application-dev.yml · b", "b-db", "", ""],
+                    ["application-dev.yml · c", "c-db", "root", ""],
+                ],
+                "{text}"
+            );
+        }
+        // 没有名字的用位置区分；连接池里写的只属于这一项。
+        let unnamed = "spring:\n  datasource:\n    list:\n    - url: jdbc:mysql://a-db:3306/app\n      hikari:\n        username: ua\n        password: secret-a\n    - url: jdbc:mysql://b-db:3306/app\n";
+        assert_eq!(
+            logins(&[("application-dev.yml", unnamed)]),
+            [
+                ["application-dev.yml", "a-db", "ua", "secret-a"],
+                ["application-dev.yml · list[1]", "b-db", "", ""],
+            ]
+        );
+    }
+
+    #[test]
+    fn an_empty_password_replaces_the_one_of_the_base_file() {
+        let base = "spring:\n  profiles:\n    active: dev\n  datasource:\n    url: jdbc:mysql://base-db:3306/app\n    username: admin\n    password: secret-base\n";
+        let dev = "  datasource:\n    url: jdbc:mysql://dev-db:3306/app\n    username: root\n    password:";
+        for empty in ["", " # 没有", " ~", " null", " ''"] {
+            for end in [
+                "\n",
+                "\n    driver-class-name: x\n",
+                "\n\n# 完\nserver:\n  port: 1\n",
+            ] {
+                let file = format!("spring:\n{dev}{empty}{end}");
+                assert_eq!(
+                    logins(&[("application.yml", base), ("application-dev.yml", &file)]),
+                    [["application-dev.yml", "dev-db", "root", ""]],
+                    "{file}"
+                );
+                let document = format!("{base}---\nspring:\n  profiles: dev\n{dev}{empty}{end}");
+                assert_eq!(
+                    logins(&[("application.yml", &document)]),
+                    [["application.yml", "dev-db", "root", ""]],
+                    "{document}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn what_yaml_only_refers_to_is_not_sent_as_a_password() {
+        for (written, expected) in [
+            ("*pw", ""),
+            ("~", ""),
+            ("null", ""),
+            ("&own p", "p"),
+            ("'*pw'", "*pw"),
+            ("'~'", "~"),
+        ] {
+            let text = format!(
+                "secret: &pw S3cret\nspring:\n  datasource:\n    url: jdbc:mysql://db:3306/app\n    username: u\n    password: {written}\n"
+            );
+            assert_eq!(
+                logins(&[("application-dev.yml", &text)]),
+                [["application-dev.yml", "db", "u", expected]],
+                "{written}"
+            );
+        }
+        // `db.password` 是别的东西的密码。
+        let other = "db:\n  password: other\nspring:\n  datasource:\n    url: jdbc:mysql://db:3306/app\n    username: u\n";
+        assert_eq!(
+            logins(&[("application-dev.yml", other)]),
+            [["application-dev.yml", "db", "u", ""]]
+        );
+    }
+
     #[test]
     fn named_sources_keep_their_name_when_modules_share_a_file_name() {
         let name = |module: &str| format!("{module}/config/application-dev.yml");
@@ -5502,6 +6107,12 @@ mod tests {
             "root:S3cret@db:3306/app",
             "jdbc:mysql://${HOST:3306/app?password=S3cret",
             "ENC(S3cret)",
+            // MySQL 驱动也认这种写法，密码就在地址里。
+            "jdbc:mysql://address=(host=db)(port=3306)(user=root)(password=S3cret)/app",
+            "jdbc:mysql://(password=S3cret,host=db,port=3306)/app",
+            "jdbc:mysql://[(host=db,password=S3cret)]/app",
+            // 密码里的 `/` 没有转义。
+            "jdbc:mysql://root:S3cret/x@db:3306/app",
         ] {
             let error = error(url);
             assert!(!error.contains("S3cret"), "{error}");
@@ -5596,6 +6207,12 @@ mod tests {
             }
             fn set_credential(&self, _: &str, _: &str) -> Result<(), Error> {
                 Ok(())
+            }
+            fn gave_credential(&self, _: &str, _: &str) -> bool {
+                false
+            }
+            fn live(&self, _: &PluginDataSource) -> Result<Option<String>, Error> {
+                Ok(None)
             }
             fn connect(&self, _: &str) -> Result<(), Error> {
                 *self.logins.borrow_mut() += 1;

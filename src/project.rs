@@ -3,7 +3,9 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
-use openidea_plugin::{ConnectedDataSource, Error, Location, Project, TextMatch, TextQuery};
+use openidea_plugin::{
+    ConnectedDataSource, Error, Location, PluginDataSource, Project, TextMatch, TextQuery,
+};
 
 use crate::java::{JavaType, Method, named_like_mapper, parse_java};
 use crate::xml::{MapperXml, ObjectScope, XmlNode, parse_mapper};
@@ -82,23 +84,55 @@ pub fn data_source_choices(project: &Project) -> Vec<SourceChoice> {
     out
 }
 
-/// 插件自己建的数据源：宿主的 id 对应插件给的 id。
-fn plugin_source_ids(text: &str) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    for table in text.split("[[data-source]]").skip(1) {
+/// `.openidea/data-sources.toml` 里每个数据源自己的字段。
+fn source_tables(text: &str) -> impl Iterator<Item = BTreeMap<String, String>> {
+    text.split("[[data-source]]").skip(1).map(|table| {
         // 后面的 `[data-source.options]` 是子表，字段不能混进来。
         let own = table.split("\n[").next().unwrap_or("");
-        let field = |name: &str| {
-            own.lines()
-                .filter_map(|line| line.split_once('='))
-                .find(|(key, _)| key.trim() == name)
-                .map(|(_, value)| toml_string(value.trim()))
-        };
-        if let (Some(id), Some(target)) = (field("id"), field("pluginSourceId")) {
-            out.insert(id, target);
-        }
-    }
-    out
+        own.lines()
+            .filter_map(|line| line.split_once('='))
+            .map(|(key, value)| (key.trim().to_owned(), toml_string(value.trim())))
+            .collect()
+    })
+}
+
+/// 插件自己建的数据源：宿主的 id 对应插件给的 id。
+fn plugin_source_ids(text: &str) -> BTreeMap<String, String> {
+    source_tables(text)
+        .filter_map(|mut table| Some((table.remove("id")?, table.remove("pluginSourceId")?)))
+        .collect()
+}
+
+/// 插件按 `source` 建的数据源现在连着时，它在宿主里的 id。
+///
+/// 用户可以在 IDE 里改它的地址，插件给的 id 不会变，所以地址也要比：弹窗里显示哪个库，就只能用哪个库。
+pub fn live_source(project: &Project, source: &PluginDataSource) -> Result<Option<String>, Error> {
+    let port = source.port.map(|port| port.to_string());
+    let target = [
+        ("pluginSourceId", Some(source.id.as_str())),
+        ("host", source.host.as_deref().or(Some("localhost"))),
+        ("port", port.as_deref()),
+        ("database", source.database.as_deref()),
+        ("url", source.url.as_deref()),
+    ];
+    let same = |table: &BTreeMap<String, String>| {
+        target.iter().all(|(key, value)| {
+            let written = table.get(*key).map_or("", String::as_str);
+            written == value.unwrap_or("")
+        })
+    };
+    let text = project
+        .read_file(".openidea/data-sources.toml")
+        .unwrap_or_default();
+    let id = source_tables(&text).find(same);
+    let Some(id) = id.and_then(|mut table| table.remove("id")) else {
+        return Ok(None);
+    };
+    let connected = project.connected_data_sources()?;
+    Ok(connected
+        .iter()
+        .any(|source| source.source_id == id)
+        .then_some(id))
 }
 
 /// 已连接的在前，再加上 `.openidea` 里登记了但还没连接的。
