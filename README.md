@@ -30,6 +30,30 @@ XML uses elsewhere.
 Not done yet: the advanced dialog of the method-name action, Kotlin mappers, choosing batch SQL by
 database dialect.
 
+Needs OpenIDEA 0.1.63 or later. Older versions get 0.3.13 from the marketplace.
+
+## Screenshots
+
+Bird icons lead from a mapper method to its SQL in the XML, and back:
+
+![A mapper interface next to its XML, with bird icons beside the methods and the statements](screenshots/navigation.webp)
+
+The method name writes the SQL. Every part is completed from the entity's fields:
+
+![The completions of selectByPrice, next to the statement generated from selectByTitleContainingAndStockGreaterThan](screenshots/method-names.webp)
+
+Run a query from the XML. The preview shows the final SQL while you fill in the parameters:
+
+![The Run MyBatis SQL dialog with two parameters and the resulting SQL](screenshots/run-sql.webp)
+
+Code from a table, with a preview before anything is written:
+
+![The CodeGen tab with a table chosen and the preview of the entity](screenshots/code-generation.webp)
+
+SQL from the log:
+
+![The SQL Log tab with a select, an update and an insert restored from log lines](screenshots/sql-log.webp)
+
 ## Permissions
 
 The plugin has no network, process or file system access outside the project. Reading the project,

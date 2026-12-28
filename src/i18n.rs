@@ -170,14 +170,15 @@ mod tests {
         }
         for line in manifest.lines() {
             assert!(!is_chinese(line) || line.trim().starts_with('#'), "{line}");
-            let Some(text) = line.strip_prefix("title = \"") else {
+            let title = line.strip_prefix("title = \"");
+            let Some(text) = title.or(line.strip_prefix("alt = \"")) else {
                 continue;
             };
             let text = text.trim_end().trim_end_matches('"');
             // 产品名不翻译。
             assert!(
                 zh.contains_key(text) || ["MyBatisX", "MyBatis"].contains(&text),
-                "菜单缺少中文：{text}"
+                "菜单或截图说明缺少中文：{text}"
             );
         }
     }

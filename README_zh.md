@@ -9,7 +9,11 @@
 这里不同的地方：图标和方法名规则与 MybatisX 一致，并用它自己的样例核对过；能还原直接写在参数里的 Wrapper 和
 `service.lambdaQuery()` 链；面板在有几百个 Mapper 的项目上试过。
 
+需要 OpenIDEA 0.1.63 或更高版本，更早的版本在市场里装到的是 0.3.13。
+
 ## 小鸟跳转
+
+![Mapper 接口和它的 XML，方法和语句旁都有小鸟图标](screenshots/navigation.webp)
 
 - Mapper 方法和接口名旁的红头巾小鸟：跳到 XML 语句或 `<mapper>`。
 - XML 语句和 `<mapper>` 旁的青头巾小鸟：跳到 Mapper 方法或接口。
@@ -26,6 +30,8 @@
 - `<select id>` 等语句：跳到 Mapper 方法。
 
 ## 按方法名生成 SQL
+
+![输入 selectByPrice 时的提示，右边是按 selectByTitleContainingAndStockGreaterThan 生成的语句](screenshots/method-names.webp)
 
 在 Mapper 接口里直接写方法名，边写边按实体字段提示；写完按 `Alt+Enter` 选「按方法名生成 SQL」，
 会一次写好方法声明、`import` 和 XML 语句。
@@ -49,6 +55,22 @@
 - 实体有 `@TableLogic` 时，查询跳过已删除的行，删除改成更新。
 
 和 MybatisX 不同的地方：`StartWith` 生成 `CONCAT(x, '%')`，`EndWith` 生成 `CONCAT('%', x)`；MybatisX 里两者是反的。
+
+## 运行 SQL
+
+点 `<select>` 旁边的 ▶，选连接、填参数。边填边看最终的 SQL，值和类型对不上时会说明原因。
+
+![「运行 SQL」弹窗：两个参数和渲染后的 SQL](screenshots/run-sql.webp)
+
+## 从表生成代码
+
+在面板的「代码生成」里选表，先预览再写入，已有的文件不覆盖。
+
+![「代码生成」页：选好表，右边是实体的预览](screenshots/code-generation.webp)
+
+## 日志还原
+
+![「SQL 日志」页：从日志还原出的查询、更新和插入](screenshots/sql-log.webp)
 
 ## 其他功能（来自 MyBatisX-R）
 

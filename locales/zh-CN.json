@@ -42,5 +42,10 @@
   "Logical delete column": "逻辑删除字段",
   "The column that gets @TableLogic in entities. Leave empty for none.": "生成实体时识别为 @TableLogic 的列名，留空表示不生成。",
   "MybatisX for OpenIDEA: the bird icons between mapper interfaces and XML, SQL generated from method names (selectByIdAndAgeAfter), code generation from database tables, completion, inspections and SQL log restoration.": "OpenIDEA 版 MybatisX：Mapper 接口与 XML 之间的小鸟图标跳转、按方法名生成 SQL（selectByIdAndAgeAfter）、从数据库表生成代码、补全、检查与 SQL 日志还原。",
-  "The full name of the mapper interface, such as com.example.UserMapper": "Mapper 接口全限定名，例如 com.example.UserMapper"
+  "The full name of the mapper interface, such as com.example.UserMapper": "Mapper 接口全限定名，例如 com.example.UserMapper",
+  "Bird icons lead from a mapper method to its SQL in the XML, and back.": "小鸟图标：在 Mapper 方法和 XML 里的 SQL 之间来回跳转。",
+  "The method name writes the SQL: every part is completed from the entity's fields, and Alt+Enter adds the declaration and the XML statement.": "写方法名就能生成 SQL：每一段都按实体字段提示，按 Alt+Enter 写好方法声明和 XML 语句。",
+  "Run a query from the XML: choose the connection, fill in the parameters, and see the final SQL before it runs.": "在 XML 里直接运行查询：选连接、填参数，运行前就能看到最终的 SQL。",
+  "Entity, mapper, XML, service and controller from a table, with a preview before anything is written.": "从数据库表生成实体、Mapper、XML、Service 和 Controller，写入前先预览。",
+  "Lines of the MyBatis log become SQL you can copy or run.": "把 MyBatis 日志还原成能直接复制、执行的 SQL。"
 }

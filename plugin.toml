@@ -2,16 +2,40 @@ id = "clarence404.mybatisx"
 name = "MyBatisX for OpenIDEA"
 version = "0.3.13"
 description = "MybatisX for OpenIDEA: the bird icons between mapper interfaces and XML, SQL generated from method names (selectByIdAndAgeAfter), code generation from database tables, completion, inspections and SQL log restoration."
+# 市场和设置页的介绍，中文界面用同目录的 description.zh-CN.md。每段写在一行里：页面会照原样换行。
+description-file = "description.md"
 change-notes-file = "CHANGELOG.md"
 authors = ["Clarence404", "iSaddam"]
 license = "Apache-2.0"
 homepage = "https://github.com/Clarence404/openidea-mybatisx"
 categories = ["frameworks", "tools"]
-engines.openidea = "^1.22"
+# 1.26（OpenIDEA 0.1.63）起才认得下面的 screenshots，更早的版本会停在 0.3.13。
+engines.openidea = "^1.26"
 wasm = "dist/plugin.wasm"
 activation = ["on-view:mybatis", "on-command:*", "on-language:java", "on-language:xml", "on-language:sql"]
 # 插件市场与设置页展示的图标（SVG，需随包一起打包）。
 icon = "icons/plugin.svg"
+
+# 介绍页顶部的截图，最多 5 张，中英文共用；说明文字的中文在 locales/zh-CN.json。
+[[screenshots]]
+path = "screenshots/navigation.webp"
+alt = "Bird icons lead from a mapper method to its SQL in the XML, and back."
+
+[[screenshots]]
+path = "screenshots/method-names.webp"
+alt = "The method name writes the SQL: every part is completed from the entity's fields, and Alt+Enter adds the declaration and the XML statement."
+
+[[screenshots]]
+path = "screenshots/run-sql.webp"
+alt = "Run a query from the XML: choose the connection, fill in the parameters, and see the final SQL before it runs."
+
+[[screenshots]]
+path = "screenshots/code-generation.webp"
+alt = "Entity, mapper, XML, service and controller from a table, with a preview before anything is written."
+
+[[screenshots]]
+path = "screenshots/sql-log.webp"
+alt = "Lines of the MyBatis log become SQL you can copy or run."
 
 [capabilities]
 required = ["project.read", "editor.read", "editor.write", "storage"]
