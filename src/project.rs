@@ -42,12 +42,46 @@ pub struct SourceChoice {
 /// 只列出来，连不连由用户点。
 pub fn data_source_choices(project: &Project) -> Vec<SourceChoice> {
     let mut out = registered_sources(project);
-    for source in crate::sql_run::config_sources(project) {
-        if !out.iter().any(|c| c.source.name == source.name) {
-            out.push(SourceChoice {
-                source,
-                connected: false,
-            });
+    let targets = plugin_source_ids(
+        &project
+            .read_file(".openidea/data-sources.toml")
+            .unwrap_or_default(),
+    );
+    for (target, source) in crate::sql_run::config_sources(project) {
+        let choice = SourceChoice {
+            source,
+            connected: false,
+        };
+        match out.iter_mut().find(|c| c.source.name == choice.source.name) {
+            None => out.push(choice),
+            // 连着的是配置改动前的服务器：换成新的，要用户重新连接，不能把查询发到旧的上。
+            Some(old) => {
+                if targets
+                    .get(&old.source.source_id)
+                    .is_some_and(|connected| *connected != target)
+                {
+                    *old = choice;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 插件自己建的数据源：宿主的 id 对应插件给的 id。
+fn plugin_source_ids(text: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for table in text.split("[[data-source]]").skip(1) {
+        // 后面的 `[data-source.options]` 是子表，字段不能混进来。
+        let own = table.split("\n[").next().unwrap_or("");
+        let field = |name: &str| {
+            own.lines()
+                .filter_map(|line| line.split_once('='))
+                .find(|(key, _)| key.trim() == name)
+                .map(|(_, value)| toml_string(value.trim()))
+        };
+        if let (Some(id), Some(target)) = (field("id"), field("pluginSourceId")) {
+            out.insert(id, target);
         }
     }
     out
@@ -313,7 +347,7 @@ pub fn find_xml(project: &Project, java: &JavaType) -> (Option<String>, Option<M
 }
 
 /// 候选的 Mapper XML 路径：优先索引搜 namespace，其次按接口名找同名文件。
-fn xml_candidates(project: &Project, java: &JavaType) -> Vec<String> {
+pub(crate) fn xml_candidates(project: &Project, java: &JavaType) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     // 宿主索引里直接搜 namespace，命中即文件路径。
     let query = TextQuery {

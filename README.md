@@ -32,10 +32,10 @@ when you install it:
 
 | Permission | Used for |
 | --- | --- |
-| `project.write` | Writing mapper XML and generated code. Existing files are not overwritten; an existing entity only gets the fields it lacks. |
-| `database.sources` | Adding a data source from a configuration file such as `application-dev.yml` when you click Connect or Run SQL. Production profiles (`prod`, `production`, `prd`, `release`, `uat`) are never read. Passwords go to the IDE's secure storage and are only used for the server they were saved for: a changed address, user or connection setting makes a new data source without the old password. |
+| `project.write` | Writing mapper XML and generated code. Existing files are not overwritten, also when a mapper XML has another namespace or a syntax error: you are told what to fix. An existing entity only gets the fields it lacks. |
+| `database.sources` | Adding a data source from a configuration file such as `application-dev.yml` when you click Connect or Run SQL. Production and staging profiles are not used: names containing `prod` (but not `product`) or starting or ending with `prd`, and `uat`, `pre`, `pro`, `stg`, `stage`, `staging`, `online`, `live`, `release`, `gray`, with or without a number (`prod1`). A base file is read to find out which profile it activates. Passwords go to the IDE's secure storage and are only used for the server they were saved for: a changed address, user or connection setting makes a new data source without the old password. |
 | `database.schema` | Listing schemas, tables and columns for code generation. |
-| `database.query` | Running a statement when you click Run. Only a single read-only `SELECT` / `WITH` is accepted; writes are refused. |
+| `database.query` | Running a statement when you click Run. Only a single read-only `SELECT` / `WITH` is accepted; writes, and known functions that write such as `setval`, are refused. A function you wrote yourself is not recognized: use a read-only account when that matters. |
 | `run.output`, `clipboard`, `clipboard.read` | Showing and copying SQL, and reading a log you copied when you ask for it. |
 
 ## Build

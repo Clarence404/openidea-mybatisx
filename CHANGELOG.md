@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.3.11
+
+- Typing full-width punctuation (`，` `；`) in a Java file no longer crashes the plugin.
+- Generating never replaces a mapper XML you wrote. When its namespace does not match the interface, or it has
+  a syntax error, you are told what to fix and no file is changed. It used to be replaced with a new one.
+- Security: the read-only check covers more ways to hide a write in a query: backslashes in MySQL's double
+  quotes, lone carriage returns, non-ASCII names before `$$`, SQL Server statements without a semicolon, and
+  functions such as `setval` and `dblink_exec`.
+- More production and staging configurations are recognized: `prod1`, `hcprod`, `online`, `pre`, `stg` and
+  others, profiles in `.properties` documents and lists, and data sources named after them. Only the part of the
+  path inside the project counts.
+- `${name}` in a configuration file uses the property of that name in the same file before its default.
+- A query runs on the data source shown in the panel, also after a refresh. When the configuration file points
+  to another server, connect again first.
+- Renaming a `#{user.name}` no longer changes `#{user.id}` and other placeholders.
+- SQL from method names no longer takes the column of an `<association>` or `<collection>` for the entity's own.
+- Dynamic SQL understands `!`, `&&`, `||`, negative numbers and escaped `&gt;=` in `test`, and stops at a null
+  guard. A symbol it does not know is an error; it used to be skipped, which could turn a condition around.
+
 ## 0.3.10
 
 - Security: a saved database password stays with the server it was saved for. When the address, port,

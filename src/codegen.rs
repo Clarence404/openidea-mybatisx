@@ -111,7 +111,7 @@ impl GenSettings {
     }
 }
 
-/// 生成 Mapper XML；已存在时返回已有路径，不覆盖。
+/// 生成 Mapper XML；已存在时返回已有路径。同名 XML 用不了时报错，不覆盖用户写的内容。
 pub fn ensure_mapper_xml(
     project: &Project,
     java_path: &str,
@@ -121,11 +121,52 @@ pub fn ensure_mapper_xml(
         return Ok(path);
     }
     let path = new_xml_path(project, java_path, java, &GenSettings::load().mapper_dir);
+    ensure_no_unusable_xml(project, java, &path)?;
     let mapping = crate::smartjpa::mapping_for(project, java, None);
     let text = project.read_file(java_path).unwrap_or_default();
     let body = mapper_xml_body(java, &text, mapping);
     project.write_file(&path, &body)?;
     Ok(path)
+}
+
+/// 没找到接口的 XML，不等于没有：可能有语法错误，或 namespace 对不上。这时不能生成新的。
+fn ensure_no_unusable_xml(project: &Project, java: &JavaType, path: &str) -> Result<(), Error> {
+    let mut candidates = crate::project::xml_candidates(project, java);
+    candidates.push(path.to_owned());
+    for candidate in candidates {
+        // 编译输出里的副本不算。
+        if ["/target/", "/build/"]
+            .iter()
+            .any(|d| candidate.contains(d))
+        {
+            continue;
+        }
+        let text = match project.read_file(&candidate) {
+            Ok(text) if text.trim().is_empty() => continue,
+            Ok(text) => text,
+            // 有这个文件但读不了，也不能覆盖。
+            Err(error) if project.exists(&candidate)? => return Err(error),
+            Err(_) => continue,
+        };
+        match parse_mapper(&text) {
+            Some(xml) if candidate == path => {
+                return Err(Error::Invalid(tr!(
+                    "{candidate} 已存在，但 namespace 是「{}」，接口是「{}」。请先改成一致；没有修改任何文件",
+                    "{candidate} already exists, but its namespace is \"{}\" and the interface is \"{}\". Make them match first. No file was changed",
+                    xml.namespace.unwrap_or_default(),
+                    java.fqn
+                )));
+            }
+            None if candidate == path || text.contains(java.fqn.as_str()) => {
+                return Err(Error::Invalid(tr!(
+                    "{candidate} 已存在，但有 XML 语法错误（例如没有转义的 < 或 &）。请先修好；没有修改任何文件",
+                    "{candidate} already exists, but it is not valid XML (an unescaped < or &, for example). Fix it first. No file was changed"
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// 新 XML 放哪：同包其他 Mapper 的 XML 在哪就放哪（接口和 XML 可能分在两个模块），

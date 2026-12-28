@@ -277,6 +277,14 @@ pub fn find_matching(masked: &str, open: usize, open_ch: char, close_ch: char) -
     None
 }
 
+/// 最后一个满足条件的字符之后的位置，没有时为 0。分隔符可能是全角标点，不能按一个字节跳过。
+pub fn after_last(text: &str, matches: impl Fn(char) -> bool) -> usize {
+    text.char_indices()
+        .rev()
+        .find(|&(_, c)| matches(c))
+        .map_or(0, |(i, c)| i + c.len_utf8())
+}
+
 pub fn skip_ws(text: &str, mut i: usize) -> usize {
     while i < text.len() {
         let ch = text[i..].chars().next().unwrap_or(' ');

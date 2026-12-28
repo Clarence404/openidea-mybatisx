@@ -775,3 +775,6 @@ mod counterpart_tests {
         assert!(method_for_xml_position(&java, &mapper, xml.find("<mapper").unwrap()).is_none());
     }
 }
+
+#[cfg(test)]
+mod regression_tests;

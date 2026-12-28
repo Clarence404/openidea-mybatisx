@@ -741,6 +741,56 @@ fn annotated_column(annotation: &crate::java::Annotation) -> Option<String> {
         })
 }
 
+/// resultMap 自己的 `<id>` / `<result>`；`<association>`、`<collection>` 里的属于关联对象，不算。
+fn own_columns(body: &str) -> Vec<&str> {
+    const NESTED: &[&str] = &["association", "collection", "discriminator", "constructor"];
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut rest = body;
+    while let Some(at) = rest.find('<') {
+        rest = &rest[at + 1..];
+        if let Some(comment) = rest.strip_prefix("!--") {
+            rest = comment.split_once("-->").map_or("", |(_, after)| after);
+            continue;
+        }
+        let mut quote = None;
+        let end = rest
+            .find(|c: char| match quote {
+                Some(open) => {
+                    if c == open {
+                        quote = None;
+                    }
+                    false
+                }
+                None => {
+                    if matches!(c, '"' | '\'') {
+                        quote = Some(c);
+                    }
+                    c == '>'
+                }
+            })
+            .unwrap_or(rest.len());
+        let tag = &rest[..end];
+        rest = &rest[end..];
+        let closing = tag.starts_with('/');
+        let name = tag
+            .trim_start_matches('/')
+            .split(|c: char| c.is_whitespace() || c == '/')
+            .next()
+            .unwrap_or("");
+        if NESTED.contains(&name) {
+            if closing {
+                depth = depth.saturating_sub(1);
+            } else if !tag.ends_with('/') {
+                depth += 1;
+            }
+        } else if depth == 0 && !closing && matches!(name, "id" | "result") {
+            out.push(tag);
+        }
+    }
+    out
+}
+
 fn apply_xml(mapping: &mut Mapping, xml: &str) {
     for (tag, after) in tags(xml, "resultMap") {
         let matches = attribute(tag, "type").is_some_and(|t| {
@@ -754,14 +804,12 @@ fn apply_xml(mapping: &mut Mapping, xml: &str) {
         }
         mapping.result_map = Some(id.to_owned());
         let body = after.split("</resultMap>").next().unwrap_or("");
-        for name in ["id", "result"] {
-            for (tag, _) in tags(body, name) {
-                if let (Some(column), Some(property)) =
-                    (attribute(tag, "column"), attribute(tag, "property"))
-                    && let Some(field) = mapping.columns.iter_mut().find(|c| c.property == property)
-                {
-                    field.column = column.to_owned();
-                }
+        for tag in own_columns(body) {
+            if let (Some(column), Some(property)) =
+                (attribute(tag, "column"), attribute(tag, "property"))
+                && let Some(field) = mapping.columns.iter_mut().find(|c| c.property == property)
+            {
+                field.column = column.to_owned();
             }
         }
     }

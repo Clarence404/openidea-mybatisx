@@ -1,14 +1,12 @@
 import { bridge } from "./bridge.js";
 import { text } from "./i18n.js";
-import { errorMessage, escapeHtml } from "./util.js";
+import { CHOOSE_AGAIN, currentSourceId, errorMessage, escapeHtml, sourceOptionsHtml } from "./util.js";
 
 export function renderSqlLog(root, state) {
   const zh = state.isZh;
   const log = state.log;
   const snapshot = state.snapshot;
-  if (!log.sourceId && snapshot.connectedSources.length) {
-    log.sourceId = snapshot.connectedSources[0].sourceId;
-  }
+  log.sourceId = currentSourceId(snapshot.connectedSources, log.sourceId);
   root.innerHTML = `
     <div class="mb-card">
       <div class="mb-row">
@@ -94,7 +92,7 @@ export function renderSqlLog(root, state) {
         await bridge.rpc("copyText", { text: `${entry.executableSql};` });
         state.toast(text(zh, "已复制 SQL", "SQL copied"));
       } else if (button.dataset.entryAction === "run") {
-        if (!log.sourceId) throw new Error(text(zh, "请选择数据源", "Choose a data source"));
+        if (!log.sourceId || log.sourceId === CHOOSE_AGAIN) throw new Error(text(zh, "请选择数据源", "Choose a data source"));
         button.disabled = true;
         delete log.errors[index];
         log.results[index] = await bridge.rpc("executeSql", {
@@ -104,7 +102,7 @@ export function renderSqlLog(root, state) {
         });
         draw();
       } else if (button.dataset.entryAction === "console") {
-        if (!log.sourceId) throw new Error(text(zh, "请选择数据源", "Choose a data source"));
+        if (!log.sourceId || log.sourceId === CHOOSE_AGAIN) throw new Error(text(zh, "请选择数据源", "Choose a data source"));
         await bridge.rpc("openInDbConsole", {
           sourceId: log.sourceId,
           sql: entry.executableSql,
@@ -137,12 +135,7 @@ function sourceOptions(snapshot, current, zh) {
   if (!snapshot.connectedSources.length) return "";
   return `
     <select id="sql-source" class="mb-select">
-      ${snapshot.connectedSources
-        .map(
-          (source) =>
-            `<option value="${escapeHtml(source.sourceId)}" ${source.sourceId === current ? "selected" : ""}>${escapeHtml(source.name)} (${escapeHtml(source.driver)})</option>`,
-        )
-        .join("")}
+      ${sourceOptionsHtml(snapshot.connectedSources, current, zh, (source) => `${source.name} (${source.driver})`)}
     </select>`;
 }
 

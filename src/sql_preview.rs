@@ -363,7 +363,7 @@ impl RenderContext<'_> {
         if self.sketch || test.trim().is_empty() {
             return Ok(true);
         }
-        let mut parser = ExprParser::new(test, self.params, locals);
+        let mut parser = ExprParser::new(test, self.params, locals)?;
         let value = parser.parse_expression()?;
         if !parser.at_end() {
             return Err(Error::Invalid(tr!(
@@ -715,6 +715,7 @@ enum Token {
     And,
     Or,
     Not,
+    Minus,
     Eq,
     Ne,
     Gt,
@@ -730,16 +731,36 @@ struct ExprParser<'a> {
     pos: usize,
     params: &'a Value,
     locals: &'a BTreeMap<String, Value>,
+    /// 结果已经确定、只为走完语法：`ids != null and ids.size() > 0` 里 ids 为空时的后半段。
+    skipping: bool,
 }
 
 impl<'a> ExprParser<'a> {
-    fn new(text: &str, params: &'a Value, locals: &'a BTreeMap<String, Value>) -> Self {
-        Self {
-            tokens: tokenize(text),
+    fn new(
+        text: &str,
+        params: &'a Value,
+        locals: &'a BTreeMap<String, Value>,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            tokens: tokenize(&decode_entities(text)?)?,
             pos: 0,
             params,
             locals,
-        }
+            skipping: false,
+        })
+    }
+
+    /// 解析右边的操作数；`decided` 时不求值。
+    fn operand(
+        &mut self,
+        decided: bool,
+        parse: fn(&mut Self) -> Result<Value, Error>,
+    ) -> Result<Value, Error> {
+        let outer = self.skipping;
+        self.skipping = outer || decided;
+        let value = parse(self);
+        self.skipping = outer;
+        value
     }
 
     fn at_end(&self) -> bool {
@@ -754,7 +775,7 @@ impl<'a> ExprParser<'a> {
         let mut left = self.parse_and()?;
         while matches!(self.peek(), Some(Token::Or)) {
             self.pos += 1;
-            let right = self.parse_and()?;
+            let right = self.operand(truthy(&left), Self::parse_and)?;
             left = Value::Bool(truthy(&left) || truthy(&right));
         }
         Ok(left)
@@ -764,7 +785,7 @@ impl<'a> ExprParser<'a> {
         let mut left = self.parse_comparison()?;
         while matches!(self.peek(), Some(Token::And)) {
             self.pos += 1;
-            let right = self.parse_comparison()?;
+            let right = self.operand(!truthy(&left), Self::parse_comparison)?;
             left = Value::Bool(truthy(&left) && truthy(&right));
         }
         Ok(left)
@@ -793,6 +814,18 @@ impl<'a> ExprParser<'a> {
         if matches!(self.peek(), Some(Token::Not)) {
             self.pos += 1;
             return Ok(Value::Bool(!truthy(&self.parse_unary()?)));
+        }
+        if matches!(self.peek(), Some(Token::Minus)) {
+            self.pos += 1;
+            let value = self.parse_unary()?;
+            return match number(&value) {
+                Some(value) => Ok(Value::from(-value)),
+                None if self.skipping => Ok(Value::Null),
+                None => Err(Error::Invalid(tr!(
+                    "test 表达式里的负号后面不是数字",
+                    "The minus sign in the test expression is not followed by a number"
+                ))),
+            };
         }
         self.parse_primary()
     }
@@ -833,10 +866,16 @@ impl<'a> ExprParser<'a> {
                         )));
                     }
                     self.pos += 1;
+                    if self.skipping {
+                        return Ok(Value::Null);
+                    }
                     let method = format!("{name}()");
                     return resolve_path(&method, self.locals, self.params).ok_or_else(|| {
                         Error::Invalid(tr!("无法求值：{method}", "Cannot evaluate {method}"))
                     });
+                }
+                if self.skipping {
+                    return Ok(Value::Null);
                 }
                 resolve_path(&name, self.locals, self.params).ok_or_else(|| {
                     Error::Invalid(tr!("缺少参数：{name}", "Missing parameter: {name}"))
@@ -890,7 +929,7 @@ fn number(value: &Value) -> Option<f64> {
         .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
 }
 
-fn tokenize(text: &str) -> Vec<Token> {
+fn tokenize(text: &str) -> Result<Vec<Token>, Error> {
     let mut out = Vec::new();
     let mut index = 0;
     while index < text.len() {
@@ -936,10 +975,14 @@ fn tokenize(text: &str) -> Vec<Token> {
         for (symbol, token) in [
             ("==", Token::Eq),
             ("!=", Token::Ne),
+            ("&&", Token::And),
+            ("||", Token::Or),
             (">=", Token::Ge),
             ("<=", Token::Le),
             (">", Token::Gt),
             ("<", Token::Lt),
+            ("!", Token::Not),
+            ("-", Token::Minus),
         ] {
             if rest.starts_with(symbol) {
                 out.push(token);
@@ -996,14 +1039,19 @@ fn tokenize(text: &str) -> Vec<Token> {
             });
             continue;
         }
-        index += ch.len_utf8();
+        // 认不出的符号不能跳过：少了它，条件的意思就变了。
+        return Err(Error::Invalid(tr!(
+            "暂不支持 test 表达式里的「{ch}」：{text}",
+            "\"{ch}\" in a test expression is not supported yet: {text}"
+        )));
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn a_sketch_needs_no_parameters() {
@@ -1027,5 +1075,59 @@ mod tests {
         assert_eq!(quote("1"), "'1'");
         assert_eq!(quote("it's"), "'it''s'");
         assert_eq!(quote(r"a\' or 1=1"), r"E'a\\'' or 1=1'");
+    }
+
+    fn shown(test: &str, params: Value) -> Result<bool, String> {
+        let source = format!(
+            "<mapper namespace=\"a.M\"><select id=\"q\">select 1<if test=\"{test}\"> yes</if></select></mapper>"
+        );
+        let mapper = parse_mapper(&source).unwrap();
+        render_with_mapper(&source, &mapper, mapper.statement("q").unwrap(), &params)
+            .map(|sql| sql.contains("yes"))
+            .map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn test_expressions_keep_every_operator() {
+        for (test, params, expected) in [
+            ("!flag", json!({"flag": true}), false),
+            ("!flag", json!({"flag": false}), true),
+            ("!(a == 1)", json!({"a": 2}), true),
+            ("s == -1", json!({"s": 1}), false),
+            ("s == -1", json!({"s": -1}), true),
+            ("age &gt;= 18", json!({"age": 18}), true),
+            ("age &lt; 18", json!({"age": 18}), false),
+            ("a == 1 &amp;&amp; b == 2", json!({"a": 1, "b": 2}), true),
+            ("a == 1 || b == 2", json!({"a": 3, "b": 2}), true),
+            ("name != null and name != ''", json!({"name": "x"}), true),
+        ] {
+            assert_eq!(shown(test, params.clone()), Ok(expected), "{test} {params}");
+        }
+    }
+
+    #[test]
+    fn a_null_guard_stops_the_rest_of_the_test() {
+        let guard = "ids != null and ids.size() > 0";
+        assert_eq!(shown(guard, json!({"ids": null})), Ok(false));
+        assert_eq!(shown(guard, json!({"ids": []})), Ok(false));
+        assert_eq!(shown(guard, json!({"ids": [1]})), Ok(true));
+        assert_eq!(
+            shown("ids == null or ids.size() == 0", json!({"ids": null})),
+            Ok(true)
+        );
+        assert_eq!(
+            shown(
+                "(u != null and u.a > -u.b) or c",
+                json!({"u": null, "c": true})
+            ),
+            Ok(true)
+        );
+    }
+
+    #[test]
+    fn an_unknown_symbol_is_an_error_not_a_guess() {
+        for test in ["a % 2 == 0", "a[0] == 1", "@a.B@c(a)", "a - 1 == 0"] {
+            assert!(shown(test, json!({"a": 1})).is_err(), "{test}");
+        }
     }
 }

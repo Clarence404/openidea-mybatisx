@@ -420,7 +420,8 @@ fn contains_raw_interpolation(text: &str) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SqlToken {
     Word(String),
-    QuotedIdent,
+    /// 带引号的标识符，不含外层引号。
+    QuotedIdent(String),
     StringLiteral,
     Semicolon,
     LParen,
@@ -437,28 +438,140 @@ fn ensure_readonly_query(sql: &str, dialect: SqlDialect) -> Result<(), Error> {
             "The SQL cannot contain NUL"
         )));
     }
-    match dialect {
-        // MySQL/MariaDB 的反斜杠转义受 sql_mode 影响，PostgreSQL 受
-        // standard_conforming_strings 影响；两种解析都安全时才允许执行。
-        SqlDialect::MySql | SqlDialect::Postgres => {
-            let escaped = tokenize_sql(sql, dialect, true)?;
-            validate_readonly_tokens(&escaped)?;
-            let literal = tokenize_sql(sql, dialect, false)?;
-            validate_readonly_tokens(&literal)?;
-        }
-        SqlDialect::ClickHouse => {
-            let tokens = tokenize_sql(sql, dialect, true)?;
-            validate_readonly_tokens(&tokens)?;
-        }
-        _ => {
-            let tokens = tokenize_sql(sql, dialect, false)?;
-            validate_readonly_tokens(&tokens)?;
-        }
+    for reading in readings(dialect) {
+        validate_readonly_tokens(&tokenize_sql(sql, *reading)?, reading.dialect)?;
     }
     Ok(())
 }
 
-fn validate_readonly_tokens(tokens: &[SqlToken]) -> Result<(), Error> {
+/// 一种断词方式。
+#[derive(Clone, Copy)]
+struct Reading {
+    dialect: SqlDialect,
+    /// `'…'` 里的反斜杠是转义符。
+    single: bool,
+    /// `"…"` 里的反斜杠是转义符。
+    double: bool,
+}
+
+const fn reading(dialect: SqlDialect, single: bool, double: bool) -> Reading {
+    Reading {
+        dialect,
+        single,
+        double,
+    }
+}
+
+/// 服务器可能采用的断词方式，每一种都安全才放行。
+///
+/// MySQL 的反斜杠和双引号受 `sql_mode`（`NO_BACKSLASH_ESCAPES`、`ANSI_QUOTES`）影响，PostgreSQL 的反斜杠受
+/// `standard_conforming_strings` 影响；通用 JDBC 不知道背后是哪种库，几种都要检查。
+fn readings(dialect: SqlDialect) -> &'static [Reading] {
+    const MYSQL: [Reading; 3] = [
+        reading(SqlDialect::MySql, true, true),
+        reading(SqlDialect::MySql, true, false),
+        reading(SqlDialect::MySql, false, false),
+    ];
+    const POSTGRES: [Reading; 2] = [
+        reading(SqlDialect::Postgres, true, false),
+        reading(SqlDialect::Postgres, false, false),
+    ];
+    match dialect {
+        SqlDialect::MySql => &MYSQL,
+        SqlDialect::Postgres => &POSTGRES,
+        SqlDialect::ClickHouse => &const { [reading(SqlDialect::ClickHouse, true, true)] },
+        SqlDialect::SqlServer => &const { [reading(SqlDialect::SqlServer, false, false)] },
+        SqlDialect::Oracle => &const { [reading(SqlDialect::Oracle, false, false)] },
+        SqlDialect::Sqlite => &const { [reading(SqlDialect::Sqlite, false, false)] },
+        SqlDialect::Standard => {
+            &const {
+                [
+                    reading(SqlDialect::Standard, false, false),
+                    reading(SqlDialect::SqlServer, false, false),
+                    MYSQL[0],
+                    MYSQL[1],
+                    MYSQL[2],
+                    POSTGRES[0],
+                    POSTGRES[1],
+                ]
+            }
+        }
+    }
+}
+
+/// 名字像查询、实际会改数据、改会话或断开别人连接的函数。用户自己写的函数认不出来。
+fn function_has_side_effects(name: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "SETVAL",
+        "NEXTVAL",
+        "SET_CONFIG",
+        "PG_NOTIFY",
+        "PG_RELOAD_CONF",
+        "PG_ROTATE_LOGFILE",
+        "PG_SWITCH_WAL",
+        "PG_SWITCH_XLOG",
+        "PG_PROMOTE",
+        "LO_CREAT",
+        "LO_CREATE",
+        "LO_FROM_BYTEA",
+        "LO_IMPORT",
+        "LO_EXPORT",
+        "LO_PUT",
+        "LO_TRUNCATE",
+        "LO_UNLINK",
+        "LOWRITE",
+        "GET_LOCK",
+        "RELEASE_LOCK",
+        "RELEASE_ALL_LOCKS",
+        "OPENQUERY",
+        "OPENROWSET",
+        "OPENDATASOURCE",
+    ];
+    const PREFIXES: &[&str] = &[
+        "DBLINK",
+        "PG_TERMINATE_",
+        "PG_CANCEL_",
+        "PG_ADVISORY_",
+        "PG_TRY_ADVISORY_",
+        "PG_CREATE_",
+        "PG_DROP_",
+        "PG_COPY_",
+        "PG_FILE_",
+        "PG_LOGICAL_",
+        "PG_REPLICATION_",
+        "PG_STAT_RESET",
+        "PG_WAL_REPLAY_",
+    ];
+    let name = name.to_ascii_uppercase();
+    // `U&"set\0076al"` 这种转义写法不展开，直接按有副作用处理。
+    name.contains('\\')
+        || NAMES.contains(&name.as_str())
+        || PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+}
+
+/// SQL Server 的语句之间可以不写分号，`SELECT 1 SHUTDOWN` 是两条。这些都是保留字，不会是没加方括号的列名。
+const SQL_SERVER_STATEMENTS: &[&str] = &[
+    "BACKUP",
+    "BEGIN",
+    "BULK",
+    "CHECKPOINT",
+    "DBCC",
+    "DECLARE",
+    "DENY",
+    "KILL",
+    "RECONFIGURE",
+    "RESTORE",
+    "REVERT",
+    "SETUSER",
+    "SHUTDOWN",
+    "TRIGGER",
+    "UPDATETEXT",
+    "USE",
+    "WAITFOR",
+    "WRITETEXT",
+];
+
+fn validate_readonly_tokens(tokens: &[SqlToken], dialect: SqlDialect) -> Result<(), Error> {
     let mut tokens = tokens.to_vec();
     if matches!(tokens.last(), Some(SqlToken::Semicolon)) {
         tokens.pop();
@@ -498,14 +611,35 @@ fn validate_readonly_tokens(tokens: &[SqlToken]) -> Result<(), Error> {
         )));
     }
     for (index, token) in tokens.iter().enumerate() {
+        let next = tokens.get(index + 1);
+        if let SqlToken::Word(name) | SqlToken::QuotedIdent(name) = token
+            && matches!(next, Some(SqlToken::LParen))
+            && function_has_side_effects(name)
+        {
+            return Err(Error::Invalid(tr!(
+                "安全限制：函数 {name} 会改动数据或影响其他连接，请在查询控制台里执行",
+                "For safety, {name} is not run here: it changes data or affects other connections. Use the Query Console"
+            )));
+        }
         let SqlToken::Word(word) = token else {
             continue;
         };
         let prev = index.checked_sub(1).and_then(|i| tokens.get(i));
-        if matches!(prev, Some(SqlToken::Dot)) {
+        // `t.delete` 是列名。`1. DELETE` 不是：小数点属于数字。
+        if matches!(prev, Some(SqlToken::Dot))
+            && matches!(
+                index.checked_sub(2).and_then(|i| tokens.get(i)),
+                Some(SqlToken::Word(_) | SqlToken::QuotedIdent(_) | SqlToken::RParen)
+            )
+        {
             continue;
         }
-        let next = tokens.get(index + 1);
+        if dialect == SqlDialect::SqlServer && SQL_SERVER_STATEMENTS.contains(&word.as_str()) {
+            return Err(Error::Invalid(tr!(
+                "安全限制：只读查询中禁止使用 {word} 关键字",
+                "For safety, {word} is not allowed in a read-only query"
+            )));
+        }
         match word.as_str() {
             "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "UPSERT" | "CREATE" | "ALTER" | "DROP"
             | "RENAME" | "GRANT" | "REVOKE" | "COMMIT" | "ROLLBACK" | "SAVEPOINT" | "CALL"
@@ -559,39 +693,42 @@ fn validate_readonly_tokens(tokens: &[SqlToken]) -> Result<(), Error> {
 }
 
 /// 扫描 SQL 词法单元；字符串、标识符和注释均按目标方言解析。
-fn tokenize_sql(
-    sql: &str,
-    dialect: SqlDialect,
-    backslash_escapes: bool,
-) -> Result<Vec<SqlToken>, Error> {
+fn tokenize_sql(sql: &str, reading: Reading) -> Result<Vec<SqlToken>, Error> {
+    let Reading {
+        dialect,
+        single: backslash_escapes,
+        double: backslash_in_double,
+    } = reading;
     let bytes = sql.as_bytes();
     let mut tokens = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
         let ch = sql[i..].chars().next().unwrap_or(' ');
-        if ch.is_whitespace() {
-            i += ch.len_utf8();
+        if ch.is_ascii_whitespace() || ch == '\u{b}' {
+            i += 1;
             continue;
+        }
+        // 全角空格、不间断空格：有的库当空白，有的当标识符，断词结果不一样。
+        if ch.is_whitespace() {
+            return Err(Error::Invalid(tr!(
+                "SQL 里有全角空格或不间断空格（U+{:04X}），请改成普通空格",
+                "The SQL contains a full-width or non-breaking space (U+{:04X}). Use a normal space",
+                u32::from(ch)
+            )));
         }
         if sql[i..].starts_with("--") && is_line_comment_start(dialect, bytes.get(i + 2).copied()) {
             i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
+            i = skip_line_comment(sql, i)?;
             continue;
         }
         if matches!(dialect, SqlDialect::MySql | SqlDialect::ClickHouse) && ch == '#' {
             i += 1;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
+            i = skip_line_comment(sql, i)?;
             continue;
         }
         if dialect == SqlDialect::ClickHouse && sql[i..].starts_with("//") {
             i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
+            i = skip_line_comment(sql, i)?;
             continue;
         }
         if sql[i..].starts_with("/*") {
@@ -637,6 +774,13 @@ fn tokenize_sql(
             tokens.push(token);
             continue;
         }
+        // 新版 MySQL 也有美元引号，旧版没有，两种断词结果不同。
+        if ch == '$' && dialect == SqlDialect::MySql && dollar_quote_tag_len(&sql[i..]).is_some() {
+            return Err(Error::Invalid(tr!(
+                "安全限制：不支持包含 $$ 的 SQL",
+                "For safety, SQL with $$ is not run"
+            )));
+        }
         if ch == '$'
             && matches!(dialect, SqlDialect::Postgres | SqlDialect::ClickHouse)
             && let Some(end) = consume_dollar_quote(sql, i, dialect == SqlDialect::Postgres)?
@@ -663,19 +807,19 @@ fn tokenize_sql(
             continue;
         }
         if ch == '"' {
-            let allow_backslash = dialect == SqlDialect::ClickHouse;
+            let start = i + 1;
             i = consume_quoted(
                 sql,
                 i,
                 b'"',
                 true,
-                allow_backslash,
+                backslash_in_double,
                 &tr!(
                     "SQL 引号标识符未闭合",
                     "A quoted SQL identifier is not closed"
                 ),
             )?;
-            tokens.push(SqlToken::QuotedIdent);
+            tokens.push(SqlToken::QuotedIdent(sql[start..i - 1].to_owned()));
             continue;
         }
         if ch == '`'
@@ -685,6 +829,7 @@ fn tokenize_sql(
             )
         {
             let allow_backslash = dialect == SqlDialect::ClickHouse;
+            let start = i + 1;
             i = consume_quoted(
                 sql,
                 i,
@@ -696,13 +841,14 @@ fn tokenize_sql(
                     "A backquoted SQL identifier is not closed"
                 ),
             )?;
-            tokens.push(SqlToken::QuotedIdent);
+            tokens.push(SqlToken::QuotedIdent(sql[start..i - 1].to_owned()));
             continue;
         }
         if ch == '[' && matches!(dialect, SqlDialect::Sqlite | SqlDialect::SqlServer) {
             let allow_double = dialect == SqlDialect::SqlServer;
+            let start = i + 1;
             i = consume_bracket(sql, i, allow_double)?;
-            tokens.push(SqlToken::QuotedIdent);
+            tokens.push(SqlToken::QuotedIdent(sql[start..i - 1].to_owned()));
             continue;
         }
         match ch {
@@ -722,13 +868,29 @@ fn tokenize_sql(
                 tokens.push(SqlToken::Dot);
                 i += 1;
             }
-            _ if ch.is_ascii_alphabetic() || ch == '_' => {
-                let start = i;
+            _ if ch.is_ascii_digit() => {
                 i += 1;
-                while i < bytes.len()
-                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
-                {
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
                     i += 1;
+                }
+                // `1.` 是一个完整的数字，后面可以直接接下一条语句。
+                if bytes.get(i) == Some(&b'.') {
+                    i += 1;
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+                tokens.push(SqlToken::Other);
+            }
+            // 汉字等也能开头或出现在标识符里：`中$$` 是一个名字，不是美元引号。
+            _ if ch.is_ascii_alphabetic() || ch == '_' || !ch.is_ascii() => {
+                let start = i;
+                while let Some(c) = sql[i..].chars().next()
+                    && (c.is_ascii_alphanumeric()
+                        || matches!(c, '_' | '$')
+                        || (!c.is_ascii() && !c.is_whitespace()))
+                {
+                    i += c.len_utf8();
                 }
                 tokens.push(SqlToken::Word(sql[start..i].to_ascii_uppercase()));
             }
@@ -739,6 +901,22 @@ fn tokenize_sql(
         }
     }
     Ok(tokens)
+}
+
+/// 行注释的结尾。单独的回车在 PostgreSQL 里也结束注释，在 MySQL 里不结束，含义不确定就不执行。
+fn skip_line_comment(sql: &str, start: usize) -> Result<usize, Error> {
+    let bytes = sql.as_bytes();
+    let mut i = start;
+    while i < bytes.len() && bytes[i] != b'\n' {
+        if bytes[i] == b'\r' && !matches!(bytes.get(i + 1), None | Some(b'\n')) {
+            return Err(Error::Invalid(tr!(
+                "SQL 注释里有单独的回车符，请改成换行",
+                "A SQL comment contains a lone carriage return. Use a line break"
+            )));
+        }
+        i += 1;
+    }
+    Ok(i)
 }
 
 fn is_line_comment_start(dialect: SqlDialect, next: Option<u8>) -> bool {
@@ -944,7 +1122,7 @@ fn dollar_quote_tag_len(text: &str) -> Option<usize> {
         return Some(2);
     }
     let second = *bytes.get(1)?;
-    if !(second.is_ascii_alphabetic() || second == b'_') {
+    if !(second.is_ascii_alphabetic() || second == b'_' || second >= 0x80) {
         return None;
     }
     let mut idx = 2;
@@ -953,7 +1131,7 @@ fn dollar_quote_tag_len(text: &str) -> Option<usize> {
         if byte == b'$' {
             return Some(idx + 1);
         }
-        if !(byte.is_ascii_alphanumeric() || byte == b'_') {
+        if !(byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80) {
             return None;
         }
         idx += 1;
@@ -1465,15 +1643,18 @@ fn decode_basic_xml_entities(text: &str) -> String {
 fn ensure_configs(configs: &[SqlConfig]) -> Result<(), Error> {
     if configs.is_empty() {
         return Err(Error::Invalid(tr!(
-            "没有找到可用的非生产 Spring/MyBatis 数据源配置（不会读取 prod/prd/release/uat 配置）",
-            "No non-production Spring/MyBatis data source was found (prod, prd, release and uat are never read)"
+            "没有找到可用的非生产 Spring/MyBatis 数据源配置（不使用 prod、uat、pre、online 等生产或预发配置）",
+            "No non-production Spring/MyBatis data source was found (production and staging ones such as prod, uat, pre and online are not used)"
         )));
     }
     Ok(())
 }
 
 const SOURCE_NAME_PREFIX: &str = "MyBatisX / ";
-const PRODUCTION_PROFILES: &[&str] = &["prod", "production", "prd", "release", "uat"];
+/// 环境名是这些时按生产处理：数据是真的，或者和生产共用。
+const PRODUCTION_ENVIRONMENTS: &[&str] = &[
+    "release", "online", "live", "pro", "pre", "stg", "stage", "staging", "gray", "grey",
+];
 const IGNORED_DIRS: &[&str] = &[
     "target",
     "build",
@@ -1517,13 +1698,16 @@ fn discover_configs(project: &openidea_plugin::Project) -> Result<Vec<SqlConfig>
     paths.sort();
     paths.dedup();
 
+    let project_root = project.root().unwrap_or_default();
     let mut parsed = Vec::new();
     for path in paths {
-        if is_ignored_path(&path) {
+        // 只看项目里的部分：项目放在 `/work/release/` 下面，不代表它的配置都是生产。
+        let relative = relative_path(&path, &project_root);
+        if is_ignored_path(&relative) || is_production_path(&relative) {
             continue;
         }
         let text = project.read_file(&path)?;
-        let file = parse_config_file(&path, &text);
+        let file = parse_config_file(&path, &relative, &text);
         if !file.production {
             parsed.push(file);
         }
@@ -1539,7 +1723,6 @@ fn discover_configs(project: &openidea_plugin::Project) -> Result<Vec<SqlConfig>
 
     let mut configs = Vec::new();
     let mut skipped = Vec::new();
-    let project_root = project.root().unwrap_or_default();
     for (_, mut files) in groups {
         files.sort_by(|left, right| {
             left.profile
@@ -1634,7 +1817,10 @@ fn discover_configs(project: &openidea_plugin::Project) -> Result<Vec<SqlConfig>
 
     configs.sort_by_key(|config| {
         (
-            !config.path.to_ascii_lowercase().contains("dev"),
+            !relative_path(&config.path, &project_root)
+                .to_ascii_lowercase()
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|word| word.trim_end_matches(|c: char| c.is_ascii_digit()) == "dev"),
             config.path.clone(),
         )
     });
@@ -1736,27 +1922,65 @@ fn is_ignored_path(path: &str) -> bool {
 }
 
 fn is_production_path(path: &str) -> bool {
+    // `online`、`pre` 也可能是模块名，只有在放配置的目录里才当环境名。
+    let mut in_config_dir = false;
     path.replace('\\', "/")
+        .to_lowercase()
         .split('/')
-        .filter(|part| !part.is_empty())
-        .any(path_segment_is_production)
+        .any(|segment| {
+            let production = segment == "release"
+                || contains_production_word(segment)
+                || segment
+                    .split(|ch: char| !ch.is_ascii_alphanumeric())
+                    .any(|token| is_production_token(token, in_config_dir));
+            in_config_dir |= matches!(
+                segment,
+                "resources" | "config" | "conf" | "profile" | "profiles" | "env" | "envs"
+            );
+            production
+        })
 }
 
-fn path_segment_is_production(segment: &str) -> bool {
-    let lower = segment.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "prod" | "production" | "prd" | "release" | "uat"
-    ) {
-        return true;
-    }
-    lower
-        .split(|ch: char| !ch.is_ascii_alphanumeric())
-        .any(|token| matches!(token, "prod" | "production" | "prd" | "uat"))
+/// 小写的单词是不是生产环境名。`environment` 表示这个位置写的就是环境名，可以按更宽的名单判断。
+fn is_production_token(token: &str, environment: bool) -> bool {
+    // prod1、prod01 是同一个环境的不同机房或分组。
+    let name = token.trim_end_matches(|c: char| c.is_ascii_digit());
+    // hcprod、prodcn 算；product、producer 不算，production 算。
+    let has_prod = name.match_indices("prod").any(|(at, prod)| {
+        let rest = &name[at + prod.len()..];
+        !rest.starts_with("uc") || rest.starts_with("uction")
+    });
+    has_prod
+        || name == "uat"
+        || name.starts_with("prd")
+        || name.ends_with("prd")
+        || (environment && PRODUCTION_ENVIRONMENTS.contains(&name))
+}
+
+fn contains_production_word(text: &str) -> bool {
+    [
+        "\u{751f}\u{4ea7}", // 生产
+        "\u{7ebf}\u{4e0a}", // 线上
+        "\u{6b63}\u{5f0f}", // 正式
+        "\u{9884}\u{53d1}", // 预发
+    ]
+    .iter()
+    .any(|word| text.contains(word))
+}
+
+/// 数据源的名字（`dynamic.datasource.prod.url` 里的 `prod`）是不是生产。
+fn key_names_production(key: &str) -> bool {
+    contains_production_word(key)
+        || key
+            .split(|ch: char| !ch.is_ascii_alphanumeric())
+            .any(|token| is_production_token(token, true))
 }
 
 fn profile_expression_contains_production(expression: &str) -> bool {
     let lower = expression.to_ascii_lowercase();
+    if contains_production_word(&lower) {
+        return true;
+    }
     let mut token = String::new();
     let mut negated = false;
     let mut pending_not = false;
@@ -1770,7 +1994,7 @@ fn profile_expression_contains_production(expression: &str) -> bool {
             continue;
         }
         if !token.is_empty() {
-            if !negated && PRODUCTION_PROFILES.contains(&token.as_str()) {
+            if !negated && is_production_token(&token, true) {
                 return true;
             }
             token.clear();
@@ -1787,7 +2011,7 @@ fn profile_expression_contains_production(expression: &str) -> bool {
 
 #[cfg(test)]
 fn parse_config(path: &str, text: &str) -> Option<SqlConfig> {
-    let file = parse_config_file(path, text);
+    let file = parse_config_file(path, path, text);
     if file.production {
         return None;
     }
@@ -1796,7 +2020,7 @@ fn parse_config(path: &str, text: &str) -> Option<SqlConfig> {
         .flatten()
 }
 
-fn parse_config_file(path: &str, text: &str) -> ParsedConfigFile {
+fn parse_config_file(path: &str, relative: &str, text: &str) -> ParsedConfigFile {
     let directory = normalized_parent(path);
     let file_name = config_file_name(path).to_ascii_lowercase();
     let file_stem = file_name
@@ -1815,21 +2039,27 @@ fn parse_config_file(path: &str, text: &str) -> ParsedConfigFile {
     };
 
     let documents = parse_config_documents(path, text);
-    let mut production = is_production_path(path)
+    // 占位符引用的属性可能写在同一个文件的公共部分：`active: ${env}`、`env: prod`。
+    let mut shared = BTreeMap::new();
+    for document in &documents {
+        if doc_on_profile(document).is_none() {
+            shared.extend(document.clone());
+        }
+    }
+    let mut production = is_production_path(relative)
         || profile
             .as_deref()
             .is_some_and(profile_expression_contains_production)
-        || documents.iter().any(document_has_production_profile);
+        || documents
+            .iter()
+            .any(|document| document_has_production_profile(document, &shared));
     let mut active_profiles = Vec::new();
-    for document in &documents {
-        if doc_on_profile(document).is_none() {
-            match active_profiles_from_values(document) {
-                Ok(profiles) => active_profiles.extend(profiles),
-                Err(_) => production = true,
-            }
-        }
+    match active_profiles_from_values(&shared) {
+        Ok(profiles) => active_profiles.extend(profiles),
+        Err(_) => production = true,
     }
-    let selected = select_config_documents(&documents, &active_profiles, profile.as_deref());
+    let selected =
+        select_config_documents(&documents, &shared, &active_profiles, profile.as_deref());
     let mut values = BTreeMap::new();
     for document in selected {
         values.extend(document.clone());
@@ -1875,17 +2105,54 @@ fn parse_config_documents(path: &str, text: &str) -> Vec<BTreeMap<String, String
         .to_ascii_lowercase()
         .as_str()
     {
-        "properties" => vec![parse_properties(text)],
+        "properties" => property_documents(text)
+            .iter()
+            .map(|document| parse_properties(document))
+            .collect(),
         "toml" => vec![parse_toml(text)],
         _ => parse_yaml_documents(text),
     }
 }
 
-fn document_has_production_profile(values: &BTreeMap<String, String>) -> bool {
+/// properties 也能分段，用 `#---` 或 `!---` 隔开，每段可以限定环境。
+fn property_documents(text: &str) -> Vec<String> {
+    let mut documents = vec![String::new()];
+    for line in text.lines() {
+        if matches!(line.trim(), "#---" | "!---") {
+            documents.push(String::new());
+        } else if let Some(current) = documents.last_mut() {
+            current.push_str(line);
+            current.push('\n');
+        }
+    }
+    documents
+}
+
+/// 键的值；列表可能逐项写成 `key[0]`、`key[1]`。
+fn listed_value(values: &BTreeMap<String, String>, key: &str) -> Option<String> {
+    let items: Vec<_> = values
+        .iter()
+        .filter(|(name, _)| {
+            name.strip_prefix(key)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('['))
+        })
+        .map(|(_, value)| value.as_str())
+        .collect();
+    (!items.is_empty()).then(|| items.join(","))
+}
+
+fn document_has_production_profile(
+    values: &BTreeMap<String, String>,
+    shared: &BTreeMap<String, String>,
+) -> bool {
+    let mut lookup = shared.clone();
+    lookup.extend(values.clone());
     values.iter().any(|(key, value)| {
+        let key = key.split('[').next().unwrap_or(key);
         let is_profile_key = matches!(
-            key.as_str(),
+            key,
             "spring.config.activate.on-profile"
+                | "spring.config.activate.onprofile"
                 | "spring.profiles"
                 | "spring.profiles.active"
                 | "spring.profiles.include"
@@ -1894,7 +2161,7 @@ fn document_has_production_profile(values: &BTreeMap<String, String>) -> bool {
         if !is_profile_key {
             return false;
         }
-        match expand_placeholders(value) {
+        match expand_placeholders(value, &lookup) {
             Ok(expanded) => profile_expression_contains_production(&expanded),
             // 无法解析激活环境时不能判断是否生产环境，按生产配置排除。
             Err(_) => true,
@@ -1902,20 +2169,23 @@ fn document_has_production_profile(values: &BTreeMap<String, String>) -> bool {
     })
 }
 
-fn doc_on_profile(values: &BTreeMap<String, String>) -> Option<&str> {
-    values
-        .get("spring.config.activate.on-profile")
-        .or_else(|| values.get("spring.profiles"))
-        .map(String::as_str)
+fn doc_on_profile(values: &BTreeMap<String, String>) -> Option<String> {
+    [
+        "spring.config.activate.on-profile",
+        "spring.config.activate.onprofile",
+        "spring.profiles",
+    ]
+    .iter()
+    .find_map(|key| listed_value(values, key))
 }
 
 fn active_profiles_from_values(values: &BTreeMap<String, String>) -> Result<Vec<String>, String> {
     let mut profiles = Vec::new();
     for key in ["spring.profiles.active", "spring.profiles.include"] {
-        let Some(value) = values.get(key) else {
+        let Some(value) = listed_value(values, key) else {
             continue;
         };
-        let expanded = expand_placeholders(value).map_err(|variable| {
+        let expanded = expand_placeholders(&value, values).map_err(|variable| {
             tr!(
                 "配置中的环境变量 ${{{variable}}} 无法解析",
                 "The environment variable ${{{variable}}} in the configuration has no value"
@@ -1945,6 +2215,7 @@ fn parse_profile_list(value: &str) -> Vec<String> {
 
 fn select_config_documents<'a>(
     documents: &'a [BTreeMap<String, String>],
+    shared: &BTreeMap<String, String>,
     active_profiles: &[String],
     file_profile: Option<&str>,
 ) -> Vec<&'a BTreeMap<String, String>> {
@@ -1963,7 +2234,7 @@ fn select_config_documents<'a>(
             .iter()
             .filter(|document| match doc_on_profile(document) {
                 Some(expression) => {
-                    let expanded = expand_placeholders(expression).unwrap_or_default();
+                    let expanded = expand_placeholders(&expression, shared).unwrap_or_default();
                     profile_expression_matches(&expanded, &wanted)
                 }
                 None => true,
@@ -1976,7 +2247,21 @@ fn select_config_documents<'a>(
     if !default_documents.is_empty() {
         return default_documents;
     }
-    documents.iter().collect()
+    // 每段都限定了环境，又不知道激活的是哪个：只取一个环境的，优先 dev。合在一起会变成最后一段说了算。
+    let rank = |expression: &str| {
+        ["dev", "local", "test"]
+            .iter()
+            .position(|name| expression.contains(name))
+            .unwrap_or(usize::MAX)
+    };
+    let chosen = documents
+        .iter()
+        .filter_map(doc_on_profile)
+        .min_by_key(|expression| rank(expression));
+    documents
+        .iter()
+        .filter(|document| doc_on_profile(document) == chosen)
+        .collect()
 }
 
 fn profile_expression_matches(expression: &str, active_profiles: &[String]) -> bool {
@@ -2002,7 +2287,7 @@ fn build_sql_config(
     let Some((url_key, raw_url)) = find_datasource_url(values) else {
         return Ok(None);
     };
-    let url = expand_placeholders(&raw_url).map_err(|variable| {
+    let url = expand_placeholders(&raw_url, values).map_err(|variable| {
         tr!(
             "{path} 的 JDBC URL 包含无法解析的环境变量 ${{{variable}}}",
             "The JDBC URL in {path} uses ${{{variable}}}, which has no value"
@@ -2031,7 +2316,7 @@ fn build_sql_config(
             "db.user",
         ],
     )
-    .map(|value| expand_placeholders(&value))
+    .map(|value| expand_placeholders(&value, values))
     .transpose()
     .map_err(|variable| {
         tr!(
@@ -2050,7 +2335,7 @@ fn build_sql_config(
             "db.password",
         ],
     )
-    .and_then(|value| expand_placeholders(&value).ok())
+    .and_then(|value| expand_placeholders(&value, values).ok())
     .filter(|value| !value.is_empty());
     let id = source_id(source_key, &endpoint, username.as_deref());
     let options = host_safe_options(&endpoint.driver, endpoint.options);
@@ -2090,13 +2375,21 @@ fn find_datasource_url(values: &BTreeMap<String, String>) -> Option<(String, Str
             return Some((key.to_owned(), value.clone()));
         }
     }
-    values.iter().find_map(|(key, value)| {
-        let is_url = key.ends_with(".url") || key.ends_with(".jdbc-url");
-        if !is_url || !key.contains("datasource") {
-            return None;
-        }
-        (!value.is_empty()).then(|| (key.clone(), value.clone()))
-    })
+    // 多个命名的数据源：先用 `primary` 指定的（默认叫 master），名字是生产的不用。
+    let primary = values
+        .get("spring.datasource.dynamic.primary")
+        .and_then(|name| expand_placeholders(name, values).ok())
+        .map_or_else(|| "master".to_owned(), |name| name.to_ascii_lowercase());
+    values
+        .iter()
+        .filter(|(key, value)| {
+            (key.ends_with(".url") || key.ends_with(".jdbc-url"))
+                && key.contains("datasource")
+                && !value.is_empty()
+                && !key_names_production(key)
+        })
+        .min_by_key(|(key, _)| !key.split('.').any(|part| part == primary))
+        .map(|(key, value)| (key.clone(), value.clone()))
 }
 
 /// 按动态数据源 URL 的同级前缀读取用户名或密码，找不到时回退标准键。
@@ -2127,8 +2420,18 @@ fn first_value(values: &BTreeMap<String, String>, keys: &[&str]) -> Option<Strin
         .filter(|value| !value.is_empty())
 }
 
-/// 展开 `${VAR:default}` 形式的环境变量；没有默认值或未闭合时明确报错。
-fn expand_placeholders(value: &str) -> Result<String, String> {
+/// 展开 `${name:default}`：先找配置里的同名属性，没有再用默认值；都没有时返回名字。
+fn expand_placeholders(value: &str, values: &BTreeMap<String, String>) -> Result<String, String> {
+    // 属性互相引用成环，或层层翻倍时到此为止。
+    let mut budget = 256;
+    expand_nested(value, values, &mut budget)
+}
+
+fn expand_nested(
+    value: &str,
+    values: &BTreeMap<String, String>,
+    budget: &mut u32,
+) -> Result<String, String> {
     let mut out = String::new();
     let mut rest = value;
     while let Some(start) = rest.find("${") {
@@ -2139,9 +2442,16 @@ fn expand_placeholders(value: &str) -> Result<String, String> {
         };
         let expression = &after[..end];
         let (name, default) = split_placeholder_expression(expression);
-        match default {
-            Some(default) => out.push_str(&expand_placeholders(default)?),
-            None => return Err(name.trim().to_owned()),
+        *budget = budget
+            .checked_sub(1)
+            .ok_or_else(|| name.trim().to_owned())?;
+        let key = expand_nested(name, values, budget)?;
+        match values.get(&key.trim().to_ascii_lowercase()) {
+            Some(value) => out.push_str(&expand_nested(value, values, budget)?),
+            None => match default {
+                Some(default) => out.push_str(&expand_nested(default, values, budget)?),
+                None => return Err(name.trim().to_owned()),
+            },
         }
         rest = &after[end + 1..];
     }
@@ -2987,15 +3297,20 @@ fn ensure_connected(
 const CONFIG_ID_PREFIX: &str = "config:";
 
 /// 项目配置文件里的数据源（不含生产配置），dev 在前。
-pub fn config_sources(project: &openidea_plugin::Project) -> Vec<ConnectedDataSource> {
+///
+/// 一起给出连接目标的 id，用来认出连着的是不是配置里现在写的那个。
+pub fn config_sources(project: &openidea_plugin::Project) -> Vec<(String, ConnectedDataSource)> {
     discover_configs(project)
         .unwrap_or_default()
         .into_iter()
-        .map(|config| ConnectedDataSource {
-            source_id: format!("{CONFIG_ID_PREFIX}{}", config.source.name),
-            name: config.source.name,
-            driver: config.source.driver,
-            database: config.source.database,
+        .map(|config| {
+            let source = ConnectedDataSource {
+                source_id: format!("{CONFIG_ID_PREFIX}{}", config.source.name),
+                name: config.source.name,
+                driver: config.source.driver,
+                database: config.source.database,
+            };
+            (config.source.id, source)
         })
         .collect()
 }
@@ -3751,16 +4066,23 @@ mod tests {
 
     #[test]
     fn expands_placeholders_and_rejects_unresolved_values() {
+        let none = BTreeMap::new();
         assert_eq!(
-            expand_placeholders("jdbc:mysql://${DB_HOST:127.0.0.1}:${DB_PORT:3306}/${DB_NAME:app}")
-                .unwrap(),
+            expand_placeholders(
+                "jdbc:mysql://${DB_HOST:127.0.0.1}:${DB_PORT:3306}/${DB_NAME:app}",
+                &none
+            )
+            .unwrap(),
             "jdbc:mysql://127.0.0.1:3306/app"
         );
         assert_eq!(
-            expand_placeholders("${A:${B:fallback}}").unwrap(),
+            expand_placeholders("${A:${B:fallback}}", &none).unwrap(),
             "fallback"
         );
-        assert_eq!(expand_placeholders("${DB_HOST}").unwrap_err(), "DB_HOST");
+        assert_eq!(
+            expand_placeholders("${DB_HOST}", &none).unwrap_err(),
+            "DB_HOST"
+        );
         assert!(
             parse_config(
                 "src/main/resources/application-dev.yml",
@@ -4136,5 +4458,275 @@ mod tests {
             host.passwords.borrow().keys().collect::<Vec<_>>(),
             [&other.source.id]
         );
+    }
+
+    fn accepted(dialect: SqlDialect, sql: &str) -> bool {
+        ensure_readonly_query(sql, dialect).is_ok()
+    }
+
+    #[test]
+    fn the_guard_refuses_statements_hidden_by_lexing_differences() {
+        use SqlDialect::{MySql, Postgres, SqlServer, Standard};
+        let hidden = [
+            // MySQL 的双引号字符串里，反斜杠也是转义。
+            (MySql, r#"SELECT "\"" ; DELETE FROM users -- ""#),
+            (MySql, "SELECT $$ ' $$ ; DELETE FROM users -- '"),
+            (Postgres, "SELECT 1 -- x\r; DELETE FROM users"),
+            (Postgres, "SELECT 1 AS 中$$; DELETE FROM users --$$"),
+            (Postgres, "SELECT $中$ ' $中$ ; DELETE FROM users -- '"),
+            (Postgres, "SELECT 1 AS \u{3000}$$; DELETE FROM users --$$"),
+            // SQL Server 的语句之间可以没有分号。
+            (SqlServer, "SELECT 1 SHUTDOWN"),
+            (SqlServer, "SELECT 1 KILL 53"),
+            (SqlServer, "SELECT 1 BACKUP DATABASE app TO DISK = 'x'"),
+            (SqlServer, "SELECT 1 DENY SELECT ON users TO app"),
+            (SqlServer, "SELECT 1. DELETE FROM users"),
+            (SqlServer, "SELECT 1\u{a0}DELETE FROM users"),
+            (
+                SqlServer,
+                "SELECT * FROM OPENQUERY(other, 'DELETE FROM users')",
+            ),
+            // 不知道是哪种库时，按每一种检查。
+            (Standard, r#"SELECT "\"" ; DELETE FROM users -- ""#),
+            (Standard, "SELECT 1 AS 中$$; DELETE FROM users --$$"),
+            (Standard, "SELECT 1 KILL 53"),
+        ];
+        let missed: Vec<_> = hidden
+            .iter()
+            .filter(|(dialect, sql)| accepted(*dialect, sql))
+            .collect();
+        assert!(missed.is_empty(), "{missed:?}");
+    }
+
+    #[test]
+    fn the_guard_refuses_functions_that_write() {
+        for sql in [
+            "SELECT setval('users_id_seq', 1)",
+            "SELECT pg_catalog.setval('users_id_seq', 1)",
+            "SELECT \"setval\"('users_id_seq', 1)",
+            "SELECT nextval('users_id_seq')",
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity",
+            "SELECT dblink_exec('dbname=x', 'DROP TABLE users')",
+        ] {
+            assert!(!accepted(SqlDialect::Postgres, sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn the_guard_accepts_ordinary_queries() {
+        use SqlDialect::{MySql, Oracle, Postgres, SqlServer, Sqlite, Standard};
+        for (dialect, sql) in [
+            (
+                MySql,
+                "SELECT `delete`, t.update FROM t WHERE a = 'it''s' -- 说明\r\n AND b = 1.5",
+            ),
+            (
+                MySql,
+                "SELECT \"中文\" AS 名称, COUNT(*) FROM 用户表 WHERE 姓名 LIKE '%张%'",
+            ),
+            (MySql, "SELECT CONCAT(\"a\", 'b') FROM t LIMIT 10"),
+            (
+                Postgres,
+                "SELECT 名称, $$it's$$ FROM 用户 WHERE id = 1e5 AND x > .5",
+            ),
+            (Postgres, "SELECT nextval, setval FROM t"),
+            (
+                SqlServer,
+                "SELECT TOP 10 [use], t.[kill] FROM t ORDER BY 1 OFFSET 0 ROWS FETCH NEXT 5 ROWS ONLY",
+            ),
+            (Oracle, "SELECT q'[it's]' FROM dual WHERE ROWNUM <= 10"),
+            (Sqlite, "WITH a AS (SELECT 1 AS n) SELECT n FROM a"),
+            (
+                Standard,
+                "SELECT a.id, b.name FROM a LEFT JOIN b ON a.id = b.id WHERE a.note = '你好'",
+            ),
+        ] {
+            let checked = ensure_readonly_query(sql, dialect).map_err(|e| e.to_string());
+            assert_eq!(checked, Ok(()), "{sql}");
+        }
+    }
+
+    const RESOURCES: &str = "src/main/resources";
+    const SOME_SOURCE: &str = "spring:\n  datasource:\n    url: jdbc:mysql://some-db:3306/app\n";
+
+    fn found(root: &str, files: &[(&str, &str)]) -> Vec<SqlConfig> {
+        let mock = MockHost::install();
+        mock.set_project_root(Some(root));
+        for (path, text) in files {
+            mock.add_file(&format!("{root}/{path}"), text);
+        }
+        discover_configs(&mock.invocation().project().unwrap()).unwrap_or_default()
+    }
+
+    /// 从这个文件里能连到哪些主机。
+    fn hosts(file: &str, text: &str) -> Vec<String> {
+        found("/project", &[(&format!("{RESOURCES}/{file}"), text)])
+            .into_iter()
+            .filter_map(|config| config.source.host)
+            .collect()
+    }
+
+    #[test]
+    fn production_environments_are_not_offered() {
+        for name in [
+            "prod",
+            "prod1",
+            "prod01",
+            "prodcn",
+            "hcprod",
+            "hc-prod",
+            "prod-cn",
+            "prd2",
+            "uat",
+            "online",
+            "live",
+            "pre",
+            "pro",
+            "stg",
+            "staging",
+            "release",
+            "gray",
+            "生产",
+            "线上环境",
+        ] {
+            let file = format!("application-{name}.yml");
+            assert!(hosts(&file, SOME_SOURCE).is_empty(), "{name}");
+            let document = format!("spring:\n  profiles: {name}\n---\n{SOME_SOURCE}");
+            assert!(hosts("application.yml", &document).is_empty(), "{name}");
+        }
+        for name in [
+            "dev", "hc-dev", "test", "local", "sit", "product", "producer", "preview", "project",
+        ] {
+            let file = format!("application-{name}.yml");
+            assert_eq!(hosts(&file, SOME_SOURCE), ["some-db"], "{name}");
+        }
+    }
+
+    #[test]
+    fn production_directories_are_judged_inside_the_project() {
+        let dev = |dir: &str| format!("{dir}/application-dev.yml");
+        for root in [
+            "/work/release/app",
+            "/work/uat/app",
+            "/build/app",
+            "/out/app-prod",
+        ] {
+            let configs = found(root, &[(&dev(RESOURCES), SOME_SOURCE)]);
+            assert_eq!(configs.len(), 1, "{root}");
+        }
+        // `online` 是模块名时可以用，是配置目录名时不行。
+        let offered = |dir: &str| !found("/project", &[(&dev(dir), SOME_SOURCE)]).is_empty();
+        assert!(offered("online/src/main/resources"));
+        assert!(!offered("app/src/main/resources/online"));
+        assert!(!offered("app/config/prod1"));
+        assert!(!offered("deploy-prod/src/main/resources"));
+    }
+
+    #[test]
+    fn the_folder_above_the_project_does_not_choose_the_first_source() {
+        let configs = found(
+            "/DevCode/app",
+            &[
+                ("a/src/main/resources/application-test.yml", SOME_SOURCE),
+                ("b/src/main/resources/application-dev.yml", SOME_SOURCE),
+            ],
+        );
+        assert!(configs[0].path.ends_with("application-dev.yml"));
+    }
+
+    #[test]
+    fn documents_of_a_properties_file_are_kept_apart() {
+        let text = |profile: &str| {
+            format!(
+                "spring.datasource.url=jdbc:mysql://dev-db:3306/app\n#---\nspring.config.activate.on-profile={profile}\nspring.datasource.url=jdbc:mysql://other-db:3306/app\n#---\nspring.config.activate.on-profile=test\nserver.port=9\n"
+            )
+        };
+        assert!(hosts("application.properties", &text("prod")).is_empty());
+        assert_eq!(hosts("application.properties", &text("sit")), ["dev-db"]);
+    }
+
+    #[test]
+    fn a_production_profile_is_seen_however_it_is_written() {
+        for (file, text) in [
+            (
+                "application.properties",
+                "spring.profiles.active[0]=prod\nspring.datasource.url=jdbc:mysql://x:3306/app\n",
+            ),
+            (
+                "application.yml",
+                "env: prod\nspring:\n  profiles:\n    active: ${env:dev}\n  datasource:\n    url: jdbc:mysql://x:3306/app\n",
+            ),
+            (
+                "application.yml",
+                "spring:\n  profiles:\n    active:\n      - common\n      - prod\n  datasource:\n    url: jdbc:mysql://x:3306/app\n",
+            ),
+        ] {
+            assert!(hosts(file, text).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn one_profile_is_chosen_when_every_document_has_one() {
+        let text = "spring:\n  profiles: test\n  datasource:\n    url: jdbc:mysql://test-db:3306/app\n---\nspring:\n  profiles: dev\n  datasource:\n    url: jdbc:mysql://dev-db:3306/app\n---\nspring:\n  profiles: sit\n  datasource:\n    url: jdbc:mysql://sit-db:3306/app\n";
+        assert_eq!(hosts("application.yml", text), ["dev-db"]);
+    }
+
+    #[test]
+    fn a_named_production_source_is_passed_over() {
+        let text = |primary: &str| {
+            format!(
+                "spring:\n  datasource:\n    dynamic:\n      primary: {primary}\n      datasource:\n        archive:\n          url: jdbc:mysql://archive-db:3306/app\n        prod:\n          url: jdbc:mysql://prod-db:3306/app\n        test:\n          url: jdbc:mysql://test-db:3306/app\n"
+            )
+        };
+        assert_eq!(hosts("application.yml", &text("test")), ["test-db"]);
+        assert_eq!(hosts("application.yml", &text("prod")), ["archive-db"]);
+        let only = "spring:\n  datasource:\n    dynamic:\n      datasource:\n        prod:\n          url: jdbc:mysql://prod-db:3306/app\n";
+        assert!(hosts("application.yml", only).is_empty());
+    }
+
+    #[test]
+    fn placeholders_use_the_properties_of_the_file() {
+        let text = "db:\n  host: 10.0.0.5\nspring:\n  datasource:\n    url: jdbc:mysql://${db.host:localhost}:${DB_PORT:3307}/app\n";
+        assert_eq!(hosts("application-dev.yml", text), ["10.0.0.5"]);
+        // 互相引用、层层翻倍时要能停下来。
+        let mut values = BTreeMap::from([("loop".to_owned(), "${loop}".to_owned())]);
+        for i in 0..30 {
+            values.insert(format!("k{i}"), format!("${{k{0}}}${{k{0}}}", i + 1));
+        }
+        assert!(expand_placeholders("${loop}", &values).is_err());
+        assert!(expand_placeholders("${k0}", &values).is_err());
+    }
+
+    #[test]
+    fn a_changed_configuration_is_not_run_on_the_old_connection() {
+        let mock = MockHost::install();
+        mock.set_project_root(Some("/project"));
+        let path = format!("/project/{RESOURCES}/application-dev.yml");
+        mock.add_file(&path, SOME_SOURCE);
+        let project = mock.invocation().project().unwrap();
+        let config = discover_configs(&project).unwrap().remove(0);
+        let connected = |target: &str| {
+            mock.add_file(
+                ".openidea/data-sources.toml",
+                &format!(
+                    "[[data-source]]\nid = \"host-id\"\nname = \"{}\"\ndriver = \"mysql\"\npluginSourceId = \"{target}\"\n\n[data-source.options]\npluginSourceId = \"no\"\n",
+                    config.source.name
+                ),
+            );
+            mock.set_connected_data_sources(
+                "/project",
+                vec![ConnectedDataSource {
+                    source_id: "host-id".into(),
+                    name: config.source.name.clone(),
+                    driver: "mysql".into(),
+                    database: Some("app".into()),
+                }],
+            );
+            let choices = crate::project::data_source_choices(&project);
+            assert_eq!(choices.len(), 1);
+            choices[0].connected
+        };
+        assert!(connected(&config.source.id));
+        assert!(!connected("mybatisx-sql-0123456789abcdef-old"));
     }
 }

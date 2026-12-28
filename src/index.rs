@@ -1,8 +1,10 @@
-//! 后台文档索引：把 Mapper 方法、XML 语句和 `#{}` 参数连成项目级关联。
+//! 后台文档索引：把 Mapper 方法和 XML 语句连成项目级关联。
+//!
+//! 不登记 `#{}` 参数：宿主重命名时会把同名关联的整个表达式一起替换，改 `#{user.name}` 会毁掉 `#{user.id}`。
 use openidea_plugin::indexing::{Anchor, Document, DocumentIndexer, Edges};
 
 use crate::java::parse_java;
-use crate::xml::{param_refs, parse_mapper};
+use crate::xml::parse_mapper;
 
 #[derive(Default)]
 pub struct MybatisIndexer;
@@ -103,21 +105,6 @@ fn xml_edges(doc: &Document) -> Edges {
             // 图标放在标签那一行：id 可能写在下一行。
             range: crate::text::range(&doc.text, stmt.start, stmt.start + 1),
         });
-        let body = &doc.text[stmt.start..stmt.end];
-        for r in param_refs(body) {
-            let head = r.expr.split('.').next().unwrap_or("");
-            if head.is_empty() {
-                continue;
-            }
-            edges.references.push(Anchor {
-                key: format!("{ns}#param:{head}"),
-                range: crate::text::range(
-                    &doc.text,
-                    stmt.start + r.expr_start,
-                    stmt.start + r.expr_end,
-                ),
-            });
-        }
     }
     edges
 }

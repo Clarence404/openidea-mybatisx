@@ -1,5 +1,5 @@
 //! 轻量 Java 结构解析：只解析 Mapper、实体需要的包名、类型、方法和字段。
-use crate::text::{find_matching, mask_java, parse_ident, qualified_ident, skip_ws};
+use crate::text::{after_last, find_matching, mask_java, parse_ident, qualified_ident, skip_ws};
 
 #[derive(Clone, Debug, Default)]
 pub struct Annotation {
@@ -336,8 +336,8 @@ fn member_start(masked: &str, at: usize) -> usize {
         }
         i -= ch.len_utf8();
     }
-    // i 指向分隔符本身（没有分隔符时为 0），内容从它后面开始。
-    skip_ws(masked, if i == 0 { 0 } else { i + 1 })
+    // i 已经在分隔符之后（没有分隔符时为 0）。
+    skip_ws(masked, i)
 }
 
 fn parse_members(
@@ -416,9 +416,9 @@ fn parse_members(
         };
         if !is_field && let Some(paren) = paren {
             let name_end = header_mask[..paren].trim_end().len();
-            let name_start = header_mask[..name_end]
-                .rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
-                .map_or(0, |i| i + 1);
+            let name_start = after_last(&header_mask[..name_end], |c| {
+                !(c.is_alphanumeric() || c == '_' || c == '$')
+            });
             let name = &header_mask[name_start..name_end];
             if !name.is_empty()
                 && !matches!(name, "if" | "for" | "while" | "switch" | "catch" | "new")
@@ -512,9 +512,7 @@ fn parse_field(
         return None;
     }
     let name_end = left.len();
-    let name_start = left
-        .rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
-        .map_or(0, |i| i + 1);
+    let name_start = after_last(left, |c| !(c.is_alphanumeric() || c == '_' || c == '$'));
     let name = &header_mask[name_start..name_end];
     if name.is_empty() || name == "return" {
         return None;
@@ -558,9 +556,7 @@ fn parse_params(text: &str, masked: &str, start: usize, end: usize) -> Vec<Param
             continue;
         }
         let name_end = cleaned.len();
-        let name_start = cleaned
-            .rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
-            .map_or(0, |i| i + 1);
+        let name_start = after_last(cleaned, |c| !(c.is_alphanumeric() || c == '_' || c == '$'));
         let name = &masked[part.0 + name_start..part.0 + name_end];
         if name.is_empty() {
             continue;

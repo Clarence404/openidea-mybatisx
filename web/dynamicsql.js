@@ -1,6 +1,6 @@
 import { bridge } from "./bridge.js";
 import { text } from "./i18n.js";
-import { errorMessage, escapeHtml } from "./util.js";
+import { CHOOSE_AGAIN, currentSourceId, errorMessage, escapeHtml, sourceOptionsHtml } from "./util.js";
 
 const state = {
   selected: "",
@@ -13,6 +13,10 @@ const state = {
   busy: false,
   filter: "",
 };
+
+function canUseSource() {
+  return state.sourceId && state.sourceId !== CHOOSE_AGAIN;
+}
 
 export function renderDynamicSql(root, appState) {
   const zh = appState.isZh;
@@ -30,7 +34,7 @@ export function renderDynamicSql(root, appState) {
   }
   const statements = filterStatements(allStatements, state.filter);
   const sources = appState.snapshot.connectedSources || [];
-  if (!state.sourceId && sources.length) state.sourceId = sources[0].sourceId;
+  state.sourceId = currentSourceId(sources, state.sourceId);
   root.innerHTML = `
     <div class="mb-split">
       <section class="mb-pane mb-left-pane">
@@ -65,17 +69,12 @@ export function renderDynamicSql(root, appState) {
           <strong>${text(zh, "参数与求值", "Parameters & Evaluation")}</strong>
           <div class="mb-row">
             <select id="ds-source" class="mb-select">
-              ${sources
-                .map(
-                  (source) =>
-                    `<option value="${escapeHtml(source.sourceId)}" ${source.sourceId === state.sourceId ? "selected" : ""}>${escapeHtml(source.name)} (${escapeHtml(source.driver)})</option>`,
-                )
-                .join("")}
+              ${sourceOptionsHtml(sources, state.sourceId, zh, (source) => `${source.name} (${source.driver})`)}
             </select>
             <button id="ds-render" class="mb-btn primary" ${!current || state.busy ? "disabled" : ""}>${text(zh, "渲染 SQL", "Render SQL")}</button>
             <button id="ds-copy" class="mb-btn" ${!state.sql ? "disabled" : ""}>${text(zh, "复制", "Copy")}</button>
             <button id="ds-output" class="mb-btn" ${!state.sql ? "disabled" : ""}>Output</button>
-            <button id="ds-run" class="mb-btn" ${!state.sql || !state.sourceId || state.busy || current?.kind !== "select" ? "disabled" : ""} title="${escapeHtml(text(zh, "只能执行 SELECT", "SELECT only"))}">${text(zh, "执行", "Run")}</button>
+            <button id="ds-run" class="mb-btn" ${!state.sql || !canUseSource() || state.busy || current?.kind !== "select" ? "disabled" : ""} title="${escapeHtml(text(zh, "只能执行 SELECT", "SELECT only"))}">${text(zh, "执行", "Run")}</button>
           </div>
           <textarea id="ds-params" class="mb-textarea" spellcheck="false">${escapeHtml(state.params)}</textarea>
           <div class="mb-empty">${text(
@@ -217,7 +216,7 @@ function bind(root, appState, statements) {
   const run = root.querySelector("#ds-run");
   if (run) {
     run.onclick = async () => {
-      if (!state.sourceId) return;
+      if (!canUseSource()) return;
       state.busy = true;
       state.error = "";
       try {

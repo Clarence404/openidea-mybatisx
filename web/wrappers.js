@@ -1,6 +1,6 @@
 import { bridge } from "./bridge.js";
 import { text } from "./i18n.js";
-import { errorMessage, escapeHtml } from "./util.js";
+import { CHOOSE_AGAIN, currentSourceId, errorMessage, escapeHtml, sourceOptionsHtml } from "./util.js";
 
 const state = {
   loaded: false,
@@ -14,6 +14,10 @@ const state = {
   busy: false,
   sourceId: "",
 };
+
+function canUseSource() {
+  return state.sourceId && state.sourceId !== CHOOSE_AGAIN;
+}
 
 export function resetWrappers() {
   state.loaded = false;
@@ -46,7 +50,7 @@ export async function renderWrappers(root, appState) {
     await refreshResult(current);
   }
   const sources = appState.snapshot.connectedSources || [];
-  if (!state.sourceId && sources.length) state.sourceId = sources[0].sourceId;
+  state.sourceId = currentSourceId(sources, state.sourceId);
   // 条件的值来自 Java 变量，这里只有 `?`，不能直接执行。
   const canRun = current && current.kind === "select" && state.result?.sql && !state.result.params?.length;
   root.innerHTML = `
@@ -95,18 +99,13 @@ export async function renderWrappers(root, appState) {
                   ${
                     sources.length
                       ? `<select id="wr-source" class="mb-select">
-                          ${sources
-                            .map(
-                              (source) =>
-                                `<option value="${escapeHtml(source.sourceId)}" ${source.sourceId === state.sourceId ? "selected" : ""}>${escapeHtml(source.name)}</option>`,
-                            )
-                            .join("")}
+                          ${sourceOptionsHtml(sources, state.sourceId, zh, (source) => source.name)}
                         </select>`
                       : ""
                   }
                   <button id="wr-copy" class="mb-btn" ${!state.result?.sql ? "disabled" : ""}>${text(zh, "复制 SQL", "Copy SQL")}</button>
                   <button id="wr-output" class="mb-btn" ${!state.result?.sql ? "disabled" : ""}>Output</button>
-                  <button id="wr-run" class="mb-btn" ${!canRun || !state.sourceId ? "disabled" : ""} title="${escapeHtml(text(zh, "没有参数的 SELECT 才能直接执行；带 ? 的请复制后填值", "Only a SELECT without ? can run; copy the others and fill in the values"))}">${text(zh, "执行", "Run")}</button>
+                  <button id="wr-run" class="mb-btn" ${!canRun || !canUseSource() ? "disabled" : ""} title="${escapeHtml(text(zh, "没有参数的 SELECT 才能直接执行；带 ? 的请复制后填值", "Only a SELECT without ? can run; copy the others and fill in the values"))}">${text(zh, "执行", "Run")}</button>
                 </div>
                 ${state.error ? `<div class="mb-error-box">${escapeHtml(state.error)}</div>` : ""}
                 ${state.result?.sql ? `<pre class="mb-code mb-sql-result">${escapeHtml(state.result.sql)}</pre>` : ""}
@@ -163,6 +162,7 @@ export async function renderWrappers(root, appState) {
   if (sourceSelect) {
     sourceSelect.onchange = () => {
       state.sourceId = sourceSelect.value;
+      void renderWrappers(root, appState);
     };
   }
   if (copy) {
@@ -193,7 +193,7 @@ export async function renderWrappers(root, appState) {
   const run = root.querySelector("#wr-run");
   if (run) {
     run.onclick = async () => {
-      if (!state.sourceId || current?.kind !== "select") return;
+      if (!canUseSource() || current?.kind !== "select") return;
       state.busy = true;
       state.error = "";
       try {
