@@ -751,25 +751,30 @@ impl MapperMethods {
         !self.incomplete && self.find(name).is_none() && !self.is_built_in(name)
     }
 
+    /// 继承了 MyBatis-Plus 的 `BaseMapper`。父接口在依赖包里时看不到它继承了什么，多半也是。
+    fn uses_plus(&self) -> bool {
+        self.base_mapper || self.incomplete
+    }
+
     /// MyBatis-Plus 提供的方法，接口里也可以重新声明它来加注解。
     pub fn is_built_in(&self, name: &str) -> bool {
-        self.base_mapper && BASE_MAPPER_METHODS.contains(&name)
+        self.uses_plus() && BASE_MAPPER_METHODS.contains(&name)
     }
 }
 
-/// 接口继承了 MyBatis-Plus 的 `BaseMapper<实体>`。父接口在 jar 里、看不全时也算；
-/// 不用 MyBatis-Plus 的项目自己写的 `BaseMapper` 不算。
-pub fn extends_plus(project: &Project, java: &JavaType) -> bool {
-    if java.base_mapper_entity.is_none() {
-        return false;
-    }
+/// 只看继承关系，用不到接口自己的原文。
+fn parents_of(project: &Project, java: &JavaType) -> MapperMethods {
     let mapper = JavaFile {
         path: String::new(),
         text: String::new(),
         java: java.clone(),
     };
-    let methods = MapperMethods::of(project, mapper);
-    methods.base_mapper || methods.incomplete
+    MapperMethods::of(project, mapper)
+}
+
+/// 接口继承了 MyBatis-Plus 的 `BaseMapper<实体>`；不用 MyBatis-Plus 的项目自己写的 `BaseMapper` 不算。
+pub fn extends_plus(project: &Project, java: &JavaType) -> bool {
+    java.base_mapper_entity.is_some() && parents_of(project, java).uses_plus()
 }
 
 /// 接口里要自己写 SQL 的方法：抽象的、没有 SQL 注解，也没有别人提供。
@@ -780,24 +785,18 @@ pub fn methods_to_write<'a>(project: &Project, java: &'a JavaType) -> Vec<&'a Me
     if java.generic {
         return Vec::new();
     }
-    let built_in = |m: &Method| BASE_MAPPER_METHODS.contains(&m.name.as_str());
     let mut methods: Vec<&Method> = java
         .methods
         .iter()
         .filter(|m| m.is_abstract() && !m.has_annotation_sql())
         .collect();
     // 查父接口要读文件，有同名方法时才查。
-    if methods.iter().any(|m| built_in(m)) {
-        let mapper = JavaFile {
-            path: String::new(),
-            text: String::new(),
-            java: java.clone(),
-        };
-        let parents = MapperMethods::of(project, mapper);
-        // 父接口在依赖包里时看不到它继承了什么，多半也是 `BaseMapper`。
-        if parents.base_mapper || parents.incomplete {
-            methods.retain(|m| !built_in(m));
-        }
+    if methods
+        .iter()
+        .any(|m| BASE_MAPPER_METHODS.contains(&m.name.as_str()))
+    {
+        let parents = parents_of(project, java);
+        methods.retain(|m| !parents.is_built_in(&m.name));
     }
     methods
 }
