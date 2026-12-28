@@ -1,9 +1,7 @@
 import { bridge } from "./bridge.js";
 import { text } from "./i18n.js";
-import { errorMessage, escapeHtml, redraw } from "./util.js";
-
-// 上千条问题时只画前面这些，过滤后就能看到其余的。
-const MAX_ISSUES = 200;
+import { bodyHtml } from "./statement.js";
+import { MAX_ROWS, errorMessage, escapeHtml, redraw } from "./util.js";
 
 let selectedFqn = "";
 let selectedMethod = "";
@@ -261,7 +259,7 @@ function detailHtml(index, zh) {
           ? `<div class="mb-detail-section">
               <strong>XML</strong>
               <div class="mb-file-path">${escapeHtml(xml.path)}</div>
-              <pre class="mb-code">${escapeHtml(statement.rawBody || "")}</pre>
+              ${bodyHtml({ path: xml.path, id: statement.id }, zh)}
             </div>`
           : ""
       }
@@ -287,7 +285,7 @@ function detailHtml(index, zh) {
       <button class="mb-btn" data-open="xml" data-path="${escapeHtml(xml.path)}"
         data-line="${statement.range.start.line}" data-character="${statement.range.start.character}">${text(zh, "打开 XML", "Open XML")}</button>
     </div>
-    <pre class="mb-code">${escapeHtml(statement.rawBody || "")}</pre>
+    ${bodyHtml({ path: xml.path, id: statement.id }, zh)}
   `;
 }
 
@@ -301,13 +299,13 @@ function issueList(index, shown, zh) {
   if (!issues.length) {
     return `<div class="mb-empty">${text(zh, "列出的 Mapper 没有问题。", "No issues in the mappers listed.")}</div>`;
   }
-  const rest = issues.length - MAX_ISSUES;
+  const rest = issues.length - MAX_ROWS;
   const more =
     rest > 0
       ? `<div class="mb-empty">${text(zh, `还有 ${rest} 个，过滤 Mapper 后查看。`, `${rest} more. Filter the mappers to see them.`)}</div>`
       : "";
   return issues
-    .slice(0, MAX_ISSUES)
+    .slice(0, MAX_ROWS)
     .map((issue) => {
       const line = issue.range?.start?.line ?? issue.line ?? 0;
       const character = issue.range?.start?.character ?? 0;

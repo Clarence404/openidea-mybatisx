@@ -2,13 +2,14 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-use openidea_plugin::{Error, Invocation, host};
-use serde_json::Value;
+use openidea_plugin::{Error, Invocation};
+use serde_json::{Value, json};
 
 use crate::text::byte_at;
 use crate::xml::{MapperXml, XmlNode, parse_mapper};
 
-pub fn preview_at_caret(ctx: &Invocation, arg: Option<&str>) -> Result<String, Error> {
+/// 在面板里打开光标所在的语句，先给出不用填参数的预览；预览不了时原因也显示在那里。
+pub fn preview_at_caret(ctx: &Invocation) -> Result<(), Error> {
     let editor = ctx
         .editor()
         .ok_or_else(|| Error::Invalid(tr!("请先打开 Mapper XML", "Open a mapper XML first")))?;
@@ -36,36 +37,20 @@ pub fn preview_at_caret(ctx: &Invocation, arg: Option<&str>) -> Result<String, E
                 "Put the caret inside a SQL statement"
             ))
         })?;
-    let params = match arg {
-        Some(json) => serde_json::from_str(json).map_err(|_| {
-            Error::Invalid(tr!(
-                "参数必须是 JSON 对象",
-                "The parameters must be a JSON object"
-            ))
-        })?,
-        None => Value::Null,
-    };
-    let sql = if params.is_null() {
-        sketch(&doc.text, &mapper, statement)?
-    } else {
-        render_with_mapper(&doc.text, &mapper, statement, &params)?
-    };
-    // 预览是主功能，复制只是附带便利；剪贴板未授权时仍应展示结果，
-    // 因此降级为多行对话框，避免整个命令因权限失败。
-    if host::copy_to_clipboard(&sql).is_ok() {
-        return Ok(sql);
-    }
-    host::input_multiline(
-        &tr!(
-            "MyBatisX SQL 预览（未授权剪贴板，可手动复制）",
-            "MyBatisX SQL preview (the clipboard is not allowed, copy it by hand)"
-        ),
-        Some(&sql),
-    )?;
-    Ok(tr!(
-        "已打开 SQL 预览；剪贴板未授权，未自动复制",
-        "SQL preview opened. It was not copied because the clipboard is not allowed"
-    ))
+    let id = statement
+        .attr_value("id")
+        .ok_or_else(|| Error::Invalid(tr!("语句缺少 id", "The statement has no id")))?;
+    let sql = sketch(&doc.text, &mapper, statement);
+    crate::view::show(json!({
+        "tab": "dynamicsql",
+        "path": editor.path(),
+        "namespace": mapper.namespace,
+        "id": id,
+        "kind": statement.tag,
+        "body": crate::view::node_body(&doc.text, statement).trim(),
+        "sql": sql.as_ref().ok(),
+        "error": sql.as_ref().err().map(Error::to_string),
+    }))
 }
 
 /// 没有参数时的预览：所有条件都算成立，`#{…}` 原样保留。

@@ -39,6 +39,11 @@ ${escapeHtml(log.raw)}</textarea>
     log.ignored = ignored.value;
   };
 
+  const restore = async () => {
+    showEntries(log, await bridge.rpc("convertSqlLog", { log: log.raw, ignoredTables: log.ignored }));
+    draw();
+  };
+
   const draw = () => {
     root.querySelector("#sql-summary").innerHTML = summaryHtml(log.summary, zh) + parseErrorsHtml(log.parseErrors, zh);
     redraw(root.querySelector("#sql-results"), entriesHtml(log, zh));
@@ -49,12 +54,7 @@ ${escapeHtml(log.raw)}</textarea>
     if (action) {
       try {
         if (action === "restore") {
-          const response = await bridge.rpc("convertSqlLog", {
-            log: input.value,
-            ignoredTables: ignored.value,
-          });
-          showEntries(log, response);
-          draw();
+          await restore();
         } else if (action === "clipboard") {
           const response = await bridge.rpc("readClipboardLog", {
             ignoredTables: ignored.value,
@@ -127,6 +127,16 @@ ${escapeHtml(log.raw)}</textarea>
     };
   }
   draw();
+  if (log.fresh) {
+    log.fresh = false;
+    restore().catch((error) => state.toast(errorMessage(error)));
+  }
+}
+
+// 编辑器里的命令送来的日志，画出来后马上还原。
+export function openLog(log, raw) {
+  showEntries(log, {});
+  Object.assign(log, { raw, fresh: true });
 }
 
 function showEntries(log, response) {

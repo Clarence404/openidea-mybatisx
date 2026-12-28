@@ -10,6 +10,7 @@
   "MyBatisX: Restore Clipboard SQL Log": "MyBatisX: 还原剪贴板 SQL 日志",
   "MyBatisX: Preview Current Static SQL": "MyBatisX: 预览当前静态 SQL",
   "MyBatisX: Run Current SQL": "MyBatisX: 运行当前 SQL",
+  "MyBatisX: Open Permissions": "MyBatisX: 打开权限设置",
   "MyBatisX: Go to Mapper / XML": "MyBatisX: 跳转到 Mapper / XML",
   "MyBatisX: Generate Mapper XML": "MyBatisX: 生成 Mapper XML",
   "MyBatisX: Generate SQL Statement": "MyBatisX: 生成 SQL 语句",

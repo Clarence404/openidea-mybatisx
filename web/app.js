@@ -1,9 +1,10 @@
 import { applyHostTheme, bridge } from "./bridge.js";
 import { TABS, setLocale, text } from "./i18n.js";
 import { renderCodeGen, resetCodeGen } from "./codegen.js";
-import { renderDynamicSql } from "./dynamicsql.js";
+import { openStatement, renderDynamicSql } from "./dynamicsql.js";
 import { renderMappers } from "./mappers.js";
-import { renderSqlLog } from "./sqllog.js";
+import { openLog, renderSqlLog } from "./sqllog.js";
+import { forgetBodies } from "./statement.js";
 import { renderTemplates, resetTemplates } from "./templates.js";
 import { renderWrappers, resetWrappers } from "./wrappers.js";
 import { errorMessage, escapeHtml, redraw } from "./util.js";
@@ -55,7 +56,6 @@ const DEMO_SNAPSHOT = {
           id: "selectByStatus",
           kind: "select",
           range: { start: { line: 6, character: 16 }, end: { line: 6, character: 30 } },
-          rawBody: "SELECT * FROM user WHERE status = #{status}",
           resultType: "com.example.entity.User",
           resultMap: null,
         },
@@ -79,7 +79,8 @@ const state = {
   locale: "en",
   isZh: false,
   loading: true,
-  loadFailed: false,
+  // 没读到时的原因，可能是空的；`null` 表示没有失败。
+  loadFailed: null,
   refreshing: false,
   outOfDate: false,
   tab: "mappers",
@@ -162,8 +163,10 @@ function useSnapshot(snapshot, locale) {
   if (locale) state.locale = locale;
   state.isZh = setLocale(state.locale);
   state.snapshot = { ...EMPTY_SNAPSHOT, ...snapshot };
+  // 第一次的快照到之前，可能已经从编辑器打开了一条语句，它的内容留着。
+  if (!state.loading) forgetBodies();
   state.loading = false;
-  state.loadFailed = false;
+  state.loadFailed = null;
   state.outOfDate = false;
   // 数据源、Wrapper 和内置模板的文字也重新读一遍，否则刷新后还是旧的。
   resetCodeGen();
@@ -174,11 +177,11 @@ function useSnapshot(snapshot, locale) {
 
 async function load() {
   state.loading = true;
-  state.loadFailed = false;
+  state.loadFailed = null;
   render();
   // 收到 init 时由 onPush 画出来，这里只管没等到的情况。
   if (!(await bridge.requestInit()) && state.loading) {
-    state.loadFailed = true;
+    state.loadFailed = "";
     render();
   }
 }
@@ -233,9 +236,10 @@ function renderContent() {
   for (const [id, view] of views) view.hidden = state.loading || id !== state.tab;
   if (state.loading) {
     // 还不知道界面语言，两种都写。
-    loading.innerHTML = state.loadFailed
+    loading.innerHTML = state.loadFailed !== null
       ? `<div class="mb-card mb-error-box">
           <div>没有读到项目的 Mapper，请重试。 Could not read the mappers.</div>
+          <div>${escapeHtml(state.loadFailed)}</div>
           <div class="mb-row"><button id="load-retry" class="mb-btn">重试 Retry</button></div>
         </div>`
       : `<div class="mb-loading">正在读取 Mapper… Reading mappers…</div>`;
@@ -302,8 +306,29 @@ async function refresh(done) {
 applyHostTheme(window.openidea?.theme);
 window.openidea?.onThemeChange?.((theme) => applyHostTheme(theme));
 bridge.onPush((message) => {
-  if (message.op === "init") useSnapshot(message.snapshot, message.locale);
+  if (message.op === "show") openFromEditor(message);
+  if (message.op !== "init") return;
+  const loaded = !state.loading;
+  if (!message.error) {
+    useSnapshot(message.snapshot, message.locale);
+    // 已经打开的面板又收到一次，是用户运行了「刷新面板」命令。
+    if (loaded) showToast(text(state.isZh, "索引已刷新", "Index refreshed"));
+  } else if (loaded) {
+    showToast(errorMessage(message.error));
+  } else {
+    state.loadFailed = errorMessage(message.error);
+    render();
+  }
 });
+
+// 编辑器里的命令要看的语句或日志。快照可能还没到，到了以后画出来的就是它。
+function openFromEditor(target) {
+  if (target.tab === "sqllog") openLog(state.log, target.raw);
+  else openStatement(target);
+  state.tab = target.tab;
+  render();
+}
+
 if (bridge.hosted) {
   load();
   setInterval(checkStatus, CHECK_MS);

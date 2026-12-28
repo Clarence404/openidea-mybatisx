@@ -44,6 +44,15 @@ export function escapeHtml(value) {
     .replaceAll("'", "&#39;");
 }
 
+// 每点一下、每输一个字都要重画列表，几千行会卡：只画前面这些，继续输入就能缩小范围。
+export const MAX_ROWS = 200;
+
+export function moreRowsHtml(total, zh) {
+  const rest = total - MAX_ROWS;
+  if (rest <= 0) return "";
+  return `<div class="mb-empty">${text(zh, `还有 ${rest} 个，继续输入缩小范围。`, `${rest} more. Keep typing to narrow down.`)}</div>`;
+}
+
 // 等回复时用户可能已经换了表、语句或设置：记下发请求时的条件，回复到了再比，变了就不能用它。
 export function whileSame(read) {
   const before = JSON.stringify(read());

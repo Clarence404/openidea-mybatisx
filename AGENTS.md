@@ -23,7 +23,7 @@ document equivalent OpenIDEA interactions and remaining gaps explicitly.
 ```sh
 cargo build                     # native build against the SDK mock host
 cargo test                      # unit tests, no IDE required
-node --test tests/web/util.test.mjs   # helpers of the Web panel
+node --test tests/web/*.mjs     # the Web panel, no browser required
 openidea-plugin build .         # wasm32-wasip2 build to dist/, then package check
 openidea-plugin check .         # validate manifest, capabilities, component imports
 openidea-plugin link .          # load this folder in OpenIDEA for development

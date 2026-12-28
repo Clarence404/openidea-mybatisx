@@ -40,14 +40,7 @@ impl Views for PanelView {
             return Ok(());
         };
         match message["op"].as_str().unwrap_or("") {
-            "ready" => {
-                let payload = json!({
-                    "op": "init",
-                    "locale": host::locale(),
-                    "snapshot": build_snapshot(ctx, false),
-                });
-                let _ = host::post_view_message(VIEW, &payload.to_string());
-            }
+            "ready" => post(VIEW, &init_message(ctx, false)),
             "rpc" => {
                 let id = message["id"].as_u64().unwrap_or(0);
                 let method = message["method"].as_str().unwrap_or("");
@@ -59,12 +52,65 @@ impl Views for PanelView {
                         json!({"op": "rpc-result", "id": id, "ok": false, "error": error.to_string()})
                     }
                 };
-                let _ = host::post_view_message(VIEW, &reply.to_string());
+                post(VIEW, &reply);
             }
             _ => {}
         }
         Ok(())
     }
+}
+
+/// 面板打开后的第一条消息。
+fn init_message(ctx: &Invocation, refresh: bool) -> Value {
+    json!({
+        "op": "init",
+        "locale": host::locale(),
+        "snapshot": build_snapshot(ctx, refresh),
+    })
+}
+
+/// 宿主限制一条消息的大小。发不出去时改发一句原因，否则页面一直等下去。
+pub fn post(view: &str, message: &Value) {
+    post_with(message, |text| host::post_view_message(view, text));
+}
+
+fn post_with(message: &Value, send: impl Fn(&str) -> Result<(), Error>) {
+    if send(&message.to_string()).is_ok() {
+        return;
+    }
+    let failed = json!({
+        "op": message["op"],
+        "id": message["id"],
+        "locale": message["locale"],
+        "ok": false,
+        "error": too_much().to_string(),
+    });
+    let _ = send(&failed.to_string());
+}
+
+fn too_much() -> Error {
+    Error::Invalid(tr!("内容太多，显示不下", "This is too much to show"))
+}
+
+/// 打开面板，转到 `target` 指的地方。面板还没打开过时，宿主把消息留到页面加载完再给。
+pub fn show(mut target: Value) -> Result<(), Error> {
+    target["op"] = "show".into();
+    host::reveal_view(VIEW)?;
+    host::post_view_message(VIEW, &target.to_string()).map_err(|_| too_much())
+}
+
+/// 剪贴板里的日志放到面板里还原，没还原成的和原因也在那里。
+pub fn show_clipboard_log() -> Result<(), Error> {
+    let raw = clipboard_text()?;
+    // 一条也认不出来时直接说原因，不打开面板。
+    sql_log::parse_entries_detailed(&raw)?;
+    show(json!({"tab": "sqllog", "raw": raw}))
+}
+
+fn clipboard_text() -> Result<String, Error> {
+    host::read_clipboard()?
+        .text
+        .ok_or_else(|| Error::Invalid(tr!("剪贴板没有文本", "The clipboard has no text")))
 }
 
 /// 要扫描项目、连数据库的请求可能超过普通调用的 5 秒，任务期间放宽到 60 秒；标题显示在进度里。
@@ -87,14 +133,9 @@ fn task_title(method: &str) -> Option<String> {
 }
 
 pub fn refresh_panel(ctx: &Invocation) -> Result<(), Error> {
-    let payload = json!({
-        "op": "init",
-        "locale": host::locale(),
-        "snapshot": build_snapshot(ctx, true),
-    });
+    let message = init_message(ctx, true);
     host::reveal_view(VIEW)?;
-    // 页面可能尚未 ready；此时 ready 消息会再取一次快照，不应让刷新命令失败。
-    let _ = host::post_view_message(VIEW, &payload.to_string());
+    post(VIEW, &message);
     Ok(())
 }
 
@@ -125,10 +166,7 @@ fn handle_rpc(method: &str, params: &Value, ctx: &Invocation) -> Result<Value, E
             params["ignoredTables"].as_str().unwrap_or(""),
         ),
         "readClipboardLog" => {
-            let content = host::read_clipboard()?;
-            let raw = content.text.ok_or_else(|| {
-                Error::Invalid(tr!("剪贴板没有文本", "The clipboard has no text"))
-            })?;
+            let raw = clipboard_text()?;
             let mut result = convert_log(&raw, params["ignoredTables"].as_str().unwrap_or(""))?;
             result["raw"] = Value::String(raw);
             Ok(result)
@@ -187,6 +225,10 @@ fn handle_rpc(method: &str, params: &Value, ctx: &Invocation) -> Result<Value, E
         "codegenTable" => codegen_table(params, ctx),
         "previewCode" => codegen_preview(params, ctx, false),
         "generateCode" => codegen_preview(params, ctx, true),
+        "statementText" => {
+            let (source, _, statement) = find_statement(params, ctx)?;
+            Ok(json!({"text": node_body(&source, &statement).trim()}))
+        }
         "renderDynamicSql" => render_dynamic_sql(params, ctx),
         "dynamicParams" => {
             let path = params["path"].as_str().unwrap_or("");
@@ -328,6 +370,14 @@ fn codegen_preview(params: &Value, ctx: &Invocation, write: bool) -> Result<Valu
 }
 
 pub(crate) fn render_dynamic_sql(params: &Value, ctx: &Invocation) -> Result<Value, Error> {
+    let (source, mapper, statement) = find_statement(params, ctx)?;
+    let values = params.get("params").cloned().unwrap_or_else(|| json!({}));
+    let sql = sql_preview::render_with_mapper(&source, &mapper, &statement, &values)?;
+    Ok(json!({"sql": sql, "kind": statement.tag}))
+}
+
+/// 请求里的 `path` 和 `id` 指的语句，连同它所在的文件。
+fn find_statement(params: &Value, ctx: &Invocation) -> Result<(String, MapperXml, XmlNode), Error> {
     let project = ctx
         .project()
         .ok_or_else(|| Error::Invalid(tr!("没有打开的项目", "No project is open")))?;
@@ -351,12 +401,10 @@ pub(crate) fn render_dynamic_sql(params: &Value, ctx: &Invocation) -> Result<Val
             "The mapper XML could not be parsed"
         ))
     })?;
-    let statement = mapper.statement(id).ok_or_else(|| {
+    let statement = mapper.statement(id).cloned().ok_or_else(|| {
         Error::Invalid(tr!("找不到语句 {id}", "The statement {id} was not found"))
     })?;
-    let values = params.get("params").cloned().unwrap_or_else(|| json!({}));
-    let sql = sql_preview::render_with_mapper(&source, &mapper, statement, &values)?;
-    Ok(json!({"sql": sql, "kind": statement.tag}))
+    Ok((source, mapper, statement))
 }
 
 /// 收集 Wrapper 候选源文件：优先当前 Java 编辑器，其次扫描项目内包含 Wrapper 的文件。
@@ -647,7 +695,6 @@ pub(crate) fn build_snapshot(ctx: &Invocation, refresh: bool) -> Value {
                             .attr("id")
                             .map(|attr| range_json(&mapper.xml_text, attr.value_start, attr.value_end))
                             .unwrap_or_else(|| range_json(&mapper.xml_text, statement.start, statement.start)),
-                        "rawBody": node_body(&mapper.xml_text, statement).trim(),
                         "resultType": statement.attr_value("resultType"),
                         "resultMap": statement.attr_value("resultMap"),
                     })
@@ -950,7 +997,7 @@ fn issue_json(
     })
 }
 
-fn node_body<'a>(source: &'a str, node: &XmlNode) -> &'a str {
+pub fn node_body<'a>(source: &'a str, node: &XmlNode) -> &'a str {
     let Some(open_end) = opening_tag_end(source, node.start) else {
         return "";
     };

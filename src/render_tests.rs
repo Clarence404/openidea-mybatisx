@@ -3,7 +3,6 @@ use std::collections::{HashMap, HashSet};
 
 use openidea_plugin::Range;
 use openidea_plugin::language_features::{Document, FormatOptions, LanguageFeatures};
-use openidea_plugin::mock::MockHost;
 use openidea_plugin::text::{offset, position};
 use serde_json::{Value, json};
 
@@ -1014,17 +1013,6 @@ fn quoted_tables_can_be_ignored() {
         "select 'from sys_log' from `t`",
         &ignored
     ));
-}
-
-#[test]
-fn one_broken_statement_does_not_stop_the_clipboard_command() {
-    let mock = MockHost::install();
-    mock.set_clipboard(Some("==>  Preparing: SELECT ?\n==>  Preparing: SELECT * FROM t WHERE id = ?\n==> Parameters: 1(Integer)\n"), None);
-    let message = crate::sql_log::convert_clipboard().unwrap();
-    assert!(
-        message.contains("SELECT * FROM t WHERE id = 1") && message.contains("1 条"),
-        "{message}"
-    );
 }
 
 // ---------- 格式化 ----------

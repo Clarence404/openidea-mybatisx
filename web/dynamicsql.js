@@ -1,12 +1,32 @@
 import { bridge } from "./bridge.js";
 import { text } from "./i18n.js";
-import { currentSourceId, errorMessage, escapeHtml, hasSource, redraw, resultHtml, sourceOptionsHtml, whileSame } from "./util.js";
+import { bodyHtml, keepBody } from "./statement.js";
+import {
+  MAX_ROWS,
+  currentSourceId,
+  errorMessage,
+  escapeHtml,
+  hasSource,
+  moreRowsHtml,
+  redraw,
+  resultHtml,
+  sourceOptionsHtml,
+  whileSame,
+} from "./util.js";
 
 const state = {
   selected: "",
+  // 从编辑器打开的语句。快照里不一定有：刚写的、没有对应接口的、项目太大没列出的。
+  opened: null,
+  // 刚从编辑器打开，要滚动到它的 SQL。
+  reveal: false,
   params: "{}",
   paramsFor: "",
+  // 正在读示例参数的 Promise。
+  paramsRead: null,
   sql: "",
+  // 这份 SQL 是没填参数的预览。
+  sketch: false,
   error: "",
   sourceId: "",
   result: null,
@@ -15,24 +35,46 @@ const state = {
   filter: "",
 };
 
+export function openStatement({ path, id, namespace, kind, body, sql, error }) {
+  const key = `${path}#${id}`;
+  keepBody({ path, id }, body);
+  Object.assign(state, {
+    opened: { key, path, id, namespace, kind },
+    selected: key,
+    reveal: true,
+    filter: "",
+    sql: sql || "",
+    sketch: Boolean(sql),
+    error: error ? errorMessage(error) : "",
+    result: null,
+  });
+}
+
 export function renderDynamicSql(root, appState) {
   const zh = appState.isZh;
   const allStatements = collectStatements(appState.snapshot);
   if (!allStatements.some((item) => item.key === state.selected)) {
     state.selected = allStatements[0]?.key || "";
     state.sql = "";
+    state.sketch = false;
     state.result = null;
   }
   const current = selectedStatement(allStatements);
   if (current && state.paramsFor !== state.selected) {
     state.paramsFor = state.selected;
     state.params = "{}";
-    void loadParams(root, appState, current);
+    state.paramsRead = loadParams(root, appState, current);
   }
   const statements = filterStatements(allStatements, state.filter);
   const sources = appState.snapshot.connectedSources || [];
   state.sourceId = currentSourceId(sources, state.sourceId);
   const busy = state.busy.has(state.selected);
+  const cannotRun =
+    current?.kind !== "select"
+      ? text(zh, "只能执行 SELECT", "SELECT only")
+      : hasSource(state.sourceId)
+        ? ""
+        : text(zh, "请选择数据源", "Choose a data source");
   redraw(
     root,
     `
@@ -61,7 +103,7 @@ export function renderDynamicSql(root, appState) {
           ${
             current
               ? `<div class="mb-empty">${escapeHtml(current.path)}</div>
-                 <pre class="mb-code mb-raw-body">${escapeHtml(current.rawBody || "")}</pre>`
+                 ${bodyHtml(current, zh, "mb-raw-body")}`
               : ""
           }
         </div>
@@ -74,7 +116,7 @@ export function renderDynamicSql(root, appState) {
             <button id="ds-render" class="mb-btn primary" ${!current || busy ? "disabled" : ""}>${text(zh, "渲染 SQL", "Render SQL")}</button>
             <button id="ds-copy" class="mb-btn" ${!state.sql ? "disabled" : ""}>${text(zh, "复制", "Copy")}</button>
             <button id="ds-output" class="mb-btn" ${!state.sql ? "disabled" : ""}>${text(zh, "输出到 Output", "Send to Output")}</button>
-            <button id="ds-run" class="mb-btn" ${!state.sql || !hasSource(state.sourceId) || busy || current?.kind !== "select" ? "disabled" : ""} title="${escapeHtml(text(zh, "只能执行 SELECT", "SELECT only"))}">${busy ? text(zh, "处理中...", "Working...") : text(zh, "执行", "Run")}</button>
+            <button id="ds-run" class="mb-btn" ${cannotRun || busy ? "disabled" : ""} title="${escapeHtml(cannotRun)}">${busy ? text(zh, "处理中...", "Working...") : text(zh, "执行", "Run")}</button>
           </div>
           <textarea id="ds-params" class="mb-textarea" spellcheck="false">
 ${escapeHtml(state.params)}</textarea>
@@ -84,6 +126,15 @@ ${escapeHtml(state.params)}</textarea>
             "Supports if / choose / where / set / trim / foreach / include / bind. Unsupported OGNL is rejected instead of guessed.",
           )}</div>
           ${state.error ? `<div class="mb-error-box">${escapeHtml(state.error)}</div>` : ""}
+          ${
+            state.sketch
+              ? `<div class="mb-notice">${text(
+                  zh,
+                  "这是所有条件都成立时的 SQL，还没有代入参数。填好参数后点渲染或执行。",
+                  "This is the SQL with every condition met and no parameters filled in. Fill them in, then render or run.",
+                )}</div>`
+              : ""
+          }
           ${state.sql ? `<pre class="mb-code mb-sql-result">${escapeHtml(state.sql)}</pre>` : ""}
           ${state.result ? resultHtml(state.result, zh) : ""}
         </div>
@@ -105,12 +156,19 @@ ${escapeHtml(state.params)}</textarea>
       if (!button) return;
       state.selected = button.dataset.statement;
       state.sql = "";
+      state.sketch = false;
       state.result = null;
       state.error = "";
       renderDynamicSql(root, appState);
     };
   }
-  bind(root, appState, allStatements);
+  bind(root, appState, current);
+  if (state.reveal) {
+    state.reveal = false;
+    for (const place of ["[data-statement].active", ".mb-sql-result", ".mb-error-box"]) {
+      root.querySelector(place)?.scrollIntoView({ block: "nearest" });
+    }
+  }
 }
 
 function collectStatements(snapshot) {
@@ -123,12 +181,11 @@ function collectStatements(snapshot) {
         namespace: mapper.namespace,
         id: statement.id,
         kind: statement.kind,
-        rawBody: statement.rawBody,
-        resultType: statement.resultType,
-        resultMap: statement.resultMap,
       });
     }
   }
+  const { opened } = state;
+  if (opened && !out.some((item) => item.key === opened.key)) out.push(opened);
   return out;
 }
 
@@ -151,14 +208,20 @@ function statementListHtml(statements, zh) {
   if (!statements.length) {
     return `<div class="mb-empty">${text(zh, "没有匹配的语句。", "No matching statements.")}</div>`;
   }
-  return statements
-    .map(
-      (item) => `<button class="mb-tree-row ${item.key === state.selected ? "active" : ""}" data-statement="${escapeHtml(item.key)}">
+  // 选中的排在很后面时放到最前，总能看到。
+  const at = statements.findIndex((item) => item.key === state.selected);
+  const rows = at < MAX_ROWS ? statements : [statements[at], ...statements];
+  return (
+    rows
+      .slice(0, MAX_ROWS)
+      .map(
+        (item) => `<button class="mb-tree-row ${item.key === state.selected ? "active" : ""}" data-statement="${escapeHtml(item.key)}">
         <span class="mb-kind">${escapeHtml(item.kind)}</span>
         <span class="mb-tree-label">${escapeHtml(item.id)}</span>
       </button>`,
-    )
-    .join("");
+      )
+      .join("") + moreRowsHtml(statements.length, zh)
+  );
 }
 
 // 语句用到的参数由后端按 Mapper 方法的类型给出，对象参数带上用到的字段。
@@ -175,7 +238,7 @@ async function loadParams(root, appState, statement) {
   }
 }
 
-function bind(root, appState, statements) {
+function bind(root, appState, current) {
   const params = root.querySelector("#ds-params");
   if (params) {
     params.oninput = () => {
@@ -193,7 +256,7 @@ function bind(root, appState, statements) {
   }
   const render = root.querySelector("#ds-render");
   if (render) {
-    render.onclick = () => evaluate(root, appState, statements);
+    render.onclick = () => evaluate(root, appState, current, false);
   }
   const copy = root.querySelector("#ds-copy");
   if (copy) {
@@ -223,62 +286,45 @@ function bind(root, appState, statements) {
   }
   const run = root.querySelector("#ds-run");
   if (run) {
-    run.onclick = () => execute(root, appState);
+    run.onclick = () => evaluate(root, appState, current, true);
   }
 }
 
-// 回复到了，用户可能已经在看别的语句：不能把这条的 SQL、结果或报错放到那条下面。
-async function answer(root, appState, read, ask, done) {
-  const { selected } = state;
-  const same = whileSame(read);
-  state.busy.add(selected);
-  state.error = "";
-  state.result = null;
+function readParams(zh) {
+  try {
+    const params = JSON.parse(state.params || "{}");
+    if (params && typeof params === "object" && !Array.isArray(params)) return params;
+  } catch {
+    // 和不是对象时一样提示。
+  }
+  throw new Error(text(zh, "参数必须是 JSON 对象", "Parameters must be a JSON object"));
+}
+
+// 执行前总是按现在的参数重新渲染：页面上的 SQL 可能是改参数之前的。
+async function evaluate(root, appState, current, run) {
+  if (!current || state.busy.has(current.key)) return;
+  // 回复到了，用户可能已经在看别的语句：不能把这条的 SQL、结果或报错放到那条下面。
+  let same = whileSame(() => state.selected);
+  state.busy.add(current.key);
+  Object.assign(state, { sql: "", sketch: false, error: "", result: null });
   renderDynamicSql(root, appState);
   try {
-    const response = await ask();
-    if (same()) done(response);
+    // 刚选中的语句，示例参数可能还没读到。
+    await state.paramsRead;
+    if (!same()) return;
+    const { path, id } = current;
+    const { sql } = await bridge.rpc("renderDynamicSql", { path, id, params: readParams(appState.isZh) });
+    if (!same()) return;
+    state.sql = sql || "";
+    if (!run) return;
+    renderDynamicSql(root, appState);
+    same = whileSame(() => [state.selected, state.sourceId, state.sql]);
+    const result = await bridge.rpc("executeSql", { sourceId: state.sourceId, sql: state.sql, maxRows: 100 });
+    if (same()) state.result = result;
   } catch (error) {
     if (same()) state.error = errorMessage(error);
   } finally {
-    state.busy.delete(selected);
+    state.busy.delete(current.key);
     renderDynamicSql(root, appState);
   }
-}
-
-function execute(root, appState) {
-  if (!hasSource(state.sourceId) || state.busy.has(state.selected)) return;
-  return answer(
-    root,
-    appState,
-    () => [state.selected, state.sourceId, state.sql],
-    () => bridge.rpc("executeSql", { sourceId: state.sourceId, sql: state.sql, maxRows: 100 }),
-    (result) => {
-      state.result = result;
-    },
-  );
-}
-
-async function evaluate(root, appState, statements) {
-  const current = selectedStatement(statements);
-  if (!current || state.busy.has(state.selected)) return;
-  let params;
-  try {
-    params = JSON.parse(state.params || "{}");
-    if (!params || Array.isArray(params) || typeof params !== "object") throw new Error("params");
-  } catch {
-    state.error = text(appState.isZh, "参数必须是 JSON 对象", "Parameters must be a JSON object");
-    renderDynamicSql(root, appState);
-    return;
-  }
-  state.sql = "";
-  return answer(
-    root,
-    appState,
-    () => [state.selected, state.params],
-    () => bridge.rpc("renderDynamicSql", { path: current.path, id: current.id, params }),
-    (response) => {
-      state.sql = response.sql || "";
-    },
-  );
 }

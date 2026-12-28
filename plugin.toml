@@ -114,6 +114,13 @@ category = "MyBatisX"
 icon = "run"
 hidden = true
 
+# 通知里的「打开权限设置」按钮用。
+[[contributes.commands]]
+id = "open-permissions"
+title = "MyBatisX: Open Permissions"
+category = "MyBatisX"
+hidden = true
+
 [[contributes.menus]]
 menu = "editor.context"
 command = "preview-statement"

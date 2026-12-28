@@ -25,7 +25,8 @@ mod xml;
 
 use openidea_plugin::views::Views;
 use openidea_plugin::{
-    Error, Invocation, NotificationLevel, Plugin, Project, TextEdit, host, register_plugin,
+    Error, Invocation, NotificationAction, NotificationLevel, Plugin, Project, TextEdit, host,
+    register_plugin,
 };
 use serde_json::{Value, json};
 
@@ -61,38 +62,74 @@ impl Plugin for MybatisX {
         ctx: &Invocation,
         arg: Option<&str>,
     ) -> Result<Option<String>, Error> {
+        let done = self.command(id, ctx, arg);
+        // 宿主不显示命令返回的文字，也不显示 `Denied`，要自己通知。
+        match &done {
+            Ok(Some(text)) => host::notify(NotificationLevel::Info, "MyBatisX", text),
+            Err(Error::Denied(reason)) => explain_refusal(reason),
+            _ => {}
+        }
+        done.map(|_| None)
+    }
+}
+
+/// 可选权限在安装时默认都没勾上：说清楚缺哪一项、用来做什么，点一下就能去允许。
+fn explain_refusal(reason: &str) {
+    let action = match reason {
+        "project.write" => tr!("写入文件", "Writing files"),
+        "database.schema" => tr!("读取数据源和表结构", "Reading data sources and tables"),
+        "clipboard" => tr!("复制到剪贴板", "Copying to the clipboard"),
+        "clipboard.read" => tr!("读取剪贴板", "Reading the clipboard"),
+        // 用户刚在 OpenIDEA 的询问里拒绝。
+        _ if reason.starts_with("clipboard.read (") => return,
+        // 不是权限名，是一句话，比如哪个文件只读。
+        _ if reason.contains(' ') => {
+            return host::notify(NotificationLevel::Warning, "MyBatisX", reason);
+        }
+        _ => tr!("这个命令", "This command"),
+    };
+    let text = tr!(
+        "{action}需要 {reason} 权限，还没有允许",
+        "{action} needs the {reason} permission, which is not allowed yet"
+    );
+    let allow =
+        NotificationAction::new(tr!("打开权限设置", "Open Permissions"), "open-permissions");
+    let _ = host::notify_with_actions(NotificationLevel::Warning, "MyBatisX", &text, &[allow]);
+}
+
+impl MybatisX {
+    /// 执行命令。返回的文字会通知用户；结果在编辑器、面板或弹窗里看得到的不返回文字。
+    fn command(
+        &mut self,
+        id: &str,
+        ctx: &Invocation,
+        arg: Option<&str>,
+    ) -> Result<Option<String>, Error> {
         match id {
-            "refresh" => {
-                view::refresh_panel(ctx)?;
-                Ok(Some(tr!("已刷新 MyBatisX", "MyBatisX refreshed")))
-            }
-            "open-counterpart" => counterpart(ctx).map(Some),
-            "generate-mapper-xml" => generate_xml(ctx).map(Some),
-            "generate-statement" => codegen::generate_statement_command(ctx).map(Some),
+            "refresh" => view::refresh_panel(ctx).map(|()| None),
+            "open-counterpart" => counterpart(ctx).map(|_| None),
+            "generate-mapper-xml" => generate_xml(ctx).map(|_| None),
+            "generate-statement" => codegen::generate_statement_command(ctx).map(|_| None),
             "generate-param" => codegen::generate_param_command(ctx).map(Some),
-            "generate-code" => generate_code(ctx, arg).map(Some),
+            "generate-code" => generate_code(ctx, arg).map(|_| None),
             "format-sql" => format_current(ctx).map(Some),
-            "open-source" => open_source(ctx, arg).map(Some),
-            "convert-clipboard-log" => sql_log::convert_clipboard().map(Some),
-            "preview-statement" => sql_preview::preview_at_caret(ctx, arg).map(Some),
-            "wrap-cdata" => wrap_cdata(ctx).map(Some),
+            "open-source" => open_source(ctx, arg).map(|_| None),
+            "convert-clipboard-log" => view::show_clipboard_log().map(|()| None),
+            "preview-statement" => sql_preview::preview_at_caret(ctx).map(|()| None),
+            "wrap-cdata" => wrap_cdata(ctx).map(|_| None),
             "to-lower-camel" => convert_selection_case(ctx, false).map(Some),
             "to-upper-camel" => convert_selection_case(ctx, true).map(Some),
+            "open-permissions" => host::open_permissions().map(|()| None),
             "run-sql-statement" => {
                 // 要读项目里的各个数据源配置；大项目或磁盘慢时会超过普通命令的 5 秒。
                 let task = host::begin_task(&tr!("准备运行 SQL", "Preparing to run SQL"), false);
                 let pending = sql_run::start_at_caret(ctx, arg)?;
                 drop(task);
-                let has_parameters = pending.has_parameters();
                 let payload = sql_run::dialog_payload(&pending);
                 self.pending_sql = Some(pending);
                 host::reveal_view("sql-params")?;
                 let _ = host::post_view_message("sql-params", &payload.to_string());
-                Ok(Some(if has_parameters {
-                    tr!("等待填写 SQL 参数", "Waiting for the SQL parameters")
-                } else {
-                    tr!("等待选择 SQL 连接配置", "Waiting for the connection to use")
-                }))
+                Ok(None)
             }
             _ => Err(Error::NotFound(id.into())),
         }
@@ -207,7 +244,7 @@ impl MybatisX {
         match message["op"].as_str().unwrap_or("") {
             "ready" => {
                 if let Some(result) = self.last_sql_result.as_ref() {
-                    let _ = host::post_view_message("sql-results", &result.to_string());
+                    view::post("sql-results", result);
                 }
             }
             "copy-sql" => {
@@ -229,7 +266,7 @@ impl MybatisX {
     fn show_sql_result(&mut self, execution: &sql_run::SqlExecution) -> Result<(), Error> {
         self.last_sql_result = Some(execution.payload.clone());
         host::reveal_view("sql-results")?;
-        let _ = host::post_view_message("sql-results", &execution.payload.to_string());
+        view::post("sql-results", &execution.payload);
         Ok(())
     }
 }
@@ -279,7 +316,13 @@ impl openidea_plugin::providers::Providers for MybatisX {
         action: openidea_plugin::providers::CodeAction,
     ) -> Result<openidea_plugin::providers::CodeAction, Error> {
         let mut provider = features::FeatureProvider;
-        provider.resolve_code_action(doc, action)
+        let resolved = provider.resolve_code_action(doc, action.clone());
+        if let Err(Error::Denied(reason)) = &resolved {
+            explain_refusal(reason);
+            // 返回错误的话，宿主还会在光标旁再显示一遍英文原文。
+            return Ok(action);
+        }
+        resolved
     }
 
     fn completion_list(
@@ -672,7 +715,8 @@ fn choose_table(project: &Project, source_id: &str, schema: &str) -> Result<Stri
 }
 
 fn choose_source(project: &Project) -> Result<(String, String), Error> {
-    let sources = crate::project::connected_data_sources(project);
+    // 没有权限时要说缺权限，不能说没连接数据源。
+    let sources = project.connected_data_sources()?;
     if sources.is_empty() {
         return Err(Error::Invalid(tr!(
             "没有已连接的数据源，请先在 Database 工具窗口连接",

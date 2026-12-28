@@ -94,7 +94,10 @@ impl Providers for FeatureProvider {
             })?;
             let edits =
                 crate::smartjpa::edits(&project, &doc.path, &doc.text, name).inspect_err(|e| {
-                    host::notify(NotificationLevel::Warning, "MyBatisX", &e.to_string());
+                    // 被拒绝时由调用方统一说明。
+                    if !matches!(e, Error::Denied(_)) {
+                        host::notify(NotificationLevel::Warning, "MyBatisX", &e.to_string());
+                    }
                 })?;
             return Ok(CodeAction { edits, ..action });
         }

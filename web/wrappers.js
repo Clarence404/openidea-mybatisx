@@ -1,6 +1,17 @@
 import { bridge } from "./bridge.js";
 import { text } from "./i18n.js";
-import { currentSourceId, errorMessage, escapeHtml, hasSource, redraw, resultHtml, sourceOptionsHtml, whileSame } from "./util.js";
+import {
+  MAX_ROWS,
+  currentSourceId,
+  errorMessage,
+  escapeHtml,
+  hasSource,
+  moreRowsHtml,
+  redraw,
+  resultHtml,
+  sourceOptionsHtml,
+  whileSame,
+} from "./util.js";
 
 const state = {
   // 每次刷新加一：刷新之前开始的分析，回复不能算数。
@@ -24,10 +35,11 @@ export function resetWrappers() {
   state.loaded = false;
 }
 
-function chainListHtml() {
+function chainListHtml(zh) {
   const query = state.filter.trim().toLowerCase();
-  return state.chains
-    .filter((chain) => `${chain.path} ${chain.entity} ${chain.variable}`.toLowerCase().includes(query))
+  const found = state.chains.filter((chain) => `${chain.path} ${chain.entity} ${chain.variable}`.toLowerCase().includes(query));
+  const rows = found
+    .slice(0, MAX_ROWS)
     .map(
       (chain) => `<button class="mb-tree-row ${chain.id === state.selected ? "active" : ""}" data-chain="${escapeHtml(chain.id)}">
         <span class="mb-kind">${escapeHtml(chain.kind)}</span>
@@ -35,6 +47,7 @@ function chainListHtml() {
       </button>`,
     )
     .join("");
+  return rows + moreRowsHtml(found.length, zh);
 }
 
 function currentChain() {
@@ -74,7 +87,7 @@ export function renderWrappers(root, appState) {
             state.chains.length
               ? `<input id="wr-filter" class="mb-input" value="${escapeHtml(state.filter)}"
                    placeholder="${escapeHtml(text(zh, "过滤文件名、实体...", "Filter files, entities..."))}" />
-                 <div id="wr-list" class="mb-statement-list">${chainListHtml()}</div>`
+                 <div id="wr-list" class="mb-statement-list">${chainListHtml(zh)}</div>`
               : state.loading
                 ? ""
                 : `<div class="mb-empty">${text(zh, "没有发现 MyBatis-Plus Wrapper 链。打开含 Wrapper 的 Java 文件后点击“重新分析”。", "No MyBatis-Plus wrapper chains found. Open a Java file using wrappers and re-analyze.")}</div>`
@@ -142,7 +155,7 @@ export function renderWrappers(root, appState) {
   if (filter) {
     filter.oninput = () => {
       state.filter = filter.value;
-      list.innerHTML = chainListHtml();
+      list.innerHTML = chainListHtml(zh);
     };
   }
   root.querySelectorAll("[data-toggle]").forEach((checkbox) => {

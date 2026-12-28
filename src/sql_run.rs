@@ -66,17 +66,13 @@ pub struct PendingSqlRun {
     params: Vec<SqlParamSpec>,
 }
 
+#[cfg(test)]
 impl PendingSqlRun {
-    #[cfg(test)]
     fn types(&self) -> Vec<(&str, &str)> {
         self.params
             .iter()
             .map(|p| (p.name.as_str(), p.default_type.as_str()))
             .collect()
-    }
-
-    pub fn has_parameters(&self) -> bool {
-        !self.params.is_empty()
     }
 }
 

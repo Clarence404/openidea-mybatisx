@@ -1,7 +1,7 @@
 //! 将 MyBatis 系列 JDBC 日志还原为可阅读的 SQL；不执行查询。
 use std::collections::{BTreeMap, HashMap};
 
-use openidea_plugin::{Error, host};
+use openidea_plugin::Error;
 
 #[derive(Clone, Debug)]
 pub struct ParsedStatement {
@@ -17,60 +17,6 @@ pub struct ParsedStatement {
 pub struct ParseOutcome {
     pub entries: Vec<ParsedStatement>,
     pub errors: Vec<String>,
-}
-
-pub fn convert_clipboard() -> Result<String, Error> {
-    let content = host::read_clipboard()
-        .map_err(|_| {
-            Error::Invalid(
-                tr!("未授权读取剪贴板：请在 设置 → 插件 → MyBatisX → 权限 中允许 clipboard.read", "Reading the clipboard is not allowed. Allow clipboard.read in Settings > Plugins > MyBatisX > Permissions"),
-            )
-        })?
-        .text
-        .ok_or_else(|| Error::Invalid(tr!("剪贴板没有文本", "The clipboard has no text")))?;
-    let (sql, errors) = convert(&content)?;
-    // 复制的只有还原成功的 SQL；没还原的在提示里说清楚。
-    let failed = if errors.is_empty() {
-        String::new()
-    } else {
-        tr!(
-            "有 {} 条没有还原：\n{}\n\n",
-            "{} statements were not restored:\n{}\n\n",
-            errors.len(),
-            errors.join("\n")
-        )
-    };
-    // 还原结果本身有价值，剪贴板写权限缺失时用对话框展示，避免整条命令失败。
-    if host::copy_to_clipboard(&sql).is_ok() {
-        return Ok(failed + &sql);
-    }
-    host::input_multiline(
-        &tr!(
-            "MyBatisX SQL 日志还原（未授权写入剪贴板，可手动复制）",
-            "MyBatisX SQL log (the clipboard is not allowed, copy it by hand)"
-        ),
-        Some(&sql),
-    )?;
-    Ok(failed
-        + &tr!(
-            "已还原 SQL；剪贴板未授权，未自动复制",
-            "SQL restored. It was not copied because the clipboard is not allowed"
-        ))
-}
-
-/// 还原成功的 SQL 和失败的说明；一条都没成功时才算失败。
-pub fn convert(log: &str) -> Result<(String, Vec<String>), Error> {
-    let outcome = parse_entries_detailed(log)?;
-    if outcome.entries.is_empty() {
-        return Err(Error::Invalid(outcome.errors.join("\n")));
-    }
-    let sql = outcome
-        .entries
-        .into_iter()
-        .map(|entry| entry.executable_sql)
-        .collect::<Vec<_>>()
-        .join(";\n");
-    Ok((sql, outcome.errors))
 }
 
 /// 简单调用入口：遇到错误条目时直接失败并返回首条错误。

@@ -1,8 +1,6 @@
 import { text } from "./i18n.js";
-import { escapeHtml } from "./util.js";
+import { MAX_ROWS, escapeHtml, moreRowsHtml } from "./util.js";
 
-// 上千张表时只画前面这些，继续输入就能缩小范围。
-const MAX_SHOWN = 200;
 // 输入到一半的内容，按输入框 id 记：等到别的回复时页面会重画，重画后接着输。
 const typing = new Map();
 
@@ -35,7 +33,7 @@ export function bindCombo(input, items, value, zh, onPick) {
   let active = 0;
   const draw = (query) => {
     const found = filterItems(items, query);
-    shown = found.slice(0, MAX_SHOWN);
+    shown = found.slice(0, MAX_ROWS);
     active = Math.max(0, query ? 0 : shown.findIndex((item) => item.value === value));
     list.innerHTML =
       shown
@@ -44,14 +42,7 @@ export function bindCombo(input, items, value, zh, onPick) {
             <span>${escapeHtml(item.value)}</span>${item.detail ? `<small>${escapeHtml(item.detail)}</small>` : ""}
           </div>`,
         )
-        .join("") || `<div class="mb-empty">${text(zh, "没有匹配的。", "No match.")}</div>`;
-    if (found.length > shown.length) {
-      list.innerHTML += `<div class="mb-empty">${text(
-        zh,
-        `还有 ${found.length - shown.length} 个，继续输入缩小范围。`,
-        `${found.length - shown.length} more. Keep typing to narrow down.`,
-      )}</div>`;
-    }
+        .join("") + moreRowsHtml(found.length, zh) || `<div class="mb-empty">${text(zh, "没有匹配的。", "No match.")}</div>`;
     list.hidden = false;
     input.setAttribute("aria-expanded", "true");
     move(active);

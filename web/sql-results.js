@@ -33,6 +33,10 @@ function showToast(message, ms = 1600) {
 
 function render(payload) {
   const zh = setLocale(payload.locale);
+  if (payload.error) {
+    app.innerHTML = `<div class="empty">${escapeHtml(errorMessage(payload.error))}</div>`;
+    return;
+  }
   const columns = payload.columns || [];
   const rows = payload.rows || [];
   const affected = payload.affected == null ? "" : text(zh, `影响 ${payload.affected} 行`, `${payload.affected} rows affected`);

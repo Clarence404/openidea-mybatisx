@@ -220,3 +220,74 @@ fn a_missing_permission_is_not_reported_as_no_data_source() {
     let granted = options(&["project.read", "storage", "database.schema"]).unwrap();
     assert_eq!(granted["sources"][0]["connected"], true);
 }
+
+/// 宿主一条消息最多 8 MB：语句的内容放在快照里，几百个 Mapper 就发不出去了。
+#[test]
+fn the_snapshot_of_a_big_project_fits_into_one_message() {
+    let body = "select id, order_no, user_id, status, remark from t_order where id = #{id}\n";
+    let body = body.repeat(16);
+    let list = |line: &dyn Fn(usize) -> String| (0..15).map(line).collect::<String>();
+    let methods = list(&|m| format!("List<Row> find{m}(Long id);\n"));
+    let statements = list(&|m| format!("<select id=\"find{m}\">{body}</select>\n"));
+    let files: Vec<_> = (0..MAX_MAPPERS)
+        .flat_map(|i| {
+            [
+                (
+                    format!("src/a/T{i:03}Mapper.java"),
+                    format!("package a;\npublic interface T{i:03}Mapper {{\n{methods}}}"),
+                ),
+                (
+                    format!("res/T{i:03}Mapper.xml"),
+                    format!("<mapper namespace=\"a.T{i:03}Mapper\">\n{statements}</mapper>"),
+                ),
+            ]
+        })
+        .collect();
+    let borrowed: Vec<_> = files
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    let mock = project("/big", &borrowed);
+    let ctx = mock.invocation();
+    let snapshot = build_snapshot(&ctx, true);
+    assert_eq!(
+        snapshot["xmlMappers"].as_array().unwrap().len(),
+        MAX_MAPPERS
+    );
+    let size = snapshot.to_string().len();
+    assert!(size < 8 << 20, "{size}");
+    // 看哪条，读哪条。
+    let ask = json!({"path": "/big/res/T007Mapper.xml", "id": "find3"});
+    let reply = handle_rpc("statementText", &ask, &ctx).unwrap();
+    assert_eq!(reply["text"], body.trim());
+}
+
+/// 发不出去时页面要知道原因，不能一直等。
+#[test]
+fn a_message_the_host_refuses_is_replaced_by_the_reason() {
+    let sent = RefCell::new(Vec::new());
+    let send = |text: &str| {
+        if text.len() > 1_000 {
+            return Err(Error::Invalid("messages are limited".into()));
+        }
+        let message: Value = serde_json::from_str(text).unwrap();
+        sent.borrow_mut().push(message);
+        Ok(())
+    };
+    let big = "x".repeat(2_000);
+    for message in [
+        json!({"op": "init", "snapshot": big}),
+        json!({"op": "rpc-result", "id": 7, "ok": true, "data": big}),
+        json!({"op": "rpc-result", "id": 8, "ok": true, "data": 1}),
+    ] {
+        post_with(&message, send);
+    }
+    let sent = sent.into_inner();
+    let refused = |at: usize| {
+        let error = sent[at]["error"].as_str().unwrap();
+        sent[at]["ok"] == false && error.contains("显示不下")
+    };
+    assert!(sent[0]["op"] == "init" && refused(0), "{sent:?}");
+    assert!(sent[1]["id"] == 7 && refused(1), "{sent:?}");
+    assert!(sent[2]["ok"] == true && sent[2]["data"] == 1, "{sent:?}");
+}
