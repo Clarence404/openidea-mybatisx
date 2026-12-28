@@ -422,23 +422,31 @@ fn counterpart(ctx: &Invocation) -> Result<String, Error> {
                 "This file is not a mapper interface"
             )));
         }
-        let (path, _) = project::find_xml(&project, &java);
-        let path = path.ok_or_else(|| {
-            Error::Invalid(tr!(
-                "没有找到对应的 Mapper XML",
-                "No matching mapper XML was found"
-            ))
-        })?;
-        let xml_text = project.read_file(&path)?;
-        let position = editor
+        let method = editor
             .selections()?
             .first()
-            .and_then(|selection| text::byte_at(&doc.text, selection.start));
-        let target = position.and_then(|byte| statement_id_at(&java, &xml_text, byte));
-        let line = target.map_or(0, |byte| text::range(&xml_text, byte, byte).start.line);
-        let column = target.map_or(0, |byte| text::range(&xml_text, byte, byte).start.character);
-        host::open_location(&path, line, column)?;
-        Ok(path)
+            .and_then(|selection| text::byte_at(&doc.text, selection.start))
+            .and_then(|byte| method_name_at(&java, byte));
+        // 语句可能在同一个 namespace 的另一个文件里。
+        let files = project::find_xmls(&project, &java.fqn);
+        let statement = method.and_then(|name| {
+            let (file, node) = files.with_id(xml::RefKind::Statement, name).next()?;
+            Some((
+                file,
+                node.attr("id").map_or(node.start, |id| id.value_start),
+            ))
+        });
+        let (file, byte) = statement
+            .or_else(|| files.files.first().map(|file| (file, 0)))
+            .ok_or_else(|| {
+                Error::Invalid(tr!(
+                    "没有找到对应的 Mapper XML",
+                    "No matching mapper XML was found"
+                ))
+            })?;
+        let at = text::range(&file.text, byte, byte).start;
+        host::open_location(&file.path, at.line, at.character)?;
+        Ok(file.path.clone())
     }
 }
 
@@ -455,15 +463,11 @@ fn method_for_xml_position<'a>(
     java.methods.iter().find(|method| method.name == id)
 }
 
-fn statement_id_at(java: &java::JavaType, xml_text: &str, byte: usize) -> Option<usize> {
-    let method = java
-        .methods
+fn method_name_at(java: &java::JavaType, byte: usize) -> Option<&str> {
+    java.methods
         .iter()
-        .find(|method| byte >= method.name_start && byte < method.name_end)?;
-    xml::parse_mapper(xml_text)?
-        .statement(&method.name)?
-        .attr("id")
-        .map(|id| id.value_start)
+        .find(|method| byte >= method.name_start && byte < method.name_end)
+        .map(|method| method.name.as_str())
 }
 
 fn generate_xml(ctx: &Invocation) -> Result<String, Error> {
@@ -755,18 +759,13 @@ mod counterpart_tests {
     }
 
     #[test]
-    fn mapper_method_targets_matching_xml_id() {
+    fn the_caret_picks_the_mapper_method() {
         let source =
             "package com.example;\n@Mapper public interface AreaMapper { void selectProvince(); }";
-        let xml = "<mapper namespace=\"com.example.AreaMapper\">\n<select id=\"selectProvince\">SELECT 1</select>\n</mapper>";
         let java = java::parse_java(source).unwrap();
         let byte = source.find("selectProvince").unwrap() + 2;
-        let target = statement_id_at(&java, xml, byte).unwrap();
-        assert_eq!(
-            &xml[target..target + "selectProvince".len()],
-            "selectProvince"
-        );
-        assert!(statement_id_at(&java, xml, 0).is_none());
+        assert_eq!(method_name_at(&java, byte), Some("selectProvince"));
+        assert_eq!(method_name_at(&java, 0), None);
     }
 
     #[test]

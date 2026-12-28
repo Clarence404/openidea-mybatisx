@@ -107,7 +107,9 @@ impl Providers for FeatureProvider {
             };
             let sql = host::project_of(&doc.path)
                 .and_then(|project| crate::smartjpa::mapping_for(&project, &java, None))
-                .and_then(|mapping| crate::smartjpa::annotation_sql(&method.name, &mapping));
+                .and_then(|mapping| {
+                    crate::smartjpa::annotation_sql_for(&doc.text, method, &mapping)
+                });
             let Some(sql) = sql else {
                 host::notify(
                     NotificationLevel::Warning,
@@ -512,16 +514,8 @@ fn placeholder_at(text: &str, byte: usize) -> Option<usize> {
 }
 
 /// 语句里可以引用的名字与类型：参数（及其属性）、foreach 与 bind 的局部变量。
+/// `mapper` 是声明 `method` 的接口：参数类型同名时按它的 import 区分。
 pub(crate) fn statement_names(
-    project: &openidea_plugin::Project,
-    method: &Method,
-    body: &str,
-) -> Vec<(String, String)> {
-    statement_names_from(project, None, method, body)
-}
-
-/// 同上，`mapper` 是声明 `method` 的接口：参数类型同名时按它的 import 区分。
-pub(crate) fn statement_names_from(
     project: &openidea_plugin::Project,
     mapper: Option<&JavaType>,
     method: &Method,
@@ -612,12 +606,7 @@ fn xml_completion(doc: &Document, byte: usize) -> Vec<CompletionItem> {
         let methods = MapperMethods::of(&project, JavaFile::of_namespace(&project, namespace)?);
         let (file, method) = methods.find(id)?;
         let body = &text[start..byte];
-        Some(statement_names_from(
-            &project,
-            Some(&file.java),
-            method,
-            body,
-        ))
+        Some(statement_names(&project, Some(&file.java), method, body))
     };
     let names = || names().unwrap_or_default();
     if let Some(open) = placeholder_at(text, byte) {
@@ -1019,7 +1008,7 @@ pub fn xml_diagnostics(doc: &Document) -> Vec<Diagnostic> {
             continue;
         }
         // 要读参数类型的源文件，有这种比较时才读。
-        let names = statement_names_from(&project, Some(&file.java), method, body);
+        let names = statement_names(&project, Some(&file.java), method, body);
         for (name, start, end) in comparisons {
             if !names.iter().any(|(n, ty)| *n == name && is_numeric(ty)) {
                 continue;

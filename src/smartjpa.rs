@@ -315,13 +315,13 @@ pub struct Generated {
     pub xml: String,
 }
 
-/// `@Select("…")` 里用的写法：一行，有动态标签时包在 `<script>` 里。
+/// 方法还没有参数时的写法，只用来测试。
+#[cfg(test)]
 pub fn annotation_sql(name: &str, mapping: &Mapping) -> Option<String> {
     one_line(draft(name, &inline(mapping), &mut Params::default())?)
 }
 
-/// 同上，占位符用方法实际声明的参数名；参数和方法名对不上时返回 `None`。
-#[allow(dead_code)]
+/// `@Select("…")` 里用的写法：一行，有动态标签时包在 `<script>` 里。占位符用方法实际声明的参数名；参数和方法名对不上时返回 `None`。
 pub fn annotation_sql_for(text: &str, method: &Method, mapping: &Mapping) -> Option<String> {
     let mapping = inline(mapping);
     let mut asked = Params::default();

@@ -206,13 +206,14 @@ fn apply_java_types(
         .and_then(|(_, text)| crate::java::parse_java(&text))
         .and_then(|java| {
             let id = statement.attr_value("id")?;
-            java.methods.into_iter().find(|m| m.name == id)
+            let method = java.methods.iter().find(|m| m.name == id)?.clone();
+            Some((java, method))
         });
-    let Some(method) = method else {
+    let Some((java, method)) = method else {
         return;
     };
     let body = &source[statement.start..statement.end];
-    let names = crate::features::statement_names(project, &method, body);
+    let names = crate::features::statement_names(project, Some(&java), &method, body);
     for spec in params {
         let known = names.iter().find(|(name, _)| *name == spec.name);
         let ty = match (known, method.params.as_slice()) {

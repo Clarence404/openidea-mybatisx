@@ -138,8 +138,11 @@ pub struct Param {
 }
 
 impl Param {
+    /// 按短名找注解，写成全限定名的也算。
     pub fn annotation(&self, name: &str) -> Option<&Annotation> {
-        self.annotations.iter().find(|a| a.name == name)
+        self.annotations
+            .iter()
+            .find(|a| a.name.rsplit('.').next() == Some(name))
     }
 
     /// `#{}` 里用的名字：`@Param` 的值优先于参数名。
@@ -176,7 +179,7 @@ impl Param {
     }
 
     pub fn has_annotation(&self, name: &str) -> bool {
-        self.annotations.iter().any(|a| a.name == name)
+        self.annotation(name).is_some()
     }
 }
 
