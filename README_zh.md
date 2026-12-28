@@ -56,7 +56,7 @@ Wrapper 还原。入口在左侧的小鸟面板和编辑器右键菜单。
 | 权限 | 用途 |
 | --- | --- |
 | `project.write` | 写 Mapper XML 和生成的代码。已有文件不覆盖，已有实体只补缺少的字段。 |
-| `database.sources` | 点「连接」或「运行 SQL」时，按 `application-dev.yml` 这类配置文件添加数据源。不读取生产配置（`prod`、`production`、`prd`、`release`、`uat`），密码存入 IDE 的安全存储。 |
+| `database.sources` | 点「连接」或「运行 SQL」时，按 `application-dev.yml` 这类配置文件添加数据源。不读取生产配置（`prod`、`production`、`prd`、`release`、`uat`），密码存入 IDE 的安全存储，只用于保存时的那台服务器：地址、用户名或连接参数变了就是新的数据源，不带旧密码。 |
 | `database.schema` | 代码生成时读取 Schema、表和字段。 |
 | `database.query` | 点「执行」时运行语句。只接受单条只读的 `SELECT` / `WITH`，写语句会被拒绝。 |
 | `run.output`、`clipboard`、`clipboard.read` | 显示和复制 SQL；只在你要求时读取剪贴板里的日志。 |

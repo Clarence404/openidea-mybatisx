@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.10
+
+- Security: a saved database password stays with the server it was saved for. When the address, port,
+  database, user or any other connection setting in a configuration file changed and the file no longer had
+  a password, the password saved for the old server was sent to the new one. A changed target is now a new
+  data source, and the old one is removed together with its password. A password you typed in the IDE is
+  asked for again after such a change, and once after this update.
+
 ## 0.3.9
 
 - First release on the marketplace, as MyBatisX for OpenIDEA.
