@@ -1,4 +1,5 @@
 //! MyBatis 动态 SQL 预览：在本地求值常见标签，不连接数据库。
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use openidea_plugin::{Error, Invocation, host};
@@ -75,8 +76,9 @@ pub fn sketch(source: &str, mapper: &MapperXml, statement: &XmlNode) -> Result<S
         params: &Value::Null,
         dialect: SqlDialect::Standard,
         sketch: true,
+        binds: RefCell::default(),
     };
-    let sql = ctx.render(statement, &BTreeMap::new(), 0)?;
+    let sql = ctx.render(statement, &Scope::default(), 0)?;
     // 去掉标签后会留下空行。
     let lines: Vec<_> = sql.lines().filter(|l| !l.trim().is_empty()).collect();
     Ok(lines.join("\n").trim().to_owned())
@@ -111,8 +113,9 @@ pub fn render_with_mapper_for_dialect(
         params,
         dialect,
         sketch: false,
+        binds: RefCell::default(),
     };
-    let sql = ctx.render(statement, &BTreeMap::new(), 0)?;
+    let sql = ctx.render(statement, &Scope::default(), 0)?;
     let sql = sql.trim();
     if sql.is_empty() {
         return Err(Error::Invalid(tr!(
@@ -154,15 +157,21 @@ struct RenderContext<'a> {
     params: &'a Value,
     dialect: SqlDialect,
     sketch: bool,
+    /// `<bind>` 的变量对后面的整条语句有效；算不出来时留着原因，用到了才报错。
+    binds: RefCell<BTreeMap<String, Result<Value, String>>>,
+}
+
+/// 当前位置看得见的名字。
+#[derive(Clone, Default)]
+struct Scope {
+    /// `<foreach>` 的 item 和 index。
+    vars: BTreeMap<String, Value>,
+    /// `<include>` 的 `<property>`：MyBatis 解析 XML 时就替换掉 `${名字}`，和 `#{名字}` 无关。
+    props: BTreeMap<String, String>,
 }
 
 impl RenderContext<'_> {
-    fn render(
-        &self,
-        node: &XmlNode,
-        locals: &BTreeMap<String, Value>,
-        depth: usize,
-    ) -> Result<String, Error> {
+    fn render(&self, node: &XmlNode, scope: &Scope, depth: usize) -> Result<String, Error> {
         if depth > 16 {
             return Err(Error::Invalid(tr!(
                 "include 嵌套超过 16 层",
@@ -171,11 +180,11 @@ impl RenderContext<'_> {
         }
         match node.tag.as_str() {
             "select" | "insert" | "update" | "delete" | "sql" => {
-                self.render_children(node, locals, depth)
+                self.render_children(node, scope, depth)
             }
             "if" => {
-                if self.test(node.attr_value("test").unwrap_or(""), locals)? {
-                    self.render_children(node, locals, depth)
+                if self.test(&self.attr(node, "test", scope), scope)? {
+                    self.render_children(node, scope, depth)
                 } else {
                     Ok(String::new())
                 }
@@ -184,32 +193,45 @@ impl RenderContext<'_> {
                 for child in &node.children {
                     match child.tag.as_str() {
                         "when" => {
-                            if self.test(child.attr_value("test").unwrap_or(""), locals)? {
-                                return self.render_children(child, locals, depth);
+                            if self.test(&self.attr(child, "test", scope), scope)? {
+                                return self.render_children(child, scope, depth);
                             }
                         }
-                        "otherwise" => return self.render_children(child, locals, depth),
+                        "otherwise" => return self.render_children(child, scope, depth),
                         _ => {}
                     }
                 }
                 Ok(String::new())
             }
             "where" => {
-                let body = self.render_children(node, locals, depth)?;
-                Ok(wrap_where(body))
+                let body = self.render_children(node, scope, depth)?;
+                Ok(trim_sql(&body, "WHERE", WHERE_PREFIXES, "", &[]))
             }
             "set" => {
-                let body = self.render_children(node, locals, depth)?;
-                Ok(wrap_set(body))
+                let body = self.render_children(node, scope, depth)?;
+                Ok(trim_sql(&body, "SET", &[","], "", &[","]))
             }
             "trim" => {
-                let body = self.render_children(node, locals, depth)?;
-                Ok(apply_trim(node, body))
+                let body = self.render_children(node, scope, depth)?;
+                let attr = |name| self.attr(node, name, scope);
+                let (before, after) = (attr("prefixOverrides"), attr("suffixOverrides"));
+                Ok(trim_sql(
+                    &body,
+                    &attr("prefix"),
+                    &before.split('|').collect::<Vec<_>>(),
+                    &attr("suffix"),
+                    &after.split('|').collect::<Vec<_>>(),
+                ))
             }
-            "foreach" => self.render_foreach(node, locals, depth),
-            "include" => self.render_include(node, locals, depth),
-            "bind" => Ok(String::new()),
-            "property" | "when" | "otherwise" => self.render_children(node, locals, depth),
+            "foreach" => self.render_foreach(node, scope, depth),
+            "include" => self.render_include(node, scope, depth),
+            "bind" => {
+                self.bind(node, scope);
+                Ok(String::new())
+            }
+            // 取主键的语句单独执行，不是这条 SQL 的一部分。
+            "selectKey" => Ok(String::new()),
+            "property" | "when" | "otherwise" => self.render_children(node, scope, depth),
             other => Err(Error::Invalid(tr!(
                 "暂不支持动态标签 <{other}>",
                 "The tag <{other}> is not supported yet"
@@ -220,7 +242,7 @@ impl RenderContext<'_> {
     fn render_children(
         &self,
         node: &XmlNode,
-        locals: &BTreeMap<String, Value>,
+        scope: &Scope,
         depth: usize,
     ) -> Result<String, Error> {
         if node.self_closing {
@@ -249,103 +271,168 @@ impl RenderContext<'_> {
             if child.start < cursor || child.end > close_start {
                 continue;
             }
-            out.push_str(&self.render_text(&self.source[cursor..child.start], locals)?);
-            out.push_str(&self.render(child, locals, depth)?);
+            let text = self.render_text(&self.source[cursor..child.start], scope)?;
+            append_sql(&mut out, &text);
+            append_sql(&mut out, &self.render(child, scope, depth)?);
             cursor = child.end;
         }
-        out.push_str(&self.render_text(&self.source[cursor..close_start], locals)?);
+        let text = self.render_text(&self.source[cursor..close_start], scope)?;
+        append_sql(&mut out, &text);
         Ok(out)
     }
 
-    fn render_foreach(
-        &self,
-        node: &XmlNode,
-        locals: &BTreeMap<String, Value>,
-        depth: usize,
-    ) -> Result<String, Error> {
+    fn render_foreach(&self, node: &XmlNode, scope: &Scope, depth: usize) -> Result<String, Error> {
+        let part = |name| self.attr(node, name, scope);
+        let (open, separator, close) = (part("open"), part("separator"), part("close"));
+        let mut out = String::new();
         if self.sketch {
-            let body = self.render_children(node, locals, depth)?;
-            let part = |name| node.attr_value(name).unwrap_or("");
-            return Ok(format!("{}{}{}", part("open"), body.trim(), part("close")));
+            let body = self.render_children(node, scope, depth)?;
+            for piece in [&open, body.trim(), &close] {
+                append_sql(&mut out, piece);
+            }
+            return Ok(out);
         }
-        let collection = node.attr_value("collection").unwrap_or("");
-        let value = self.resolve(collection, locals).ok_or_else(|| {
+        let collection = part("collection");
+        let value = self.resolve(&collection, scope)?.ok_or_else(|| {
             Error::Invalid(tr!(
                 "foreach 集合不存在：{collection}",
                 "The foreach collection is missing: {collection}"
             ))
         })?;
-        let items = value.as_array().ok_or_else(|| {
-            Error::Invalid(tr!(
-                "foreach 集合不是数组：{collection}",
-                "The foreach collection is not an array: {collection}"
-            ))
-        })?;
+        // 遍历 Map 时 index 是键，item 是值。
+        let items: Vec<(Value, Value)> = match value {
+            Value::Array(items) => items
+                .into_iter()
+                .enumerate()
+                .map(|(index, item)| (Value::from(index), item))
+                .collect(),
+            Value::Object(map) => map
+                .into_iter()
+                .map(|(key, item)| (Value::from(key), item))
+                .collect(),
+            Value::Null if part("nullable") == "true" => Vec::new(),
+            _ => {
+                return Err(Error::Invalid(tr!(
+                    "foreach 集合不是数组：{collection}",
+                    "The foreach collection is not an array: {collection}"
+                )));
+            }
+        };
         let item_name = node.attr_value("item").unwrap_or("item");
         let index_name = node.attr_value("index").unwrap_or("index");
-        let separator = node.attr_value("separator").unwrap_or("");
-        let open = node.attr_value("open").unwrap_or("");
-        let close = node.attr_value("close").unwrap_or("");
-        let mut parts = Vec::new();
-        for (index, item) in items.iter().enumerate() {
-            let mut scope = locals.clone();
-            scope.insert(item_name.to_owned(), item.clone());
-            scope.insert(index_name.to_owned(), Value::from(index));
-            parts.push(self.render_children(node, &scope, depth)?);
+        let mut inner = scope.clone();
+        // 集合为空时 MyBatis 连 open、close 都不写。
+        if items.is_empty() {
+            return Ok(out);
         }
-        Ok(format!("{open}{}{close}", parts.join(separator)))
+        append_sql(&mut out, &open);
+        let mut first = true;
+        for (index, item) in items {
+            inner.vars.insert(item_name.to_owned(), item);
+            inner.vars.insert(index_name.to_owned(), index);
+            let body = self.render_children(node, &inner, depth)?;
+            // 这一项什么都没生成时，MyBatis 也不写分隔符。
+            if body.trim().is_empty() {
+                continue;
+            }
+            if !first {
+                append_sql(&mut out, &separator);
+            }
+            append_sql(&mut out, &body);
+            first = false;
+        }
+        append_sql(&mut out, &close);
+        Ok(out)
     }
 
-    fn render_include(
-        &self,
-        node: &XmlNode,
-        locals: &BTreeMap<String, Value>,
-        depth: usize,
-    ) -> Result<String, Error> {
-        let refid = node
-            .attr_value("refid")
-            .ok_or_else(|| Error::Invalid(tr!("<include> 缺少 refid", "<include> has no refid")))?;
+    fn render_include(&self, node: &XmlNode, scope: &Scope, depth: usize) -> Result<String, Error> {
+        if node.attr("refid").is_none() {
+            return Err(Error::Invalid(tr!(
+                "<include> 缺少 refid",
+                "<include> has no refid"
+            )));
+        }
+        let refid = self.attr(node, "refid", scope);
+        // refid 可以写成 `命名空间.id`；别的 Mapper 里的片段这里看不到。
+        let local = self
+            .mapper
+            .namespace
+            .as_deref()
+            .and_then(|namespace| refid.strip_prefix(namespace)?.strip_prefix('.'))
+            .unwrap_or(&refid);
         let fragment = self
             .mapper
             .fragments
             .iter()
-            .find(|fragment| fragment.attr_value("id") == Some(refid))
+            .find(|fragment| fragment.attr_value("id") == Some(local))
             .ok_or_else(|| {
-                Error::Invalid(tr!(
-                    "找不到 <sql id=\"{refid}\">",
-                    "<sql id=\"{refid}\"> was not found"
-                ))
+                Error::Invalid(if local.contains('.') {
+                    tr!(
+                        "<sql id=\"{refid}\"> 在别的 Mapper 里，预览只看当前文件",
+                        "<sql id=\"{refid}\"> is in another mapper. The preview reads this file only"
+                    )
+                } else {
+                    tr!(
+                        "找不到 <sql id=\"{refid}\">",
+                        "<sql id=\"{refid}\"> was not found"
+                    )
+                })
             })?;
-        let mut scope = locals.clone();
+        let mut inner = scope.clone();
         for child in &node.children {
-            if child.tag != "property" {
-                continue;
+            if child.tag == "property"
+                && let Some(name) = child.attr_value("name")
+            {
+                inner
+                    .props
+                    .insert(name.to_owned(), self.attr(child, "value", scope));
             }
-            let Some(name) = child.attr_value("name") else {
-                continue;
-            };
-            let value = child.attr_value("value").unwrap_or("");
-            scope.insert(
-                name.to_owned(),
-                Value::String(self.render_text(value, locals)?),
-            );
         }
-        self.render(fragment, &scope, depth + 1)
+        self.render(fragment, &inner, depth + 1)
     }
 
-    fn render_text(&self, text: &str, locals: &BTreeMap<String, Value>) -> Result<String, Error> {
-        let text = strip_xml_blocks(text)?;
+    /// 属性值：解码实体，再换掉 `<property>` 定义的 `${名字}`。
+    fn attr(&self, node: &XmlNode, name: &str, scope: &Scope) -> String {
+        let raw = node.attr_value(name).unwrap_or("");
+        let value = decode_entities(raw).unwrap_or_else(|_| raw.to_owned());
+        // XML 规定属性值里的换行和制表符按空格算。
+        apply_properties(&value.replace(['\r', '\n', '\t'], " "), &scope.props)
+    }
+
+    /// `<bind>`：算不出来时先记下原因，没用到这个变量就不影响预览。
+    fn bind(&self, node: &XmlNode, scope: &Scope) {
+        if self.sketch {
+            return;
+        }
+        let name = self.attr(node, "name", scope);
+        let text = self.attr(node, "value", scope);
+        let value = self.evaluate(&text, scope).map_err(|error| {
+            let error = match error {
+                Error::Invalid(message) => message,
+                other => other.to_string(),
+            };
+            tr!(
+                "算不出 <bind name=\"{name}\"> 的值：{text}（{error}）",
+                "<bind name=\"{name}\"> could not be evaluated: {text} ({error})"
+            )
+        });
+        self.binds.borrow_mut().insert(name, value);
+    }
+
+    fn render_text(&self, text: &str, scope: &Scope) -> Result<String, Error> {
+        let text = apply_properties(&strip_xml_blocks(text)?, &scope.props);
         let mut out = String::new();
         let mut rest = text.as_str();
         while let Some(start) = next_placeholder(rest) {
-            out.push_str(&decode_entities(&rest[..start])?);
+            out.push_str(&rest[..start]);
             let (kind, expr, end) = parse_placeholder(&rest[start..])?;
-            if self.sketch && self.resolve(expr, locals).is_none() {
+            let value = self.resolve(expr, scope)?;
+            if self.sketch && value.is_none() {
                 out.push_str(&rest[start..start + end]);
                 rest = &rest[start + end..];
                 continue;
             }
-            let value = self.resolve(expr, locals).ok_or_else(|| {
+            let value = value.ok_or_else(|| {
                 Error::Invalid(tr!("缺少参数：{expr}", "Missing parameter: {expr}"))
             })?;
             if kind == '#' {
@@ -355,28 +442,252 @@ impl RenderContext<'_> {
             }
             rest = &rest[start + end..];
         }
-        out.push_str(&decode_entities(rest)?);
+        out.push_str(rest);
         Ok(out)
     }
 
-    fn test(&self, test: &str, locals: &BTreeMap<String, Value>) -> Result<bool, Error> {
+    fn test(&self, test: &str, scope: &Scope) -> Result<bool, Error> {
         if self.sketch || test.trim().is_empty() {
             return Ok(true);
         }
-        let mut parser = ExprParser::new(test, self.params, locals)?;
-        let value = parser.parse_expression()?;
-        if !parser.at_end() {
-            return Err(Error::Invalid(tr!(
-                "无法解析 test 表达式：{test}",
-                "The test expression could not be parsed: {test}"
-            )));
-        }
-        Ok(truthy(&value))
+        Ok(match self.evaluate(test, scope)? {
+            Value::Bool(value) => value,
+            Value::Number(value) => value.as_f64() != Some(0.0),
+            // MyBatis 只看是不是 null：空字符串、空集合都算成立。
+            value => !value.is_null(),
+        })
     }
 
-    fn resolve(&self, expr: &str, locals: &BTreeMap<String, Value>) -> Option<Value> {
-        resolve_path(expr, locals, self.params)
+    /// 求一个 OGNL 表达式的值。
+    fn evaluate(&self, text: &str, scope: &Scope) -> Result<Value, Error> {
+        let lookup = |name: &str| self.lookup(name, scope);
+        let mut parser = ExprParser {
+            tokens: tokenize(text)?,
+            pos: 0,
+            lookup: &lookup,
+            skipping: false,
+        };
+        let value = parser.parse_expression()?;
+        if parser.pos < parser.tokens.len() {
+            return Err(Error::Invalid(tr!(
+                "无法解析 test 表达式：{text}",
+                "The test expression could not be parsed: {text}"
+            )));
+        }
+        Ok(value)
     }
+
+    /// 一个名字的值，依次看 `<foreach>`、`<bind>`、参数。
+    fn lookup(&self, name: &str, scope: &Scope) -> Result<Option<Value>, Error> {
+        if let Some(value) = scope.vars.get(name) {
+            return Ok(Some(value.clone()));
+        }
+        let given = self.params.get(name);
+        match self.binds.borrow().get(name) {
+            Some(Ok(value)) => return Ok(Some(value.clone())),
+            // 算不出来的变量，用户可以自己把结果填进参数里。
+            Some(Err(message)) if given.is_none_or(Value::is_null) => {
+                return Err(Error::Invalid(message.clone()));
+            }
+            _ => {}
+        }
+        if name == WHOLE_PARAMETER {
+            return Ok(Some(self.params.get("_parameter").unwrap_or(self.params)).cloned());
+        }
+        if given.is_some() || name != "_parameter" {
+            return Ok(given.cloned());
+        }
+        // 只有一个简单参数时 `_parameter` 就是它，否则是全部参数。
+        Ok(match self.params.as_object() {
+            Some(map) if map.len() == 1 => map
+                .values()
+                .next()
+                .filter(|value| !value.is_object() && !value.is_array())
+                .or(Some(self.params))
+                .cloned(),
+            Some(_) => Some(self.params.clone()),
+            None => None,
+        })
+    }
+
+    /// `#{…}`、`${…}` 和 `collection` 里的路径，如 `user.name`、`list[0].id`。
+    fn resolve(&self, path: &str, scope: &Scope) -> Result<Option<Value>, Error> {
+        let path = path.trim();
+        let head = path.split(['.', '[']).next().unwrap_or("");
+        let rest = &path[head.len()..];
+        let name = if head == "_parameter" && !rest.is_empty() {
+            WHOLE_PARAMETER
+        } else {
+            head
+        };
+        Ok(self
+            .lookup(name, scope)?
+            .and_then(|value| walk(&value, rest)))
+    }
+}
+
+/// `_parameter.name` 里的 `_parameter`：后面要取属性，指的是整个参数对象。
+const WHOLE_PARAMETER: &str = "_parameter.";
+
+/// 沿着 `.name`、`[0]`、`.size()` 往下取值；断了就是没有。
+fn walk(value: &Value, path: &str) -> Option<Value> {
+    let mut current = value.clone();
+    for part in path.split(['.', '[']) {
+        let part = part.trim_end_matches(']').trim();
+        if part.is_empty() {
+            continue;
+        }
+        current = match part.strip_suffix("()") {
+            Some(method) => call_method(&current, method, &[])?,
+            None => property(&current, part)?,
+        };
+    }
+    Some(current)
+}
+
+/// 取属性。对象先看自己的字段，免得把 `page.size` 当成元素个数。
+fn property(value: &Value, name: &str) -> Option<Value> {
+    match value {
+        Value::Object(map) if map.contains_key(name) => map.get(name).cloned(),
+        Value::Array(items) => match name {
+            "size" | "length" => Some(Value::from(items.len())),
+            "isEmpty" => Some(Value::Bool(items.is_empty())),
+            _ => items.get(name.parse::<usize>().ok()?).cloned(),
+        },
+        _ => None,
+    }
+}
+
+/// 参数对象上常见的 Java 方法；`None` 表示不认识，由调用处报错。
+fn call_method(value: &Value, name: &str, args: &[Value]) -> Option<Value> {
+    let text = |value: &Value| value.as_str().map(str::to_owned);
+    Some(match (value, name, args) {
+        (Value::Null, ..) => return None,
+        (_, "equals", [other]) => Value::Bool(value == other),
+        (Value::Array(items), "size", []) => Value::from(items.len()),
+        (Value::Array(items), "isEmpty", []) => Value::Bool(items.is_empty()),
+        (Value::Array(items), "contains", [item]) => Value::Bool(items.contains(item)),
+        (Value::Array(_), "get", [index]) => property(value, &index.as_u64()?.to_string())?,
+        (Value::Object(map), "size", []) => Value::from(map.len()),
+        (Value::Object(map), "isEmpty", []) => Value::Bool(map.is_empty()),
+        (Value::Object(map), "containsKey", [Value::String(key)]) => {
+            Value::Bool(map.contains_key(key))
+        }
+        (Value::Object(map), "get", [Value::String(key)]) => {
+            map.get(key).cloned().unwrap_or(Value::Null)
+        }
+        // `getName()`、`isActive()` 就是属性。
+        (Value::Object(map), _, []) => {
+            let field = name.strip_prefix("get").or(name.strip_prefix("is"))?;
+            let mut chars = field.chars();
+            let first = chars.next()?.to_lowercase().collect::<String>();
+            map.get(&(first + chars.as_str()))?.clone()
+        }
+        (Value::String(_) | Value::Number(_) | Value::Bool(_), "toString", []) => {
+            Value::String(java_text(value)?)
+        }
+        (Value::String(this), _, []) => match name {
+            // Java 的 length() 数的是 UTF-16 单元。
+            "length" => Value::from(this.encode_utf16().count()),
+            "isEmpty" => Value::Bool(this.is_empty()),
+            "isBlank" => Value::Bool(this.trim().is_empty()),
+            "trim" => Value::from(this.trim()),
+            "toUpperCase" => Value::from(this.to_uppercase()),
+            "toLowerCase" => Value::from(this.to_lowercase()),
+            _ => return None,
+        },
+        (Value::String(this), _, [other]) => {
+            let other = text(other)?;
+            match name {
+                "equalsIgnoreCase" => Value::Bool(this.to_lowercase() == other.to_lowercase()),
+                "contains" => Value::Bool(this.contains(&other)),
+                "startsWith" => Value::Bool(this.starts_with(&other)),
+                "endsWith" => Value::Bool(this.ends_with(&other)),
+                "concat" => Value::from(format!("{this}{other}")),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// `@…StringUtils@isNotBlank(x)` 这类判空工具；别的静态方法不知道做什么。
+fn call_static(class: &str, name: &str, args: &[Value]) -> Option<Value> {
+    let class = class.rsplit('.').next().unwrap_or(class);
+    let [value] = args else { return None };
+    if class == "Objects" {
+        return match name {
+            "nonNull" => Some(Value::Bool(!value.is_null())),
+            "isNull" => Some(Value::Bool(value.is_null())),
+            _ => None,
+        };
+    }
+    let known = [
+        "StringUtils",
+        "StringUtil",
+        "StrUtil",
+        "CollectionUtils",
+        "CollectionUtil",
+        "CollUtil",
+        "ObjectUtils",
+        "ObjectUtil",
+    ];
+    if !known.iter().any(|suffix| class.ends_with(suffix)) {
+        return None;
+    }
+    let empty = match value {
+        Value::Null => true,
+        Value::String(text) => text.is_empty(),
+        Value::Array(items) => items.is_empty(),
+        Value::Object(map) => map.is_empty(),
+        _ => false,
+    };
+    let blank = empty || value.as_str().is_some_and(|text| text.trim().is_empty());
+    Some(Value::Bool(match name {
+        "isEmpty" => empty,
+        "isNotEmpty" | "hasLength" => !empty,
+        "isBlank" => blank,
+        "isNotBlank" | "hasText" => !blank,
+        _ => return None,
+    }))
+}
+
+/// 换掉 `<include>` 的 `<property>` 定义过的 `${名字}`，别的原样保留。
+fn apply_properties(text: &str, props: &BTreeMap<String, String>) -> String {
+    if props.is_empty() {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("${") {
+        let inner = &rest[start + 2..];
+        let known = inner
+            .find('}')
+            .and_then(|end| Some((end, props.get(inner[..end].trim())?)));
+        match known {
+            Some((end, value)) => {
+                out.push_str(&rest[..start]);
+                out.push_str(value);
+                rest = &inner[end + 1..];
+            }
+            None => {
+                out.push_str(&rest[..start + 2]);
+                rest = inner;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 接上一段 SQL。MyBatis 在相邻的片段之间放一个空格，否则 `1` 和 `and` 会连成一个词。
+fn append_sql(out: &mut String, piece: &str) {
+    let open = |c: char| c.is_whitespace() || matches!(c, '(' | ',');
+    let close = |c: char| c.is_whitespace() || matches!(c, ')' | ',');
+    if !out.is_empty() && !piece.is_empty() && !out.ends_with(open) && !piece.starts_with(close) {
+        out.push(' ');
+    }
+    out.push_str(piece);
 }
 
 fn next_placeholder(text: &str) -> Option<usize> {
@@ -409,53 +720,6 @@ fn parse_placeholder(text: &str) -> Result<(char, &str, usize), Error> {
         )));
     }
     Ok((kind, expr, kind.len_utf8() + close + 2))
-}
-
-fn resolve_path(expr: &str, locals: &BTreeMap<String, Value>, params: &Value) -> Option<Value> {
-    if expr.trim().is_empty() {
-        return None;
-    }
-    let mut parts = expr.split('.');
-    let head = parts.next()?;
-    let mut current = locals
-        .get(head)
-        .cloned()
-        .or_else(|| params.get(head).cloned())?;
-    for part in parts {
-        if part.is_empty() {
-            continue;
-        }
-        if part == "size()" || part == "length()" {
-            current = Value::from(match &current {
-                Value::Array(items) => items.len(),
-                Value::Object(map) => map.len(),
-                Value::String(text) => text.chars().count(),
-                _ => return None,
-            });
-            continue;
-        }
-        if part == "isEmpty()" {
-            current = Value::Bool(!truthy(&current));
-            continue;
-        }
-        current = match current {
-            Value::Object(map) => map.get(part)?.clone(),
-            Value::Array(items) => items.get(part.parse::<usize>().ok()?)?.clone(),
-            _ => return None,
-        };
-    }
-    Some(current)
-}
-
-fn truthy(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(value) => *value,
-        Value::Number(value) => value.as_f64().is_some_and(|value| value != 0.0),
-        Value::String(value) => !value.is_empty(),
-        Value::Array(value) => !value.is_empty(),
-        Value::Object(value) => !value.is_empty(),
-    }
 }
 
 fn literal_for_dialect(value: &Value, dialect: SqlDialect) -> Result<String, Error> {
@@ -522,7 +786,8 @@ fn quote_string(value: &str, dialect: SqlDialect) -> String {
 
 fn raw_value(value: &Value) -> Result<String, Error> {
     match value {
-        Value::Null => Ok("NULL".into()),
+        // MyBatis 的 `${}` 遇到 null 什么都不写。
+        Value::Null => Ok(String::new()),
         Value::Bool(value) => Ok(value.to_string()),
         Value::Number(value) => Ok(value.to_string()),
         Value::String(value) => Ok(value.clone()),
@@ -533,86 +798,60 @@ fn raw_value(value: &Value) -> Result<String, Error> {
     }
 }
 
-fn wrap_where(body: String) -> String {
-    let mut body = body.trim().to_owned();
-    for keyword in ["AND ", "OR "] {
-        if body
-            .get(..keyword.len())
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(keyword))
-        {
-            body = body[keyword.len()..].trim_start().to_owned();
-            break;
-        }
-    }
-    if body.is_empty() {
-        String::new()
-    } else {
-        format!("WHERE {body}")
-    }
-}
+/// `<where>` 只去掉后面跟着空白的 AND / OR，`ORDER_NO` 开头的条件不能动。
+const WHERE_PREFIXES: &[&str] = &[
+    "AND ", "OR ", "AND\n", "OR\n", "AND\r", "OR\r", "AND\t", "OR\t",
+];
 
-fn wrap_set(body: String) -> String {
-    let mut body = body.trim().to_owned();
-    if body.ends_with(',') {
-        body.pop();
-    }
+/// `<trim>`、`<where>`、`<set>` 的共同规则：去掉多余的头尾，有内容才加前后缀。
+fn trim_sql(body: &str, prefix: &str, before: &[&str], suffix: &str, after: &[&str]) -> String {
+    let mut body = body.trim();
     if body.is_empty() {
-        String::new()
-    } else {
-        format!("SET {}", body.trim_end())
+        return String::new();
     }
-}
-
-fn apply_trim(node: &XmlNode, body: String) -> String {
-    let mut body = body.trim().to_owned();
-    if let Some(overrides) = node.attr_value("prefixOverrides") {
-        for item in overrides.split('|') {
-            let item = item.trim();
-            if !item.is_empty()
-                && body
-                    .get(..item.len())
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(item))
-            {
-                body = body[item.len()..].trim_start().to_owned();
-                break;
-            }
-        }
+    // 比较时带着写出来的空格（`AND `），删的时候只删词本身，和 MyBatis 一样。
+    let starts = |text: &str, word: &str| {
+        text.get(..word.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(word))
+    };
+    let ends = |text: &str, word: &str| {
+        text.len()
+            .checked_sub(word.len())
+            .and_then(|at| text.get(at..))
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(word))
+    };
+    if let Some(word) = before
+        .iter()
+        .find(|word| !word.trim().is_empty() && starts(body, word))
+    {
+        body = body[word.trim().len()..].trim_start();
     }
-    if let Some(overrides) = node.attr_value("suffixOverrides") {
-        for item in overrides.split('|') {
-            let item = item.trim();
-            if !item.is_empty()
-                && body
-                    .get(body.len().saturating_sub(item.len())..)
-                    .is_some_and(|suffix| suffix.eq_ignore_ascii_case(item))
-            {
-                body.truncate(body.len() - item.len());
-                body = body.trim_end().to_owned();
-                break;
-            }
-        }
+    if let Some(word) = after
+        .iter()
+        .find(|word| !word.trim().is_empty() && ends(body, word.trim()))
+    {
+        body = body[..body.len() - word.trim().len()].trim_end();
     }
     if body.is_empty() {
         return String::new();
     }
-    format!(
-        "{}{}{}",
-        node.attr_value("prefix").unwrap_or(""),
-        body,
-        node.attr_value("suffix").unwrap_or("")
-    )
+    let mut out = String::new();
+    for piece in [prefix.trim(), body, suffix.trim()] {
+        append_sql(&mut out, piece);
+    }
+    out
 }
 
-/// 去掉 XML 注释并展开 CDATA；普通文本再做实体解码。
+/// 去掉 XML 注释并展开 CDATA；只有普通文本要解码实体，CDATA 里的 `&` 就是它自己。
 fn strip_xml_blocks(text: &str) -> Result<String, Error> {
     let mut out = String::new();
     let mut rest = text;
     while !rest.is_empty() {
         let Some(open) = rest.find('<') else {
-            out.push_str(rest);
+            out.push_str(&decode_entities(rest)?);
             break;
         };
-        out.push_str(&rest[..open]);
+        out.push_str(&decode_entities(&rest[..open])?);
         let tail = &rest[open..];
         if let Some(content) = tail.strip_prefix("<!--") {
             let end = content.find("-->").ok_or_else(|| {
@@ -704,52 +943,44 @@ fn decode_entities(text: &str) -> Result<String, Error> {
     Ok(out)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum Token {
     Ident(String),
-    String(String),
-    Number(f64),
-    Null,
-    True,
-    False,
+    Value(Value),
     And,
     Or,
     Not,
+    Plus,
     Minus,
+    Compare(Comparison),
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    Dot,
+    Comma,
+    At,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Comparison {
     Eq,
     Ne,
     Gt,
     Lt,
     Ge,
     Le,
-    LParen,
-    RParen,
 }
 
 struct ExprParser<'a> {
     tokens: Vec<Token>,
     pos: usize,
-    params: &'a Value,
-    locals: &'a BTreeMap<String, Value>,
+    lookup: &'a dyn Fn(&str) -> Result<Option<Value>, Error>,
     /// 结果已经确定、只为走完语法：`ids != null and ids.size() > 0` 里 ids 为空时的后半段。
     skipping: bool,
 }
 
-impl<'a> ExprParser<'a> {
-    fn new(
-        text: &str,
-        params: &'a Value,
-        locals: &'a BTreeMap<String, Value>,
-    ) -> Result<Self, Error> {
-        Ok(Self {
-            tokens: tokenize(&decode_entities(text)?)?,
-            pos: 0,
-            params,
-            locals,
-            skipping: false,
-        })
-    }
-
+impl ExprParser<'_> {
     /// 解析右边的操作数；`decided` 时不求值。
     fn operand(
         &mut self,
@@ -763,74 +994,162 @@ impl<'a> ExprParser<'a> {
         value
     }
 
-    fn at_end(&self) -> bool {
-        self.pos >= self.tokens.len()
+    fn accept(&mut self, token: &Token) -> bool {
+        let found = self.tokens.get(self.pos) == Some(token);
+        self.pos += usize::from(found);
+        found
     }
 
+    fn expect(&mut self, token: &Token) -> Result<(), Error> {
+        if self.accept(token) {
+            return Ok(());
+        }
+        Err(Error::Invalid(tr!(
+            "test 表达式缺少右括号",
+            "The test expression lacks a closing parenthesis"
+        )))
+    }
+
+    // OGNL 的 and / or 返回的是操作数本身，不是布尔值。
     fn parse_expression(&mut self) -> Result<Value, Error> {
-        self.parse_or()
-    }
-
-    fn parse_or(&mut self) -> Result<Value, Error> {
         let mut left = self.parse_and()?;
-        while matches!(self.peek(), Some(Token::Or)) {
-            self.pos += 1;
-            let right = self.operand(truthy(&left), Self::parse_and)?;
-            left = Value::Bool(truthy(&left) || truthy(&right));
+        while self.accept(&Token::Or) {
+            let decided = ognl_bool(&left);
+            let right = self.operand(decided, Self::parse_and)?;
+            if !decided {
+                left = right;
+            }
         }
         Ok(left)
     }
 
     fn parse_and(&mut self) -> Result<Value, Error> {
         let mut left = self.parse_comparison()?;
-        while matches!(self.peek(), Some(Token::And)) {
-            self.pos += 1;
-            let right = self.operand(!truthy(&left), Self::parse_comparison)?;
-            left = Value::Bool(truthy(&left) && truthy(&right));
+        while self.accept(&Token::And) {
+            let decided = !ognl_bool(&left);
+            let right = self.operand(decided, Self::parse_comparison)?;
+            if !decided {
+                left = right;
+            }
         }
         Ok(left)
     }
 
     fn parse_comparison(&mut self) -> Result<Value, Error> {
-        let left = self.parse_unary()?;
-        let op = match self.peek() {
-            Some(Token::Eq) => Some("eq"),
-            Some(Token::Ne) => Some("ne"),
-            Some(Token::Gt) => Some("gt"),
-            Some(Token::Lt) => Some("lt"),
-            Some(Token::Ge) => Some("ge"),
-            Some(Token::Le) => Some("le"),
-            _ => None,
-        };
-        let Some(op) = op else {
+        let left = self.parse_sum()?;
+        let Some(Token::Compare(op)) = self.tokens.get(self.pos).cloned() else {
             return Ok(left);
         };
         self.pos += 1;
-        let right = self.parse_unary()?;
-        Ok(Value::Bool(compare(op, &left, &right)))
+        let right = self.parse_sum()?;
+        if self.skipping {
+            return Ok(Value::Null);
+        }
+        compare(op, &left, &right).map(Value::Bool)
+    }
+
+    fn parse_sum(&mut self) -> Result<Value, Error> {
+        let mut left = self.parse_unary()?;
+        loop {
+            let minus = self.accept(&Token::Minus);
+            if !minus && !self.accept(&Token::Plus) {
+                return Ok(left);
+            }
+            let right = self.parse_unary()?;
+            if !self.skipping {
+                left = add(&left, &right, minus)?;
+            }
+        }
     }
 
     fn parse_unary(&mut self) -> Result<Value, Error> {
-        if matches!(self.peek(), Some(Token::Not)) {
-            self.pos += 1;
-            return Ok(Value::Bool(!truthy(&self.parse_unary()?)));
+        if self.accept(&Token::Not) {
+            return Ok(Value::Bool(!ognl_bool(&self.parse_unary()?)));
         }
-        if matches!(self.peek(), Some(Token::Minus)) {
-            self.pos += 1;
+        if self.accept(&Token::Minus) {
             let value = self.parse_unary()?;
-            return match number(&value) {
-                Some(value) => Ok(Value::from(-value)),
-                None if self.skipping => Ok(Value::Null),
-                None => Err(Error::Invalid(tr!(
+            if self.skipping {
+                return Ok(Value::Null);
+            }
+            if !value.is_number() {
+                return Err(Error::Invalid(tr!(
                     "test 表达式里的负号后面不是数字",
                     "The minus sign in the test expression is not followed by a number"
-                ))),
-            };
+                )));
+            }
+            return add(&Value::from(0), &value, true);
         }
-        self.parse_primary()
+        self.parse_path()
     }
 
-    fn parse_primary(&mut self) -> Result<Value, Error> {
+    /// 一个值，后面可以跟 `.name`、`.method(…)`、`[0]`。
+    fn parse_path(&mut self) -> Result<Value, Error> {
+        let (mut value, mut path) = self.parse_primary()?;
+        loop {
+            if self.accept(&Token::LBracket) {
+                let index = self.parse_expression()?;
+                self.expect(&Token::RBracket)?;
+                let index = java_text(&index).unwrap_or_default();
+                path = format!("{path}[{index}]");
+                value = self.found(property(&value, &index), &path)?;
+                continue;
+            }
+            if !self.accept(&Token::Dot) {
+                return Ok(value);
+            }
+            let name = self.name()?;
+            if self.accept(&Token::LParen) {
+                let args = self.arguments()?;
+                path = format!("{path}.{name}()");
+                let result = call_method(&value, &name, &args);
+                if result.is_none() && !self.skipping {
+                    return Err(Error::Invalid(tr!(
+                        "无法求值：{path}",
+                        "Cannot evaluate {path}"
+                    )));
+                }
+                value = result.unwrap_or(Value::Null);
+            } else {
+                path = format!("{path}.{name}");
+                value = self.found(property(&value, &name), &path)?;
+            }
+        }
+    }
+
+    fn found(&self, value: Option<Value>, path: &str) -> Result<Value, Error> {
+        if self.skipping {
+            return Ok(Value::Null);
+        }
+        value.ok_or_else(|| Error::Invalid(tr!("缺少参数：{path}", "Missing parameter: {path}")))
+    }
+
+    fn name(&mut self) -> Result<String, Error> {
+        match self.tokens.get(self.pos) {
+            Some(Token::Ident(name)) => {
+                self.pos += 1;
+                Ok(name.clone())
+            }
+            _ => Err(misplaced()),
+        }
+    }
+
+    /// 左括号之后的实参，连同右括号。
+    fn arguments(&mut self) -> Result<Vec<Value>, Error> {
+        let mut args = Vec::new();
+        if self.accept(&Token::RParen) {
+            return Ok(args);
+        }
+        loop {
+            args.push(self.parse_expression()?);
+            if !self.accept(&Token::Comma) {
+                self.expect(&Token::RParen)?;
+                return Ok(args);
+            }
+        }
+    }
+
+    /// 返回值和它的写法；写法用在报错里。
+    fn parse_primary(&mut self) -> Result<(Value, String), Error> {
         let token = self.tokens.get(self.pos).cloned().ok_or_else(|| {
             Error::Invalid(tr!(
                 "test 表达式缺少操作数",
@@ -839,211 +1158,272 @@ impl<'a> ExprParser<'a> {
         })?;
         self.pos += 1;
         match token {
-            Token::String(value) => Ok(Value::String(value)),
-            Token::Number(value) => Ok(Value::from(value)),
-            Token::Null => Ok(Value::Null),
-            Token::True => Ok(Value::Bool(true)),
-            Token::False => Ok(Value::Bool(false)),
+            Token::Value(value) => {
+                let path = java_text(&value).unwrap_or_default();
+                Ok((value, path))
+            }
             Token::LParen => {
                 let value = self.parse_expression()?;
-                if !matches!(self.peek(), Some(Token::RParen)) {
-                    return Err(Error::Invalid(tr!(
-                        "test 表达式缺少右括号",
-                        "The test expression lacks a closing parenthesis"
-                    )));
-                }
-                self.pos += 1;
-                Ok(value)
+                self.expect(&Token::RParen)?;
+                Ok((value, "(…)".into()))
             }
             Token::Ident(name) => {
-                if matches!(self.peek(), Some(Token::LParen)) {
-                    // list.size() / text.isEmpty() 这类常用 OGNL 方法。
-                    self.pos += 1;
-                    if !matches!(self.peek(), Some(Token::RParen)) {
-                        return Err(Error::Invalid(tr!(
-                            "暂不支持带参数的 OGNL 方法",
-                            "OGNL methods with arguments are not supported yet"
-                        )));
-                    }
-                    self.pos += 1;
-                    if self.skipping {
-                        return Ok(Value::Null);
-                    }
-                    let method = format!("{name}()");
-                    return resolve_path(&method, self.locals, self.params).ok_or_else(|| {
-                        Error::Invalid(tr!("无法求值：{method}", "Cannot evaluate {method}"))
-                    });
-                }
-                if self.skipping {
-                    return Ok(Value::Null);
-                }
-                resolve_path(&name, self.locals, self.params).ok_or_else(|| {
-                    Error::Invalid(tr!("缺少参数：{name}", "Missing parameter: {name}"))
-                })
+                let value = if self.skipping {
+                    None
+                } else {
+                    let whole =
+                        name == "_parameter" && self.tokens.get(self.pos) == Some(&Token::Dot);
+                    (self.lookup)(if whole { WHOLE_PARAMETER } else { &name })?
+                };
+                Ok((self.found(value, &name)?, name))
             }
-            _ => Err(Error::Invalid(tr!(
-                "test 表达式操作符位置错误",
-                "An operator in the test expression is misplaced"
+            Token::At => self.static_call(),
+            _ => Err(misplaced()),
+        }
+    }
+
+    /// `@包名.类名@方法(…)`
+    fn static_call(&mut self) -> Result<(Value, String), Error> {
+        let mut class = self.name()?;
+        while self.accept(&Token::Dot) {
+            class = format!("{class}.{}", self.name()?);
+        }
+        if !self.accept(&Token::At) {
+            return Err(misplaced());
+        }
+        let name = self.name()?;
+        let path = format!("@{class}@{name}");
+        let result = if self.accept(&Token::LParen) {
+            let args = self.arguments()?;
+            call_static(&class, &name, &args)
+        } else {
+            None
+        };
+        match result {
+            Some(value) => Ok((value, path)),
+            None if self.skipping => Ok((Value::Null, path)),
+            None => Err(Error::Invalid(tr!(
+                "预览不会运行 Java 代码，算不出 {path}",
+                "The preview does not run Java code, so {path} has no value"
             ))),
         }
     }
+}
 
-    fn peek(&self) -> Option<&Token> {
-        self.tokens.get(self.pos)
+fn misplaced() -> Error {
+    Error::Invalid(tr!(
+        "test 表达式操作符位置错误",
+        "An operator in the test expression is misplaced"
+    ))
+}
+
+/// OGNL 内部（`!`、`and`、`or`）的真假；字符串只有 `"true"` 算真。
+fn ognl_bool(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::Number(value) => value.as_f64() != Some(0.0),
+        Value::String(value) => value.eq_ignore_ascii_case("true"),
+        Value::Array(_) | Value::Object(_) => true,
     }
 }
 
-fn compare(op: &str, left: &Value, right: &Value) -> bool {
-    if let (Some(left), Some(right)) = (number(left), number(right)) {
-        return match op {
-            "eq" => left == right,
-            "ne" => left != right,
-            "gt" => left > right,
-            "lt" => left < right,
-            "ge" => left >= right,
-            "le" => left <= right,
-            _ => false,
-        };
-    }
-    if let (Some(left), Some(right)) = (left.as_str(), right.as_str()) {
-        return match op {
-            "eq" => left == right,
-            "ne" => left != right,
-            "gt" => left > right,
-            "lt" => left < right,
-            "ge" => left >= right,
-            "le" => left <= right,
-            _ => false,
-        };
-    }
-    match op {
-        "eq" => left == right,
-        "ne" => left != right,
-        _ => false,
+/// 拼进字符串时的样子；集合和对象取决于 Java 的 toString，这里不知道。
+fn java_text(value: &Value) -> Option<String> {
+    match value {
+        Value::Null => Some("null".into()),
+        Value::Bool(value) => Some(value.to_string()),
+        Value::Number(value) => Some(value.to_string()),
+        Value::String(value) => Some(value.clone()),
+        Value::Array(_) | Value::Object(_) => None,
     }
 }
 
-fn number(value: &Value) -> Option<f64> {
-    value
-        .as_f64()
-        .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+/// OGNL 的加减：有一边是字符串时 `+` 就是拼接。
+fn add(left: &Value, right: &Value, minus: bool) -> Result<Value, Error> {
+    if !minus
+        && (left.is_string() || right.is_string())
+        && let (Some(left), Some(right)) = (java_text(left), java_text(right))
+    {
+        return Ok(Value::String(left + &right));
+    }
+    if let (Some(left), Some(right)) = (left.as_i64(), right.as_i64()) {
+        let sum = if minus {
+            left.checked_sub(right)
+        } else {
+            left.checked_add(right)
+        };
+        if let Some(sum) = sum {
+            return Ok(Value::from(sum));
+        }
+    }
+    if let (Some(left), Some(right)) = (left.as_f64(), right.as_f64()) {
+        return Ok(Value::from(if minus { left - right } else { left + right }));
+    }
+    Err(Error::Invalid(tr!(
+        "加减的两边不是数字或字符串",
+        "Only numbers and strings can be added or subtracted"
+    )))
+}
+
+/// 按 OGNL 的规则比较：一边是数字、另一边是字符串时都换成数字，`0 == ''` 因此成立。
+fn compare(op: Comparison, left: &Value, right: &Value) -> Result<bool, Error> {
+    use std::cmp::Ordering;
+    let equality = matches!(op, Comparison::Eq | Comparison::Ne);
+    let nested = |value: &Value| value.is_array() || value.is_object();
+    if (nested(left) && right.is_string()) || (left.is_string() && nested(right)) {
+        return Err(Error::Invalid(tr!(
+            "集合或对象不能和字符串比较，MyBatis 会报 invalid comparison",
+            "A collection or object cannot be compared with a string. MyBatis reports an invalid comparison"
+        )));
+    }
+    let order = match (left, right) {
+        (Value::String(left), Value::String(right)) => Some(left.cmp(right)),
+        _ if equality
+            && [left, right]
+                .iter()
+                .any(|v| v.is_null() || v.is_array() || v.is_object()) =>
+        {
+            (left == right).then_some(Ordering::Equal)
+        }
+        _ => match (left.as_i64(), right.as_i64()) {
+            // 雪花 id 超出浮点数的精度，整数要直接比。
+            (Some(left), Some(right)) => Some(left.cmp(&right)),
+            _ => ognl_number(left)?.partial_cmp(&ognl_number(right)?),
+        },
+    };
+    Ok(match op {
+        Comparison::Eq => order == Some(Ordering::Equal),
+        Comparison::Ne => order != Some(Ordering::Equal),
+        Comparison::Gt => order == Some(Ordering::Greater),
+        Comparison::Lt => order == Some(Ordering::Less),
+        Comparison::Ge => matches!(order, Some(Ordering::Greater | Ordering::Equal)),
+        Comparison::Le => matches!(order, Some(Ordering::Less | Ordering::Equal)),
+    })
+}
+
+fn ognl_number(value: &Value) -> Result<f64, Error> {
+    let number = match value {
+        Value::Null => Some(0.0),
+        Value::Bool(value) => Some(f64::from(u8::from(*value))),
+        Value::Number(value) => value.as_f64(),
+        Value::String(text) if text.trim().is_empty() => Some(0.0),
+        Value::String(text) => text.trim().parse().ok(),
+        Value::Array(_) | Value::Object(_) => None,
+    };
+    number.ok_or_else(|| {
+        let shown = java_text(value).unwrap_or_else(|| "[…]".into());
+        Error::Invalid(tr!(
+            "「{shown}」不能和数字比较，MyBatis 执行到这里也会报错",
+            "\"{shown}\" cannot be compared with a number. MyBatis fails here as well"
+        ))
+    })
 }
 
 fn tokenize(text: &str) -> Result<Vec<Token>, Error> {
+    use Comparison::{Eq, Ge, Gt, Le, Lt, Ne};
+    let symbols = [
+        ("==", Token::Compare(Eq)),
+        ("!=", Token::Compare(Ne)),
+        ("&&", Token::And),
+        ("||", Token::Or),
+        (">=", Token::Compare(Ge)),
+        ("<=", Token::Compare(Le)),
+        (">", Token::Compare(Gt)),
+        ("<", Token::Compare(Lt)),
+        ("!", Token::Not),
+        ("+", Token::Plus),
+        ("-", Token::Minus),
+        ("(", Token::LParen),
+        (")", Token::RParen),
+        ("[", Token::LBracket),
+        ("]", Token::RBracket),
+        (".", Token::Dot),
+        (",", Token::Comma),
+        ("@", Token::At),
+    ];
+    let word_char = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
     let mut out = Vec::new();
-    let mut index = 0;
-    while index < text.len() {
-        let ch = text[index..].chars().next().unwrap_or(' ');
-        if ch.is_whitespace() {
-            index += ch.len_utf8();
-            continue;
-        }
-        if ch == '(' {
-            out.push(Token::LParen);
-            index += 1;
-            continue;
-        }
-        if ch == ')' {
-            out.push(Token::RParen);
-            index += 1;
-            continue;
-        }
+    let mut rest = text.trim_start();
+    while let Some(ch) = rest.chars().next() {
         if ch == '\'' || ch == '"' {
-            let quote = ch;
-            index += ch.len_utf8();
             let mut value = String::new();
-            let mut escaped = false;
-            while index < text.len() {
-                let next = text[index..].chars().next().unwrap_or(' ');
-                index += next.len_utf8();
-                if escaped {
-                    value.push(next);
-                    escaped = false;
-                } else if next == '\\' {
-                    escaped = true;
-                } else if next == quote {
-                    break;
-                } else {
-                    value.push(next);
+            let mut chars = rest[1..].char_indices();
+            let end = loop {
+                match chars.next() {
+                    Some((at, c)) if c == ch => break at + 2,
+                    Some((_, '\\')) => value.extend(chars.next().map(|(_, c)| c)),
+                    Some((_, c)) => value.push(c),
+                    None => {
+                        return Err(Error::Invalid(tr!(
+                            "test 表达式的引号没有成对：{text}",
+                            "A quote in the test expression is not closed: {text}"
+                        )));
+                    }
                 }
-            }
-            out.push(Token::String(value));
+            };
+            out.push(Token::Value(Value::String(value)));
+            rest = rest[end..].trim_start();
             continue;
         }
-        let rest = &text[index..];
-        let mut matched = false;
-        for (symbol, token) in [
-            ("==", Token::Eq),
-            ("!=", Token::Ne),
-            ("&&", Token::And),
-            ("||", Token::Or),
-            (">=", Token::Ge),
-            ("<=", Token::Le),
-            (">", Token::Gt),
-            ("<", Token::Lt),
-            ("!", Token::Not),
-            ("-", Token::Minus),
-        ] {
-            if rest.starts_with(symbol) {
-                out.push(token);
-                index += symbol.len();
-                matched = true;
-                break;
-            }
-        }
-        if matched {
+        if let Some((symbol, token)) = symbols.iter().find(|(s, _)| rest.starts_with(s)) {
+            out.push(token.clone());
+            rest = rest[symbol.len()..].trim_start();
             continue;
         }
+        let end = rest.find(|c| !word_char(c)).unwrap_or(rest.len());
+        let (word, tail) = rest.split_at(end);
         if ch.is_ascii_digit() {
-            let start = index;
-            index += ch.len_utf8();
-            while index < text.len() {
-                let next = text[index..].chars().next().unwrap_or(' ');
-                if next.is_ascii_digit() || next == '.' {
-                    index += next.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            if let Ok(value) = text[start..index].parse() {
-                out.push(Token::Number(value));
-            }
+            // `1.5` 的小数部分。
+            let fraction = tail
+                .strip_prefix('.')
+                .filter(|t| t.starts_with(|c: char| c.is_ascii_digit()))
+                .map_or(0, |t| 1 + t.find(|c| !word_char(c)).unwrap_or(t.len()));
+            let number = &rest[..end + fraction];
+            // `100L`、`0.5B` 的后缀只说明类型。
+            let digits = number
+                .strip_suffix(['l', 'L', 'f', 'F', 'd', 'D', 'b', 'B', 'h', 'H'])
+                .unwrap_or(number);
+            let value = digits
+                .parse::<i64>()
+                .map(Value::from)
+                .or_else(|_| digits.parse::<f64>().map(Value::from));
+            let value = value.map_err(|_| {
+                Error::Invalid(tr!(
+                    "无法解析 test 表达式：{text}",
+                    "The test expression could not be parsed: {text}"
+                ))
+            })?;
+            out.push(Token::Value(value));
+            rest = rest[number.len()..].trim_start();
             continue;
         }
-        if ch.is_alphabetic() || ch == '_' {
-            let start = index;
-            index += ch.len_utf8();
-            while index < text.len() {
-                let next = text[index..].chars().next().unwrap_or(' ');
-                if next.is_alphanumeric() || matches!(next, '_' | '.' | '$') {
-                    index += next.len_utf8();
-                } else {
-                    break;
-                }
+        // `req.eq`、`page.not` 里的词是属性名，不是运算符。
+        let member = out.last() == Some(&Token::Dot);
+        out.push(match word {
+            // 认不出的符号不能跳过：少了它，条件的意思就变了。
+            "" => {
+                return Err(Error::Invalid(tr!(
+                    "暂不支持 test 表达式里的「{ch}」：{text}",
+                    "\"{ch}\" in a test expression is not supported yet: {text}"
+                )));
             }
-            let word = &text[start..index];
-            out.push(match word {
-                "and" => Token::And,
-                "or" => Token::Or,
-                "not" => Token::Not,
-                "eq" => Token::Eq,
-                "ne" => Token::Ne,
-                "gt" => Token::Gt,
-                "lt" => Token::Lt,
-                "ge" => Token::Ge,
-                "le" => Token::Le,
-                "null" => Token::Null,
-                "true" => Token::True,
-                "false" => Token::False,
-                _ => Token::Ident(word.to_owned()),
-            });
-            continue;
-        }
-        // 认不出的符号不能跳过：少了它，条件的意思就变了。
-        return Err(Error::Invalid(tr!(
-            "暂不支持 test 表达式里的「{ch}」：{text}",
-            "\"{ch}\" in a test expression is not supported yet: {text}"
-        )));
+            _ if member => Token::Ident(word.to_owned()),
+            "and" => Token::And,
+            "or" => Token::Or,
+            "not" => Token::Not,
+            "eq" => Token::Compare(Eq),
+            "ne" | "neq" => Token::Compare(Ne),
+            "gt" => Token::Compare(Gt),
+            "lt" => Token::Compare(Lt),
+            "ge" | "gte" => Token::Compare(Ge),
+            "le" | "lte" => Token::Compare(Le),
+            "null" => Token::Value(Value::Null),
+            "true" => Token::Value(Value::Bool(true)),
+            "false" => Token::Value(Value::Bool(false)),
+            _ => Token::Ident(word.to_owned()),
+        });
+        rest = tail.trim_start();
     }
     Ok(out)
 }
@@ -1126,7 +1506,7 @@ mod tests {
 
     #[test]
     fn an_unknown_symbol_is_an_error_not_a_guess() {
-        for test in ["a % 2 == 0", "a[0] == 1", "@a.B@c(a)", "a - 1 == 0"] {
+        for test in ["a % 2 == 0", "a[0] == 1", "@a.B@c(a)", "a in {1, 2}"] {
             assert!(shown(test, json!({"a": 1})).is_err(), "{test}");
         }
     }
