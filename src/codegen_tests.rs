@@ -104,7 +104,7 @@ fn a_method_whose_parameters_do_not_fit_its_name_is_left_to_the_user() {
     let (_mock, project) = with_entity(ENTITY);
     let xml = new_xml(
         &project,
-        "  List<Order> selectById(OrderQuery query);
+        "  List<Order> selectByStatus(OrderQuery query);
   List<Order> selectByOrderNoAndStatus(@Param(\"a\") Integer a, @Param(\"b\") String b);
   List<Order> selectByStatusAndId(@Param(\"id\") Long id, @Param(\"st\") Integer st);
   List<Order> selectByStatusIn(Integer status);
@@ -188,6 +188,18 @@ fn an_xml_made_for_the_statement_is_not_reported_as_a_conflict() {
     assert!(mock.notifications()[0].body.contains(XML_PATH));
     let again = smartjpa::edits(&project, MAPPER_PATH, &source, "selectOneByOrderNo");
     assert!(again.unwrap_err().to_string().contains("已经有"));
+}
+
+/// 空的 `<update id="updateById">` 会顶掉 MyBatis-Plus 的同名方法，之后更新不生效也不报错。
+#[test]
+fn a_new_xml_leaves_the_built_in_methods_to_mybatis_plus() {
+    let (_mock, project) = with_entity(ENTITY);
+    let xml = new_xml(
+        &project,
+        "  @Override\n  int updateById(@Param(\"et\") Order order);\n  int mine();",
+    );
+    assert!(!xml.contains("updateById"), "{xml}");
+    assert!(xml.contains("id=\"mine\""), "{xml}");
 }
 
 #[test]

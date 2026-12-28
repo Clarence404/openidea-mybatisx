@@ -215,11 +215,7 @@ pub fn mapper_xml_body(
         mapping
     });
     let mut written = BTreeSet::new();
-    for method in java
-        .methods
-        .iter()
-        .filter(|m| m.is_abstract() && !m.has_annotation_sql())
-    {
+    for method in crate::project::methods_to_write(project, java) {
         // 重载的方法共用一条语句，id 重复 MyBatis 启动不了。
         if !written.insert(method.name.as_str()) {
             continue;

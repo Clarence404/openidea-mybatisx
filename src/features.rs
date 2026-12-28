@@ -12,8 +12,8 @@ use openidea_plugin::{
 use crate::java::{JavaType, Method, parse_java};
 use crate::project::{
     JavaFile, MapperMethods, base_type, cached_search, find_java_by_namespace, find_java_from,
-    find_property, find_xml, find_xmls, is_scalar, missing_statements, object_at, resolve_property,
-    same_named_xmls, type_name,
+    find_property, find_xml, find_xmls, is_scalar, methods_to_write, missing_statements, object_at,
+    resolve_property, same_named_xmls, type_name,
 };
 use crate::text::{Lines, byte_at, range, word_span};
 use crate::xml::{
@@ -50,7 +50,7 @@ impl Providers for FeatureProvider {
         match doc.language.as_str() {
             "xml" => xml_completion(doc, byte),
             "java" => java_completion(doc, byte),
-            "sql" => embedded_completion(doc, at).unwrap_or_else(sql_completion),
+            "sql" => embedded_completion(doc, at).unwrap_or_default(),
             _ => Vec::new(),
         }
     }
@@ -713,9 +713,8 @@ fn xml_completion(doc: &Document, byte: usize) -> Vec<CompletionItem> {
         ("include", "refid") => ids("sql"),
         ("select" | "insert" | "update" | "delete", "id") => java()
             .map(|java| {
-                java.methods
-                    .iter()
-                    .filter(|m| m.is_abstract() && !m.has_annotation_sql())
+                methods_to_write(&project, &java)
+                    .into_iter()
                     .filter(|m| !text.contains(&format!("id=\"{}\"", m.name)))
                     .map(|m| item(&m.name, CompletionKind::Method, &m.return_type, from))
                     .collect()
@@ -771,29 +770,6 @@ fn embedded_completion(doc: &Document, at: Position) -> Option<Vec<CompletionIte
         ..doc.clone()
     };
     Some(xml_completion(&xml, byte))
-}
-
-fn sql_completion() -> Vec<CompletionItem> {
-    [
-        "SELECT",
-        "FROM",
-        "WHERE",
-        "INSERT INTO",
-        "UPDATE",
-        "DELETE FROM",
-        "JOIN",
-        "LEFT JOIN",
-        "GROUP BY",
-        "ORDER BY",
-        "LIMIT",
-        "VALUES",
-        "SET",
-        "AND",
-        "OR",
-    ]
-    .iter()
-    .map(|k| CompletionItem::new(k, CompletionKind::Keyword))
-    .collect()
 }
 
 fn java_completion(doc: &Document, byte: usize) -> Vec<CompletionItem> {
@@ -860,9 +836,10 @@ fn java_code_actions(doc: &Document, selection: Range) -> Vec<CodeAction> {
             });
         }
         // 光标处的抽象方法没有 XML 语句时，一键在 Mapper XML 中补上语句。
-        if method.is_abstract()
-            && !method.has_annotation_sql()
-            && let Some(project) = host::project_of(&doc.path)
+        if let Some(project) = host::project_of(&doc.path)
+            && methods_to_write(&project, &java)
+                .iter()
+                .any(|m| m.start == method.start)
         {
             let ids = std::iter::once(method.name.as_str());
             if !missing_statements(&project, &java.fqn, ids).is_empty() {
@@ -1146,20 +1123,26 @@ pub(crate) fn orphan_statements<'a>(
     out
 }
 
-/// `${}` 把文本拼进 SQL。MyBatis-Plus 条件构造器生成的片段里用的是 `#{}`，不算。
+/// `${}` 把文本拼进 SQL。
+///
+/// MyBatis-Plus 条件构造器生成的片段里用的是 `#{}`，不算；`${@类@常量}`、`${@类@方法()}`
+/// 的内容由代码决定，也换不成 `#{}`。
 pub(crate) fn is_raw_text(r: &crate::xml::ParamRef) -> bool {
+    let last = r.expr.rsplit('.').next().unwrap_or("");
+    // `getCustomSqlSegment()` 和 `customSqlSegment` 是同一个属性。
+    let name = last.trim_end_matches("()");
+    let name = name.strip_prefix("get").unwrap_or(name);
+    let generated = [
+        "customSqlSegment",
+        "sqlSegment",
+        "sqlSet",
+        "sqlSelect",
+        "sqlFirst",
+        "sqlComment",
+    ];
     r.kind == '$'
-        && !matches!(
-            r.expr.rsplit('.').next(),
-            Some(
-                "customSqlSegment"
-                    | "sqlSegment"
-                    | "sqlSet"
-                    | "sqlSelect"
-                    | "sqlFirst"
-                    | "sqlComment"
-            )
-        )
+        && !r.expr.trim_start().starts_with('@')
+        && !generated.iter().any(|n| n.eq_ignore_ascii_case(name))
 }
 
 /// 没有 WHERE 的 UPDATE / DELETE。看不出来时（引用了别处的片段、拼了一段文本）不算。
@@ -1277,11 +1260,7 @@ pub fn java_diagnostics(doc: &Document) -> Vec<Diagnostic> {
         return wrapper_out;
     };
     let mut out = wrapper_out;
-    let expected: Vec<&Method> = java
-        .methods
-        .iter()
-        .filter(|m| m.is_abstract() && !m.has_annotation_sql())
-        .collect();
+    let expected = methods_to_write(&project, &java);
     let ids = expected.iter().map(|m| m.name.as_str());
     let missing = missing_statements(&project, &java.fqn, ids);
     for method in expected {
@@ -1531,10 +1510,9 @@ mod tests {
             .into_iter()
             .map(|d| d.message)
             .collect();
-        assert_eq!(messages.len(), 3, "{messages:?}");
-        assert!(messages[0].contains("文本直拼"));
-        assert!(messages[1].contains("无法解析参数 b"));
-        assert!(messages[2].contains("没有 WHERE"));
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert!(messages[0].contains("无法解析参数 b"));
+        assert!(messages[1].contains("没有 WHERE"));
     }
 
     #[test]
@@ -1796,7 +1774,7 @@ mod tests {
             }
         };
         for (path, text) in &files {
-            use openidea_plugin::language_features::{Injections, LanguageFeatures};
+            use openidea_plugin::language_features::LanguageFeatures;
             let language = if path.ends_with(".xml") {
                 "xml"
             } else {
@@ -1808,9 +1786,6 @@ mod tests {
                 version: 1,
                 text: text.clone(),
             };
-            run("injections", path, &|| {
-                crate::injection::MybatisInjections.injections(&doc);
-            });
             run("symbols", path, &|| {
                 crate::language::MybatisLanguage.document_symbols(&doc);
             });

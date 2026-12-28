@@ -103,6 +103,58 @@ fn a_dao_without_any_sql_is_not_a_mapper_in_the_panel() {
     assert!(snapshot["issues"].as_array().unwrap().is_empty());
 }
 
+/// 检查结果里只该有真的问题：误报多了，真问题就看不见。
+#[test]
+fn the_panel_reports_only_methods_that_really_lack_sql() {
+    let plus = "import com.baomidou.mybatisplus.core.mapper.BaseMapper;";
+    let user = format!(
+        "package a;\n{plus}\npublic interface UserMapper extends BaseMapper<User> {{\n  @Override int updateById(User u);\n  int mine();\n}}"
+    );
+    let parent = format!(
+        "package a;\n{plus}\npublic interface PlusBaseMapper<T> extends BaseMapper<T> {{\n  int deleteAll();\n}}"
+    );
+    // 别的模块里的同名 Mapper，没有 XML 也没有自己的方法。
+    let other =
+        format!("package b;\n{plus}\npublic interface UserMapper extends BaseMapper<User> {{}}");
+    let wrong =
+        format!("package a;\n{plus}\npublic interface OrderMapper extends BaseMapper<Order> {{}}");
+    let mock = project(
+        "/real",
+        &[
+            ("m1/src/a/UserMapper.java", &user),
+            ("m1/src/a/PlusBaseMapper.java", &parent),
+            ("m2/src/b/UserMapper.java", &other),
+            ("m1/src/a/OrderMapper.java", &wrong),
+            (
+                "m1/r/UserMapper.xml",
+                "<mapper namespace=\"a.UserMapper\">\n</mapper>",
+            ),
+            (
+                "m1/r/OrderMapper.xml",
+                "<mapper namespace=\"typo.OrderMapper\">\n</mapper>",
+            ),
+        ],
+    );
+    let snapshot = build_snapshot(&mock.invocation(), true);
+    let issues: Vec<_> = snapshot["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| {
+            let path = i["path"].as_str().unwrap();
+            let line = i["range"]["start"]["line"].as_u64().unwrap();
+            (i["code"].as_str().unwrap(), &path["/real/".len()..], line)
+        })
+        .collect();
+    assert_eq!(
+        issues,
+        [
+            ("MB101", "m1/src/a/OrderMapper.java", 2),
+            ("MB103", "m1/src/a/UserMapper.java", 4),
+        ]
+    );
+}
+
 #[test]
 fn the_panel_says_when_the_list_is_cut() {
     let files: Vec<_> = (0..=MAX_MAPPERS)

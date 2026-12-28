@@ -32,60 +32,6 @@ impl Annotation {
             (key == name).then_some(value)
         })
     }
-
-    /// `value` 里每个字符串的内容在文件里的位置；`{"a", "b"}`、`"a" + "b"` 和文本块都可以。
-    pub fn value_literals(&self) -> Vec<(usize, usize)> {
-        let Some(value) = self.raw_arg("value") else {
-            return Vec::new();
-        };
-        // 参数原文紧挨着注解末尾的右括号。
-        let args = self.end - 1 - self.args.len();
-        let base = args + (value.as_ptr() as usize - self.args.as_ptr() as usize);
-        string_literals(value)
-            .into_iter()
-            .map(|(start, end)| (base + start, base + end))
-            .collect()
-    }
-}
-
-/// 字符串字面量内容的位置；注释里的引号不算，没写完的字符串不要。
-fn string_literals(text: &str) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    let mut at = 0;
-    while let Some(ch) = text[at..].chars().next() {
-        let rest = &text[at..];
-        let (open, close) = if rest.starts_with("//") {
-            ("//", "\n")
-        } else if rest.starts_with("/*") {
-            ("/*", "*/")
-        } else if rest.starts_with("\"\"\"") {
-            ("\"\"\"", "\"\"\"")
-        } else if ch == '"' {
-            ("\"", "\"")
-        } else if ch == '\'' {
-            ("'", "'")
-        } else {
-            at += ch.len_utf8();
-            continue;
-        };
-        let start = at + open.len();
-        let mut escaped = false;
-        let end = text[start..].char_indices().find(|&(i, c)| {
-            if escaped || c == '\\' {
-                escaped = !escaped;
-                return false;
-            }
-            text[start + i..].starts_with(close)
-        });
-        let Some(end) = end.map(|(i, _)| start + i) else {
-            break;
-        };
-        if ch == '"' {
-            out.push((start, end));
-        }
-        at = end + close.len();
-    }
-    out
 }
 
 fn is_identifier(text: &str) -> bool {
@@ -274,6 +220,8 @@ pub struct JavaType {
     pub fqn: String,
     pub name_start: usize,
     pub name_end: usize,
+    /// 带类型参数，比如 `BaseDao<T>`。
+    pub generic: bool,
     pub annotations: Vec<Annotation>,
     /// 父类和接口的简单类名。
     pub supertypes: Vec<String>,
@@ -396,6 +344,7 @@ pub fn parse_java(text: &str) -> Option<JavaType> {
         fqn,
         name_start: after,
         name_end,
+        generic: masked[skip_ws(&masked, name_end)..].starts_with('<'),
         annotations,
         supertypes,
         superclass,
@@ -1143,22 +1092,6 @@ public class Holder {
             parse_java("public record Dto(Long id) {\n  public Dto {\n    check(id);\n  }\n}")
                 .unwrap();
         assert_eq!(java.fields.len(), 1, "紧凑构造器不是字段");
-    }
-
-    #[test]
-    fn the_strings_of_an_annotation_value_are_located() {
-        let text = "interface M {\n  @Select(value = {\"a \\\"b\\\"\" + \"c\", /* \"x\" */ \"\"\"\n  d \"e\"\n  \"\"\"}, databaseId = \"mysql\")\n  int a();\n  @Select(\"中\") int b();\n  @Select int c();\n}";
-        let java = parse_java(text).unwrap();
-        let literals = |method: usize| -> Vec<&str> {
-            java.methods[method].annotations[0]
-                .value_literals()
-                .into_iter()
-                .map(|(start, end)| &text[start..end])
-                .collect()
-        };
-        assert_eq!(literals(0), ["a \\\"b\\\"", "c", "\n  d \"e\"\n  "]);
-        assert_eq!(literals(1), ["中"]);
-        assert!(literals(2).is_empty());
     }
 
     #[test]

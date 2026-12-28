@@ -2,7 +2,7 @@
 use std::cell::Cell;
 
 use openidea_plugin::indexing::DocumentIndexer;
-use openidea_plugin::language_features::{Injections, LanguageFeatures};
+use openidea_plugin::language_features::LanguageFeatures;
 use openidea_plugin::mock::MockHost;
 use openidea_plugin::providers::{Document, Providers, RenameProvider};
 use openidea_plugin::search::SearchProvider;
@@ -236,6 +236,51 @@ fn a_half_written_xml_does_not_make_every_method_incomplete() {
     assert!(java_findings(&[(JAVA, &java), (XML, xml)]).is_empty());
 }
 
+/// MyBatis-Plus 给每个 Mapper 注入内置方法，接口为了加注解重新声明一遍时不用写 SQL。
+#[test]
+fn a_redeclared_built_in_method_needs_no_sql() {
+    let methods = "  @Override\n  @DataPermission\n  int updateById(@Param(\"et\") User user);\n  int mine();";
+    let import = "import com.baomidou.mybatisplus.core.mapper.BaseMapper;";
+    let interface = |import: &str, parent: &str| {
+        format!(
+            "package a;\n{import}\npublic interface UserMapper extends {parent} {{\n{methods}\n}}"
+        )
+    };
+    let plus = (
+        "/p/a/BaseMapperPlus.java",
+        "package a;\nimport com.baomidou.mybatisplus.core.mapper.BaseMapper;\npublic interface BaseMapperPlus<T, V> extends BaseMapper<T> {\n  List<V> listVo();\n}",
+    );
+    for java in [
+        interface(import, "BaseMapper<User>"),
+        interface("", "BaseMapperPlus<User, UserVo>"),
+        // 父接口在依赖包里，看不到它继承了什么。
+        interface("import lib.BaseMapperX;", "BaseMapperX<User>"),
+    ] {
+        let found = java_findings(&[(JAVA, &java), plus]);
+        assert_eq!(found.len(), 1, "{java}\n{found:?}");
+        assert!(found[0].contains("mine"), "{found:?}");
+
+        let _host = host(&[(JAVA, &java), plus]);
+        let doc = doc(JAVA, &java);
+        let actions = |word: &str| -> Vec<String> {
+            let at = caret(&java, word, word);
+            let found = FeatureProvider.code_actions(&doc, Range::new(at, at));
+            found.into_iter().filter_map(|a| a.data).collect()
+        };
+        assert!(
+            actions("updateById").is_empty(),
+            "{:?}",
+            actions("updateById")
+        );
+        assert_eq!(actions("mine"), ["generate-xml:mine"]);
+    }
+    // 不是 MyBatis-Plus 的接口，同名方法照样要有 SQL。
+    let plain = mapper(methods);
+    assert_eq!(java_findings(&[(JAVA, &plain)]).len(), 2);
+    // 公共父接口的语句在子接口的 XML 里，或由注入器提供。
+    assert!(java_findings(&[plus]).is_empty());
+}
+
 #[test]
 fn mapstruct_and_spring_data_interfaces_are_not_checked() {
     for java in [
@@ -305,7 +350,7 @@ fn a_write_without_where_is_reported_only_when_certain() {
 fn segments_of_a_wrapper_are_not_pasted_text() {
     let java = mapper("  int x(@Param(\"ew\") Wrapper<User> ew, @Param(\"s\") String s);");
     let xml = mapper_xml(
-        "<select id=\"x\">SELECT ${ew.sqlSelect} FROM t ${ew.customSqlSegment} ORDER BY ${s}</select>",
+        "<select id=\"x\">SELECT ${ew.sqlSelect}, '${@a.Type@USER.getValue()}' FROM t ${ew.getCustomSqlSegment()} ${ew.customSqlSegment} ${ew.getCustomSqlSegment} ORDER BY ${s}</select>",
     );
     let found = xml_findings(&[(JAVA, &java), (XML, &xml)]);
     assert_eq!(found, [("raw-interpolation".to_owned(), "${s}".to_owned())]);
@@ -565,6 +610,18 @@ fn an_inherited_statement_goes_to_the_parent_interface() {
     assert_eq!(found, [("/p/a/CommonMapper.java".into(), 3)]);
 }
 
+/// 表名、列名和关键字由 OpenIDEA 提示；插件再加一份固定的关键字，会排到表名前面。
+#[test]
+fn sql_files_get_no_keywords_from_the_plugin() {
+    let _host = host(&[]);
+    let sql = Document {
+        language: "sql".into(),
+        ..doc("/p/a.sql", "select * from t")
+    };
+    let end = Position::new(0, 15);
+    assert!(FeatureProvider.completion(&sql, end, None).is_empty());
+}
+
 #[test]
 fn completion_after_a_select_key_belongs_to_the_insert() {
     let java = mapper(
@@ -798,52 +855,6 @@ fn indexed_references_cover_the_id_only() {
     assert!(defined("a.UserMapper#map:m") && defined("a.UserMapper#sql:cols"));
 }
 
-// ---------------------------------------------------------------- 高亮
-
-fn highlighted(path: &str, text: &str) -> Vec<String> {
-    let doc = doc(path, text);
-    let doc = openidea_plugin::language_features::Document {
-        path: doc.path,
-        language: doc.language,
-        version: 1,
-        text: doc.text,
-    };
-    let offset = |at| openidea_plugin::text::offset(text, at).unwrap();
-    crate::injection::MybatisInjections
-        .injections(&doc)
-        .into_iter()
-        .map(|i| text[offset(i.range.start)..offset(i.range.end)].to_owned())
-        .collect()
-}
-
-#[test]
-fn sql_in_xml_is_highlighted_without_markup() {
-    let xml = mapper_xml(
-        "<select id=\"x\">select 1 from t <if test=\"ids != null and ids.size() > 0\">and id in (1)</if> <!-- a > b --> <![CDATA[ and a > 1 and b < 2 ]]></select>",
-    );
-    assert_eq!(
-        highlighted(XML, &xml),
-        ["select 1 from t ", "and id in (1)", " and a > 1 and b < 2 "]
-    );
-}
-
-#[test]
-fn sql_in_annotations_is_highlighted_in_every_form() {
-    let java = mapper(
-        "  @Select(\"\"\"\n    select id\n    from t\n    \"\"\")\n  int a();\n  @Update(value = \"update t \" + \"set a = 1 where b < 3\", databaseId = \"mysql\")\n  int b();\n  @Select({\"<script>\", \"select 中 from t\", \"<if test=\\\"n > 1\\\">and b = 1</if>\", \"</script>\"})\n  int c();\n  @SelectProvider(P.class)\n  int d();",
-    );
-    assert_eq!(
-        highlighted(JAVA, &java),
-        [
-            "\n    select id\n    from t\n    ",
-            "update t ",
-            "set a = 1 where b < 3",
-            "select 中 from t",
-            "and b = 1",
-        ]
-    );
-}
-
 // ---------------------------------------------------------------- 搜索与速度
 
 #[test]
@@ -973,9 +984,6 @@ fn timings_on_large_mappers() {
             call();
             println!("  {what}: {:.1?}", started.elapsed());
         };
-        time("injections", &|| {
-            crate::injection::MybatisInjections.injections(&lang);
-        });
         time("index", &|| {
             crate::index::MybatisIndexer.index(&index);
         });

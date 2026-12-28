@@ -8,7 +8,6 @@ mod features;
 mod file_icons;
 mod format;
 mod index;
-mod injection;
 mod java;
 mod language;
 mod project;
@@ -365,16 +364,6 @@ impl openidea_plugin::providers::RenameProvider for MybatisX {
     }
 }
 
-impl openidea_plugin::language_features::Injections for MybatisX {
-    fn injections(
-        &mut self,
-        doc: &openidea_plugin::language_features::Document,
-    ) -> Vec<openidea_plugin::language_features::Injection> {
-        let mut provider = injection::MybatisInjections;
-        provider.injections(doc)
-    }
-}
-
 fn counterpart(ctx: &Invocation) -> Result<String, Error> {
     let editor = ctx.editor().ok_or_else(|| {
         Error::Invalid(tr!(
@@ -726,8 +715,7 @@ register_plugin!(
     diagnostics,
     language_features,
     search,
-    rename,
-    injections
+    rename
 );
 
 #[cfg(test)]

@@ -678,12 +678,7 @@ pub(crate) fn build_snapshot(ctx: &Invocation, refresh: bool) -> Value {
                 ));
             }
             None => {
-                for method in mapper
-                    .java
-                    .methods
-                    .iter()
-                    .filter(|method| method.is_abstract() && !method.has_annotation_sql())
-                {
+                for method in crate::project::methods_to_write(&project, &mapper.java) {
                     issues.push(issue_json(
                         &mapper.java_path,
                         &mapper.java_text,
@@ -699,12 +694,7 @@ pub(crate) fn build_snapshot(ctx: &Invocation, refresh: bool) -> Value {
                 }
             }
             Some(xml) => {
-                for method in mapper
-                    .java
-                    .methods
-                    .iter()
-                    .filter(|method| method.is_abstract() && !method.has_annotation_sql())
-                {
+                for method in crate::project::methods_to_write(&project, &mapper.java) {
                     if !mapper.has_statement(&method.name) {
                         issues.push(issue_json(
                             &mapper.java_path,

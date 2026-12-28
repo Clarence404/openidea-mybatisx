@@ -35,11 +35,11 @@ optional = [
 "clipboard" = "Copies restored or rendered SQL and converted camelCase names to the clipboard when the user asks for it."
 
 [[contributes.providers]]
-kinds = ["completion", "definition", "code-actions", "diagnostics", "document-symbols", "rename", "injections"]
+kinds = ["completion", "definition", "code-actions", "diagnostics", "document-symbols", "rename"]
 languages = ["java"]
 
 [[contributes.providers]]
-kinds = ["completion", "definition", "code-actions", "diagnostics", "formatting", "document-symbols", "rename", "injections", "gutter-actions"]
+kinds = ["completion", "definition", "code-actions", "diagnostics", "formatting", "document-symbols", "rename", "gutter-actions"]
 languages = ["xml"]
 
 [[contributes.providers]]

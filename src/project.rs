@@ -203,10 +203,19 @@ pub fn load_mapper(project: &Project, java_path: &str, all: &MapperXmls) -> Opti
         .map_or(&[][..], Vec::as_slice);
     let linked = paths.first();
     // namespace 写错时按同名文件找，供检查提示；此时不算关联上。
+    // 那个 namespace 有自己的接口时没有写错，只是别的模块或包里也有同名的 Mapper。
     let path = linked.or_else(|| {
         let suffix = format!("/{}.xml", java.name);
-        let mut paths = all.by_namespace.values().flatten();
-        paths.find(|p| p.ends_with(&suffix))
+        let has_interface = |namespace: &str| {
+            let file = format!("**/{}.java", namespace.replace('.', "/"));
+            project
+                .find_files(&file, 1)
+                .is_ok_and(|found| !found.is_empty())
+        };
+        all.by_namespace.iter().find_map(|(namespace, paths)| {
+            let path = paths.iter().find(|p| p.ends_with(&suffix))?;
+            (!has_interface(namespace)).then_some(path)
+        })
     });
     let other_statements = paths
         .iter()
@@ -743,6 +752,36 @@ impl MapperMethods {
             && self.find(name).is_none()
             && !(self.base_mapper && BASE_MAPPER_METHODS.contains(&name))
     }
+}
+
+/// 接口里要自己写 SQL 的方法：抽象的、没有 SQL 注解，也没有别人提供。
+///
+/// - MyBatis-Plus 给每个 Mapper 注入内置方法。接口为了加注解重新声明一遍时，再写一条语句反而会顶掉它。
+/// - 带类型参数的是公共父接口，SQL 在子接口的 XML 里，或由注入器提供。
+pub fn methods_to_write<'a>(project: &Project, java: &'a JavaType) -> Vec<&'a Method> {
+    if java.generic {
+        return Vec::new();
+    }
+    let built_in = |m: &Method| BASE_MAPPER_METHODS.contains(&m.name.as_str());
+    let mut methods: Vec<&Method> = java
+        .methods
+        .iter()
+        .filter(|m| m.is_abstract() && !m.has_annotation_sql())
+        .collect();
+    // 查父接口要读文件，有同名方法时才查。
+    if methods.iter().any(|m| built_in(m)) {
+        let mapper = JavaFile {
+            path: String::new(),
+            text: String::new(),
+            java: java.clone(),
+        };
+        let parents = MapperMethods::of(project, mapper);
+        // 父接口在依赖包里时看不到它继承了什么，多半也是 `BaseMapper`。
+        if parents.base_mapper || parents.incomplete {
+            methods.retain(|m| !built_in(m));
+        }
+    }
+    methods
 }
 
 fn is_mybatis_plus(java: &JavaType) -> bool {
