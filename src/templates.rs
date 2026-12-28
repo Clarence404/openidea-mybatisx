@@ -87,13 +87,20 @@ public class {{class}}Controller {
     public {{class}}Controller({{class}}Service service) {
         this.service = service;
     }
-
-    @GetMapping("/{id}")
-    public {{entity}} getById(@PathVariable Long id) {
-        return service.getById(id);
-    }
-}
+{{getById}}}
 "#;
+
+/// 控制器里按主键查询的接口；没有单一主键的表不生成。
+pub fn get_by_id(entity: &str, id_type: &str) -> String {
+    format!(
+        r#"
+    @GetMapping("/{{id}}")
+    public {entity} getById(@PathVariable {id_type} id) {{
+        return service.getById(id);
+    }}
+"#
+    )
+}
 
 /// 模板注释的英文写法；`接口。` 是前两条的结尾，放在最后。
 const COMMENTS_EN: [(&str, &str); 4] = [
@@ -185,12 +192,64 @@ pub fn reset(kind: &str) -> Result<(), Error> {
     host::storage::delete(&storage_key(kind))
 }
 
+/// 替换 `{{变量}}`，认不出的原样保留。只扫一遍：表注释里写的 `{{…}}` 不会被当成变量。
 pub fn render(template: &str, values: &BTreeMap<String, String>) -> String {
-    let mut out = template.to_owned();
-    for (key, value) in values {
-        out = out.replace(&format!("{{{{{key}}}}}"), value);
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find("{{") {
+        out.push_str(&rest[..open]);
+        rest = &rest[open..];
+        let value = rest
+            .find("}}")
+            .and_then(|close| Some((close, values.get(&rest[2..close])?)));
+        match value {
+            Some((close, value)) => {
+                out.push_str(value);
+                rest = &rest[close + 2..];
+            }
+            None => {
+                out.push('{');
+                rest = &rest[1..];
+            }
+        }
     }
-    out
+    out + rest
+}
+
+/// 表 `service`、`mapper` 的实体和模板里的 `@Service`、`@Mapper` 同名，两个 import 不能并存，
+/// 注解改写成全限定名。用户保存的模板也一样处理。
+pub fn resolve_clashes(text: &str, entity: &str) -> String {
+    let simple = entity.rsplit('.').next().unwrap_or(entity);
+    let imported = |line: &str| -> Option<String> {
+        let name = line.trim().strip_prefix("import ")?.strip_suffix(';')?;
+        Some(name.trim().to_owned())
+    };
+    let imports: Vec<_> = text.lines().filter_map(imported).collect();
+    let other = imports
+        .iter()
+        .find(|name| *name != entity && name.rsplit('.').next() == Some(simple));
+    let Some(other) = other.filter(|_| imports.iter().any(|name| name == entity)) else {
+        return text.to_owned();
+    };
+    let kept: String = text
+        .split_inclusive('\n')
+        .filter(|line| imported(line).as_ref() != Some(other))
+        .collect();
+    let mut out = String::with_capacity(kept.len());
+    let mut rest = kept.as_str();
+    let annotation = format!("@{simple}");
+    while let Some(at) = rest.find(&annotation) {
+        let after = &rest[at + annotation.len()..];
+        out.push_str(&rest[..at]);
+        let whole = !after.starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '.');
+        out.push_str(&if whole {
+            format!("@{other}")
+        } else {
+            annotation.clone()
+        });
+        rest = after;
+    }
+    out + rest
 }
 
 pub fn sample_values(kind: &str) -> BTreeMap<String, String> {
@@ -202,6 +261,9 @@ pub fn sample_values(kind: &str) -> BTreeMap<String, String> {
     values.insert("table".into(), "demo".into());
     values.insert("route".into(), "demo".into());
     values.insert("author".into(), "demo".into());
+    values.insert("comment".into(), tr!("示例表", "Demo table"));
+    values.insert("idType".into(), "Long".into());
+    values.insert("getById".into(), get_by_id("Demo", "Long"));
     values.insert("imports".into(), "import lombok.Data;\n".into());
     values.insert("annotations".into(), "@Data\n@TableName(\"demo\")\n".into());
     values.insert(

@@ -3,6 +3,7 @@
 mod i18n;
 mod codegen;
 mod diagnostics;
+mod dialect;
 mod features;
 mod file_icons;
 mod format;
@@ -479,6 +480,12 @@ fn generate_xml(ctx: &Invocation) -> Result<String, Error> {
             "This file is not a Java type"
         ))
     })?;
+    if !java.is_mapper() {
+        return Err(Error::Invalid(tr!(
+            "当前文件不是 Mapper 接口",
+            "This file is not a mapper interface"
+        )));
+    }
     let path = codegen::ensure_mapper_xml(&project, &editor.path(), &java)?;
     host::open_location(&path, 0, 0)?;
     Ok(tr!("已生成 {path}", "Generated {path}"))
@@ -626,19 +633,19 @@ fn generate_code(ctx: &Invocation, arg: Option<&str>) -> Result<String, Error> {
     let project = ctx
         .project()
         .ok_or_else(|| Error::Invalid(tr!("没有打开的项目", "No project is open")))?;
+    // 要连数据库读表结构，远程的库可能超过普通命令的 5 秒。
+    let _task = host::begin_task(
+        &tr!("从数据库生成代码", "Generating code from the database"),
+        false,
+    );
     let settings = GenSettings::load();
+    let (source_id, schema) = choose_source(&project)?;
     let table = match arg {
         Some(v) if !v.trim().is_empty() => v.trim().to_owned(),
-        _ => choose_table(&project)?,
+        _ => choose_table(&project, &source_id, &schema)?,
     };
-    let (source_id, schema) = choose_source(&project)?;
-    let schema_info = project.database_table_schema(&openidea_plugin::DatabaseTableRef {
-        source_id,
-        catalog: None,
-        schema,
-        table: table.clone(),
-    })?;
-    let files = codegen::generate_from_table(&project, &table, &schema_info.columns, &settings)?;
+    let table = codegen::Table::read(&project, &source_id, &schema, &table)?;
+    let files = codegen::generate_from_table(&project, &table, &settings)?;
     host::notify(
         NotificationLevel::Info,
         &tr!("MyBatisX 代码生成", "MyBatisX code generation"),
@@ -647,9 +654,8 @@ fn generate_code(ctx: &Invocation, arg: Option<&str>) -> Result<String, Error> {
     Ok(files.join("\n"))
 }
 
-fn choose_table(project: &Project) -> Result<String, Error> {
-    let (source_id, schema) = choose_source(project)?;
-    let tables = project.database_tables(&source_id, &schema)?;
+fn choose_table(project: &Project, source_id: &str, schema: &str) -> Result<String, Error> {
+    let tables = project.database_tables(source_id, schema)?;
     let items: Vec<openidea_plugin::PickItem> = tables
         .iter()
         .map(|t| {
