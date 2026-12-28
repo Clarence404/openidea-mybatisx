@@ -105,14 +105,67 @@ fn a_method_whose_parameters_do_not_fit_its_name_is_left_to_the_user() {
     let xml = new_xml(
         &project,
         "  List<Order> selectByStatus(OrderQuery query);
-  List<Order> selectByOrderNoAndStatus(@Param(\"a\") Integer a, @Param(\"b\") String b);
-  List<Order> selectByStatusAndId(@Param(\"id\") Long id, @Param(\"st\") Integer st);
+  List<Order> selectByOrderNoAndStatus(String a, String b);
+  List<Order> selectByStatusAndId(@Param(\"id\") Long id, @Param(\"st\") List<Integer> st);
   List<Order> selectByStatusIn(Integer status);
   List<Order> selectByIdBeforeAndIdAfter(Order order);
   List<Order> selectAll(Long tenantId);
   int insertAll(List<Order> orders);",
     );
     assert_eq!(xml.matches("TODO").count(), 7, "{xml}");
+}
+
+/// 名字、类型都能说明参数对应谁，写的顺序不能。
+#[test]
+fn parameters_are_matched_by_name_then_by_type_then_in_order() {
+    let (_mock, project) = with_entity(
+        "package a.entity;\n@TableName(\"t_order\")\npublic class Order {\n  @TableId\n  private Long id;\n  private String orderNo;\n  private Integer status;\n  private Long buyerId;\n}",
+    );
+    for (method, parts) in [
+        (
+            "int updateStatusById(Long orderId, Integer state)",
+            ["status = #{state,", "id = #{orderId,"],
+        ),
+        (
+            "int updateStatusById(long id, int state)",
+            ["status = #{state,", "id = #{id,"],
+        ),
+        (
+            "List<Order> selectByOrderNoAndStatus(@Param(\"a\") Integer a, @Param(\"b\") String b)",
+            ["order_no = #{b,", "status = #{a,"],
+        ),
+        (
+            "List<Order> selectByBuyerIdInAndStatusIn(List<Integer> states, List<Long> buyers)",
+            [
+                "buyer_id in <foreach collection=\"buyers\"",
+                "status in <foreach collection=\"states\"",
+            ],
+        ),
+        (
+            "List<Order> selectByIdAndBuyerId(Long buyerId, Long key)",
+            ["id = #{key,", "buyer_id = #{buyerId,"],
+        ),
+        // 两个都是 Long，类型说明不了谁是谁。
+        (
+            "List<Order> selectByStatusAndBuyerId(Long a, Long b)",
+            ["status = #{a,", "buyer_id = #{b,"],
+        ),
+        (
+            "List<Order> selectByIdBetween(Long from, Long to)",
+            ["between #{from,", "and #{to,"],
+        ),
+        (
+            "List<Order> selectByIdInAndStatus(int state, List ids)",
+            ["id in <foreach collection=\"ids\"", "status = #{state,"],
+        ),
+    ] {
+        let xml = new_xml(&project, &format!("  {method};"));
+        let xml = xml.split_whitespace().collect::<Vec<_>>().join(" ");
+        project.write_file(XML_PATH, "").unwrap();
+        for part in parts {
+            assert!(xml.contains(part), "{method}: {part} not in\n{xml}");
+        }
+    }
 }
 
 #[test]
@@ -145,6 +198,26 @@ fn a_declared_method_keeps_its_own_return_type() {
     }
     // 整行放不进 String，数量放不进 boolean。
     assert_eq!(xml.matches("TODO").count(), 2, "{xml}");
+}
+
+/// 多数据源、数据权限的注解写在方法上，不能混进 `resultType`。
+#[test]
+fn annotations_on_a_method_stay_out_of_its_result_type() {
+    let (_mock, project) = with_entity(ENTITY);
+    let xml = new_xml(
+        &project,
+        "  @DS(\"slave\") List<String> listNames();
+  @DataPermission({ @DataColumn(key = \"d\") })
+  List<Order> selectByStatus(Integer status);
+  @Options(timeout = 5) @Nullable Order selectOneById(Long id);",
+    );
+    for part in [
+        "<select id=\"listNames\" resultType=\"string\">",
+        "<select id=\"selectByStatus\" resultMap=\"BaseResultMap\">",
+        "<select id=\"selectOneById\" resultMap=\"BaseResultMap\">",
+    ] {
+        assert!(xml.contains(part), "{part} not in\n{xml}");
+    }
 }
 
 #[test]
@@ -218,6 +291,67 @@ fn the_command_adds_a_statement_to_a_closed_xml() {
     assert!(xml.ends_with("    </select>\r\n</mapper>\r\n"), "{xml}");
     assert!(!xml.replace("\r\n", "").contains('\n'), "{xml:?}");
     assert_eq!(mock.opened_locations()[0].1, 3);
+}
+
+/// 右键「生成 SQL 语句」只管光标所在的方法，不需要语句的方法说明原因，文件都不动。
+#[test]
+fn the_command_only_writes_a_statement_that_is_missing() {
+    let xml = "<mapper namespace=\"a.dao.OrderMapper\">\n</mapper>";
+    let source = mapper(
+        "  @Select(\"select 1\") int one();
+  @Override int updateById(Order order);
+  default int two() { return 2; }
+  selectByStatus
+
+  int countAll();",
+    );
+    for (needle, reason) in [
+        ("package a.dao", "光标不在 Mapper 方法内"),
+        ("OrderMapper extends", "光标不在 Mapper 方法内"),
+        ("one()", "one 的 SQL 已经写在注解里"),
+        ("updateById", "updateById 由 MyBatis-Plus 提供"),
+        ("two()", "two 有自己的方法体"),
+        ("selectByStatus", "selectByStatus 还没有写成方法"),
+    ] {
+        let (mock, project) = with_entity(ENTITY);
+        mock.add_file(XML_PATH, xml);
+        let at = crate::text::range(&source, source.find(needle).unwrap(), 0).start;
+        let caret = (at.line, at.character, at.line, at.character);
+        mock.open_editor(MAPPER_PATH, "java", &source, &[caret]);
+        let error = generate_statement_command(&mock.invocation())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(reason), "{needle}: {error}");
+        assert_eq!(project.read_file(XML_PATH).unwrap(), xml, "{needle}");
+        assert!(mock.opened_locations().is_empty());
+    }
+}
+
+#[test]
+fn the_command_opens_a_statement_in_another_xml_of_the_mapper() {
+    let (mock, project) = with_entity(ENTITY);
+    let own = "<mapper namespace=\"a.dao.OrderMapper\">\n</mapper>";
+    let other = "<mapper namespace=\"a.dao.OrderMapper\">\n\n<select id=\"countAll\" resultType=\"int\">select 1</select>\n</mapper>";
+    let other_path = "/p/src/main/resources/mapper/ext/OrderReport.xml";
+    mock.add_file(XML_PATH, own);
+    mock.add_file(other_path, other);
+    mock.on_search(move |_, _| {
+        Ok(openidea_plugin::TextSearch {
+            matches: vec![openidea_plugin::TextMatch {
+                location: openidea_plugin::Location {
+                    path: other_path.into(),
+                    range: Default::default(),
+                },
+                line: String::new(),
+            }],
+            limit_hit: false,
+        })
+    });
+    let source = mapper("  int countAll();");
+    mock.open_editor(MAPPER_PATH, "java", &source, &[(3, 8, 3, 8)]);
+    generate_statement_command(&mock.invocation()).unwrap();
+    assert_eq!(project.read_file(XML_PATH).unwrap(), own);
+    assert_eq!(mock.opened_locations(), [(other_path.into(), 2, 0)]);
 }
 
 #[test]
@@ -498,6 +632,7 @@ fn table(dialect: Dialect, name: &str, columns: &[DatabaseColumn]) -> Table {
         dialect,
         comment: None,
         columns: columns.to_vec(),
+        key_type: KeyType::Guess,
     }
 }
 
@@ -638,6 +773,138 @@ fn only_a_key_that_identifies_a_row_is_a_table_id() {
     assert!(!of(Dialect::MySql, &[filled]).contains("AUTO"));
     assert!(!of(Dialect::Oracle, &[key("ID", "NUMBER")]).contains("AUTO"));
     assert!(!of(Dialect::ClickHouse, &[key("id", "UInt32")]).contains("AUTO"));
+}
+
+/// 系统表里表示「由数据库生成」的那一项。
+fn generated_flag(driver: &str) -> &'static str {
+    match driver {
+        "mysql" => "CASE WHEN EXTRA LIKE '%auto_increment%' THEN 1 ELSE 0 END",
+        "postgres" => "CASE WHEN IS_IDENTITY = 'YES' THEN 1 ELSE 0 END",
+        _ => {
+            "COLUMNPROPERTY(OBJECT_ID(QUOTENAME(TABLE_SCHEMA) + '.' + QUOTENAME(TABLE_NAME)), COLUMN_NAME, 'IsIdentity')"
+        }
+    }
+}
+
+/// 读一张表并生成实体，返回 `@TableId` 那一行。`answer` 是系统表的回答，`files` 是项目里的文件，各一行。
+fn table_id(
+    mock: &MockHost,
+    driver: &str,
+    data_type: &str,
+    answer: Option<Option<&str>>,
+    files: &[(&str, &str)],
+) -> String {
+    // 搜索结果按 generation 缓存；测试宿主把它记在取项目的那一刻。
+    mock.bump_project_generation("/p");
+    let project = host::project_of("/p/x").unwrap();
+    let source = ConnectedDataSource {
+        source_id: "s".into(),
+        name: "s".into(),
+        driver: driver.into(),
+        database: Some("shop".into()),
+    };
+    mock.set_connected_data_sources("/p", vec![source]);
+    let at = DatabaseTableRef {
+        source_id: "s".into(),
+        catalog: None,
+        schema: "shop".into(),
+        table: "t_order".into(),
+    };
+    let info = DatabaseTableSchema {
+        columns: vec![column("id", data_type), column("name", "text")],
+        ..Default::default()
+    };
+    mock.set_database_table_schema("/p", &at, info);
+    if let Some(value) = answer {
+        let sql = format!(
+            "SELECT {} FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = 'shop' AND TABLE_NAME = 't_order' AND COLUMN_NAME = 'id'",
+            generated_flag(driver)
+        );
+        let result = openidea_plugin::DatabaseQueryResult {
+            rows: vec![vec![value.map(str::to_owned)]],
+            ..Default::default()
+        };
+        mock.set_database_query_result("/p", "s", &sql, result);
+    }
+    let files: Vec<_> = files
+        .iter()
+        .map(|(path, text)| (path.to_string(), text.to_string()))
+        .collect();
+    mock.on_search(move |query, _| {
+        let mut found = openidea_plugin::TextSearch::default();
+        for (path, line) in &files {
+            let included = query.include.iter().any(|glob| path.ends_with(&glob[1..]));
+            if included && line.contains(&query.pattern) {
+                found.matches.push(openidea_plugin::TextMatch {
+                    location: openidea_plugin::Location {
+                        path: path.clone(),
+                        range: Default::default(),
+                    },
+                    line: line.clone(),
+                });
+            }
+        }
+        Ok(found)
+    });
+    let table = Table::read(&project, "s", "shop", "t_order").unwrap();
+    let java = file(&project, &table, &settings(), "entity").content;
+    let line = java.lines().find(|line| line.contains("@TableId")).unwrap();
+    line.trim().to_owned()
+}
+
+const AUTO: &str = "@TableId(type = IdType.AUTO)";
+
+/// 宿主不说主键是不是自增，猜错了 insert 就插不进去。
+#[test]
+fn the_database_says_whether_it_generates_the_key() {
+    let (mock, _) = project();
+    for driver in ["mysql", "postgres", "sqlServer"] {
+        let of = |answer| table_id(&mock, driver, "bigint", Some(answer), &[]);
+        assert_eq!(of(Some("1")), AUTO, "{driver}");
+        assert_eq!(of(Some("0")), "@TableId", "{driver}");
+        // 数据库说不清，等于没问到。
+        assert_eq!(of(None), AUTO, "{driver}");
+    }
+    let no = Some(Some("0"));
+    // 雪花 id 放不进 int，全局配置是自增时不写 `type` 就是自增。
+    assert_eq!(
+        table_id(&mock, "mysql", "int", no, &[]),
+        "@TableId(type = IdType.INPUT)"
+    );
+    let auto = [("/p/a/application.yml", "      id-type: auto # 主键类型")];
+    assert_eq!(
+        table_id(&mock, "mysql", "bigint", no, &auto),
+        "@TableId(type = IdType.ASSIGN_ID)"
+    );
+    // 文字主键不是数据库生成的，不用问。
+    let text = table_id(&mock, "mysql", "varchar(32)", None, &[]);
+    assert_eq!(text, "@TableId");
+}
+
+/// 没有 `database.query` 权限、查询失败时。
+#[test]
+fn a_key_follows_the_entities_and_the_configuration_of_the_project() {
+    let (mock, _) = project();
+    let of =
+        |data_type: &str, files: &[(&str, &str)]| table_id(&mock, "mysql", data_type, None, files);
+    let entities = |line: &'static str| [("/p/a/A.java", line), ("/p/a/B.java", line)];
+    let assigned = entities("  @TableId(value = \"id\", type = IdType.ASSIGN_ID)");
+    let plain = entities("    @TableId");
+    let yml = |value: &'static str| [("/p/a/application-dev.yml", value)];
+    assert_eq!(of("bigint", &assigned), "@TableId(type = IdType.ASSIGN_ID)");
+    assert_eq!(of("bigint", &plain), "@TableId");
+    assert_eq!(of("bigint", &yml("idType: ASSIGN_ID")), "@TableId");
+    assert_eq!(of("bigint", &yml("id-type: AUTO")), "@TableId");
+    // 超过一半才算习惯。
+    let mixed = [assigned[0], plain[0], plain[1]];
+    assert_eq!(of("bigint", &mixed), "@TableId");
+    assert_eq!(of("bigint", &mixed[..2]), AUTO);
+    // int 主键放不下雪花 id，只能是自增；项目里什么都没有时也按自增。
+    assert_eq!(of("int", &assigned), AUTO);
+    assert_eq!(of("bigint", &[]), AUTO);
+    // 别的库也有叫这个名字的配置。
+    let other = yml("easy-es.global-config.id-type: customize");
+    assert_eq!(of("bigint", &other), AUTO);
 }
 
 #[test]

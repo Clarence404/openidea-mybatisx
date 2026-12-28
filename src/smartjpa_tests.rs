@@ -265,6 +265,131 @@ fn a_plain_mapper_takes_its_entity_and_columns_from_the_result_map() {
     drop(host);
 }
 
+/// 没有 MyBatis-Plus 的实体：关联对象、查询条件和列写在同一个类里，没有任何标记。
+fn members() -> (MockHost, Project) {
+    let host = MockHost::install();
+    host.set_project_root(Some("/p"));
+    for (path, text) in [
+        (
+            "domain/Member",
+            "package a.domain;\nimport a.enums.Level;\npublic class Member extends BaseEntity {\n  private Long memberId;\n  private String nickName;\n  private String phone;\n  private Level level;\n  private boolean checked;\n  private Dept dept;\n  private List<Role> roles;\n  private Long[] roleIds;\n  private byte[] photo;\n}",
+        ),
+        (
+            "domain/BaseEntity",
+            "package a.domain;\npublic class BaseEntity {\n  private String searchValue;\n  private String remark;\n  private Map<String, Object> params;\n}",
+        ),
+        ("domain/Dept", "package a.domain;\npublic class Dept {}"),
+        ("enums/Level", "package a.enums;\npublic enum Level { A }"),
+        (
+            "common/BaseMapper",
+            "package a.common;\npublic interface BaseMapper<T> {\n  int insert(T row);\n}",
+        ),
+    ] {
+        host.add_file(&format!("/p/src/main/java/a/{path}.java"), text);
+    }
+    (host, host::project_of("/p/x").unwrap())
+}
+
+fn member_columns(mapper: &str, xml: Option<&str>) -> Vec<String> {
+    let (_host, project) = members();
+    let mapping = mapping_for(&project, &parse_java(mapper).unwrap(), xml).unwrap();
+    mapping.columns.into_iter().map(|c| c.column).collect()
+}
+
+const MEMBER_MAPPER: &str = "package a.dao;\npublic interface MemberMapper {}";
+const ALL_ROWS: &str = "<result column=\"nick_name\" property=\"nickName\"/><result column=\"mobile\" property=\"phone\"/><result column=\"level\" property=\"level\"/>";
+
+fn member_map(rows: &str) -> String {
+    format!(
+        "<mapper namespace=\"a.dao.MemberMapper\"><resultMap id=\"MemberResult\" type=\"Member\"><id column=\"member_id\" property=\"memberId\"/>{rows}<association property=\"dept\" column=\"dept_id\" select=\"a.dao.DeptMapper.selectById\"/></resultMap></mapper>"
+    )
+}
+
+#[test]
+fn a_result_map_that_lists_everything_names_the_columns() {
+    let columns = ["member_id", "nick_name", "mobile", "level"];
+    let xml = member_map(ALL_ROWS);
+    assert_eq!(member_columns(MEMBER_MAPPER, Some(&xml)), columns);
+    // 同名的列可以不写，SQL 里用到了就也是列；差下划线的不会自动对应，多半是别的表的。
+    let sql = "<select id=\"list\">select m.REMARK, r.search_value from member m</select></mapper>";
+    let with_sql = member_columns(MEMBER_MAPPER, Some(&xml.replace("</mapper>", sql)));
+    assert_eq!(with_sql, [&columns[..], &["remark"]].concat());
+    // 从别的 resultMap 继承来的也算。
+    let detail = "<resultMap id=\"MemberDetail\" type=\"a.domain.Member\" extends=\"a.dao.MemberMapper.MemberResult\"><collection property=\"roles\" ofType=\"Role\"/></resultMap><resultMap id=\"MemberResult\"";
+    let xml = xml.replace("<resultMap id=\"MemberResult\"", detail);
+    assert_eq!(member_columns(MEMBER_MAPPER, Some(&xml)), columns);
+    // 继承自别的文件时看不全，只能去掉存不进列里的。
+    let xml = member_map(ALL_ROWS).replace("type=\"Member\"", "type=\"Member\" extends=\"b.Base\"");
+    let columns = member_columns(MEMBER_MAPPER, Some(&xml));
+    assert!(columns.contains(&"mobile".into()) && columns.contains(&"remark".into()));
+    assert!(!columns.contains(&"roles".into()), "{columns:?}");
+}
+
+/// 只写了几个字段的 resultMap，其余的靠 MyBatis 自动对应，不能当作不是列。
+#[test]
+fn columns_a_short_result_map_leaves_out_are_kept() {
+    let xml = member_map(
+        "<result column=\"mobile\" property=\"phone\"/><result column=\"level\" property=\"level\"/>",
+    );
+    let columns = [
+        "member_id",
+        "nick_name",
+        "mobile",
+        "level",
+        "checked",
+        "photo",
+        "search_value",
+        "remark",
+    ];
+    assert_eq!(member_columns(MEMBER_MAPPER, Some(&xml)), columns);
+}
+
+const OWN_BASE_MAPPER: &str = "package a.dao;\nimport a.common.BaseMapper;\nimport a.domain.Member;\npublic interface MemberMapper extends BaseMapper<Member> {\n  selectBy\n}";
+
+/// 不是列的属性不提示；写了要说明为什么，「和属性一致」说不通。
+#[test]
+fn a_property_that_is_not_a_column_is_not_offered() {
+    let (host, project) = members();
+    let path = "/p/src/main/java/a/dao/MemberMapper.java";
+    host.add_file(
+        "/p/src/main/resources/mapper/MemberMapper.xml",
+        &member_map(ALL_ROWS),
+    );
+    host.open_editor(path, "java", OWN_BASE_MAPPER, &[]);
+    let doc = host.provider_document().unwrap();
+    let java = parse_java(&doc.text).unwrap();
+    let at = doc.text.find("selectBy").unwrap() + "selectBy".len();
+    let items = completion(&doc, &java, at);
+    let offers = |part: &str| items.iter().any(|item| item.label.contains(part));
+    assert!(offers("Phone") && !offers("Dept") && !offers("SearchValue"));
+    for (name, reason) in [
+        ("selectByDept", "dept 不是列"),
+        ("selectPhoneByDeptIn", "dept 不是列"),
+        // 名字本身就不对，不能怪到 dept 头上。
+        ("selectByDeptName", "要与 Member 的属性一致"),
+    ] {
+        let source = OWN_BASE_MAPPER.replace("selectBy", name);
+        let error = edits(&project, path, &source, name).unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+    // `#{}` 里可以用全部属性。
+    let all = entity_mapping(&project, "a.domain.Member").unwrap();
+    assert_eq!(all.columns.len(), 12);
+}
+
+#[test]
+fn a_base_mapper_of_the_project_is_not_mybatis_plus() {
+    let columns = member_columns(OWN_BASE_MAPPER, None);
+    for field in ["dept", "roles", "role_ids", "params"] {
+        assert!(!columns.contains(&field.to_owned()), "{columns:?}");
+    }
+    assert!(columns.contains(&"level".to_owned()), "{columns:?}");
+    // MyBatis-Plus 把没标 `exist = false` 的字段都当作列，resultMap 没写的也一样。
+    let plus = OWN_BASE_MAPPER.replace("a.common.", "com.baomidou.mybatisplus.core.mapper.");
+    let xml = member_map("<result column=\"level\" property=\"level\"/>");
+    assert_eq!(member_columns(&plus, Some(&xml)).len(), 12);
+}
+
 #[test]
 fn annotation_sql_is_one_line_and_scripted_when_dynamic() {
     let sql = |name| annotation_sql(name, &blog()).unwrap();

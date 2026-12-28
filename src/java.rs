@@ -640,8 +640,8 @@ fn parse_members(
                     Some(close) => parse_params(text, masked, start + paren + 1, start + close),
                     None => Vec::new(),
                 };
-                let before = header_mask[..name_start].trim_end();
-                let return_type = clean_type(before);
+                // 注解也写在方法名前面，返回类型要从去掉注解的文字里取。
+                let return_type = clean_type(&cleaned[..name_start]);
                 methods.push(Method {
                     name: name.to_owned(),
                     return_type,
@@ -948,6 +948,24 @@ public class User {
         );
         assert_eq!(java.methods[0].params[0].binding(), "x");
         assert_eq!(java.methods[0].params[0].ty, "Long");
+    }
+
+    #[test]
+    fn an_annotated_method_keeps_a_clean_return_type() {
+        let java = parse_java(
+            "interface M {\n  @MapKey(\"id\")\n  Map<Long, User> a();\n  @DataPermission({ @DataColumn(key = \"d\", value = \"x\") })\n  Page<User> b(Page<User> page);\n  @Override\n  @Deprecated public int c(@Param(\"id\") Long id);\n  public @Nullable User d();\n  List<@NonNull User> e();\n}",
+        )
+        .unwrap();
+        let types: Vec<_> = java
+            .methods
+            .iter()
+            .map(|m| m.return_type.replace(' ', ""))
+            .collect();
+        assert_eq!(
+            types,
+            ["Map<Long,User>", "Page<User>", "int", "User", "List<User>"]
+        );
+        assert!(java.methods[0].annotation("MapKey").is_some());
     }
 
     #[test]

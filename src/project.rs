@@ -748,10 +748,28 @@ impl MapperMethods {
 
     /// 确实没有这个方法；看不全父接口时不下结论。
     pub fn lacks(&self, name: &str) -> bool {
-        !self.incomplete
-            && self.find(name).is_none()
-            && !(self.base_mapper && BASE_MAPPER_METHODS.contains(&name))
+        !self.incomplete && self.find(name).is_none() && !self.is_built_in(name)
     }
+
+    /// MyBatis-Plus 提供的方法，接口里也可以重新声明它来加注解。
+    pub fn is_built_in(&self, name: &str) -> bool {
+        self.base_mapper && BASE_MAPPER_METHODS.contains(&name)
+    }
+}
+
+/// 接口继承了 MyBatis-Plus 的 `BaseMapper<实体>`。父接口在 jar 里、看不全时也算；
+/// 不用 MyBatis-Plus 的项目自己写的 `BaseMapper` 不算。
+pub fn extends_plus(project: &Project, java: &JavaType) -> bool {
+    if java.base_mapper_entity.is_none() {
+        return false;
+    }
+    let mapper = JavaFile {
+        path: String::new(),
+        text: String::new(),
+        java: java.clone(),
+    };
+    let methods = MapperMethods::of(project, mapper);
+    methods.base_mapper || methods.incomplete
 }
 
 /// 接口里要自己写 SQL 的方法：抽象的、没有 SQL 注解，也没有别人提供。

@@ -5,12 +5,12 @@ use openidea_plugin::{DatabaseColumn, Error, Invocation, Project, TextEdit, host
 use serde_json::{Value, json};
 
 use crate::dialect::Dialect;
-use crate::java::{JavaType, Method, parse_java};
-use crate::project::{find_java_from, find_xml};
-use crate::smartjpa::Mapping;
+use crate::java::{Annotation, JavaType, Method, parse_java};
+use crate::project::{JavaFile, MapperMethods, cached_search, find_java_from, find_xml, find_xmls};
+use crate::smartjpa::{Mapping, Target, looks_generable, target};
 use crate::templates;
 use crate::text::{camel_to_snake, snake_to_camel};
-use crate::xml::parse_mapper;
+use crate::xml::{RefKind, parse_mapper};
 
 #[derive(Clone, Debug)]
 pub struct GenSettings {
@@ -492,6 +492,19 @@ pub struct Table {
     pub dialect: Dialect,
     pub comment: Option<String>,
     pub columns: Vec<DatabaseColumn>,
+    pub key_type: KeyType,
+}
+
+/// `@TableId` 的 `type` 写什么。
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum KeyType {
+    /// 数据库和项目都没说，按列的类型猜。
+    #[default]
+    Guess,
+    /// 不写，由 MyBatis-Plus 的全局配置决定。
+    Global,
+    /// `IdType` 里的一个名字。
+    Named(String),
 }
 
 impl Table {
@@ -518,16 +531,65 @@ impl Table {
             Dialect::MySql | Dialect::ClickHouse => source.database.as_deref(),
             _ => dialect.default_schema(),
         };
-        let schema = default
+        let other = default
             .filter(|default| !schema.is_empty() && !default.eq_ignore_ascii_case(schema))
             .map(|_| schema.to_owned());
-        Ok(Self {
+        let mut table = Self {
             name: table.to_owned(),
-            schema,
+            schema: other,
             dialect,
             comment: info.comment,
             columns: info.columns,
-        })
+            key_type: KeyType::Guess,
+        };
+        table.key_type = table.find_key_type(project, source_id, schema);
+        Ok(table)
+    }
+
+    /// 主键的值从哪来。数据库说了算，问不到时跟项目里的写法一致。
+    fn find_key_type(&self, project: &Project, source_id: &str, schema: &str) -> KeyType {
+        let Some(key) = self.key() else {
+            return KeyType::Guess;
+        };
+        let java = self.dialect.java_type(&key.data_type);
+        let generated = match java {
+            _ if is_sequence(key) => Some(true),
+            "java.lang.Long" | "java.lang.Integer" if key.default_value.is_none() => {
+                is_generated(project, source_id, schema, self, key)
+            }
+            "java.lang.Long" | "java.lang.Integer" | "java.lang.String" => Some(false),
+            _ => return KeyType::Guess,
+        };
+        let named = |name: &str| KeyType::Named(name.to_owned());
+        if generated == Some(true) {
+            return named("AUTO");
+        }
+        let global = global_id_type(project);
+        let is_auto = |ty: &KeyType| match ty {
+            KeyType::Named(name) => name == "AUTO",
+            KeyType::Global => global.as_deref() == Some("AUTO"),
+            KeyType::Guess => false,
+        };
+        let small = java == "java.lang.Integer";
+        let configured = global.is_some().then_some(KeyType::Global);
+        let usual = [usual_key_type(project), configured]
+            .into_iter()
+            .flatten()
+            .find(|ty| match ty {
+                KeyType::Named(name) if name.contains("UUID") => java == "java.lang.String",
+                // 雪花 id 放不进 int。
+                _ => !small || is_auto(ty),
+            });
+        if generated.is_none() {
+            return usual.unwrap_or_default();
+        }
+        // 数据库不生成，写成自增就插不进去。
+        match usual {
+            Some(usual) if !is_auto(&usual) => usual,
+            _ if small => named("INPUT"),
+            _ if is_auto(&KeyType::Global) => named("ASSIGN_ID"),
+            _ => KeyType::Global,
+        }
     }
 
     /// 能作 `@TableId` 的主键。联合主键没有：MyBatis-Plus 只认一个，标在其中一列上，
@@ -558,7 +620,107 @@ fn is_sequence(column: &DatabaseColumn) -> bool {
         .is_some_and(|value| value.to_ascii_lowercase().contains("nextval("))
 }
 
-/// 主键是不是自增。宿主不提供 MySQL 的 auto_increment，没有默认值的整数主键按自增处理。
+/// 数据库自己给这个主键赋值吗。宿主给的列信息里没有这一项，要另外查一次系统表；
+/// 没有 `database.query` 权限、查询失败都返回 `None`。
+fn is_generated(
+    project: &Project,
+    source_id: &str,
+    schema: &str,
+    table: &Table,
+    key: &DatabaseColumn,
+) -> Option<bool> {
+    let flag = match table.dialect {
+        Dialect::MySql => "CASE WHEN EXTRA LIKE '%auto_increment%' THEN 1 ELSE 0 END",
+        Dialect::Postgres => "CASE WHEN IS_IDENTITY = 'YES' THEN 1 ELSE 0 END",
+        Dialect::SqlServer => {
+            "COLUMNPROPERTY(OBJECT_ID(QUOTENAME(TABLE_SCHEMA) + '.' + QUOTENAME(TABLE_NAME)), COLUMN_NAME, 'IsIdentity')"
+        }
+        Dialect::ClickHouse => return Some(false),
+        _ => return None,
+    };
+    let text = |value: &str| {
+        let value = value.replace('\'', "''");
+        match table.dialect {
+            Dialect::MySql => format!("'{}'", value.replace('\\', "\\\\")),
+            _ => format!("'{value}'"),
+        }
+    };
+    let sql = format!(
+        "SELECT {flag} FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {} AND COLUMN_NAME = {}",
+        text(schema),
+        text(&table.name),
+        text(&key.name)
+    );
+    let found = project
+        .database_execute_query(source_id, &sql, Some(1))
+        .ok()?;
+    match found.rows.first()?.first()?.as_deref()? {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// 项目里的实体给 `@TableId` 写的 `type`，超过一半的才算习惯。
+fn usual_key_type(project: &Project) -> Option<KeyType> {
+    let mut count = BTreeMap::<KeyType, usize>::new();
+    for hit in cached_search(project, "@TableId", &["*.java"]).ok()? {
+        let Some((_, rest)) = hit.line.split_once("@TableId") else {
+            continue;
+        };
+        let args = match (rest.trim_start().strip_prefix('('), rest.split_once(')')) {
+            (Some(args), Some(_)) => args.split(')').next().unwrap_or(""),
+            // 分几行写的，看不出来。
+            (Some(_), None) => continue,
+            (None, _) => "",
+        };
+        let annotation = Annotation {
+            args: args.to_owned(),
+            ..Annotation::default()
+        };
+        let name = annotation
+            .arg("type")
+            .and_then(|ty| ty.rsplit('.').next())
+            .filter(|name| *name != "NONE");
+        let ty = name.map_or(KeyType::Global, |name| KeyType::Named(name.to_owned()));
+        *count.entry(ty).or_default() += 1;
+    }
+    let total: usize = count.values().sum();
+    count
+        .into_iter()
+        .find(|(_, n)| n * 2 > total)
+        .map(|(ty, _)| ty)
+}
+
+/// 配置文件里的 `mybatis-plus.global-config.db-config.id-type`，转成大写。
+fn global_id_type(project: &Project) -> Option<String> {
+    const TYPES: &[&str] = &[
+        "AUTO",
+        "NONE",
+        "INPUT",
+        "ASSIGN_ID",
+        "ASSIGN_UUID",
+        "ID_WORKER",
+        "ID_WORKER_STR",
+        "UUID",
+    ];
+    ["id-type", "idType"].iter().find_map(|key| {
+        let files = ["*.yml", "*.yaml", "*.properties"];
+        let found = cached_search(project, key, &files).ok()?;
+        found.iter().find_map(|hit| {
+            let (before, rest) = hit.line.split_once(key)?;
+            let value = rest.trim_start().strip_prefix([':', '='])?;
+            let value = value
+                .split('#')
+                .next()?
+                .trim_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
+                .to_uppercase();
+            (!before.contains('#') && TYPES.contains(&value.as_str())).then_some(value)
+        })
+    })
+}
+
+/// 主键是不是自增，只看列的类型：没有默认值的整数多半是。
 fn is_auto_key(column: &DatabaseColumn, dialect: Dialect) -> bool {
     let integer = matches!(
         dialect.java_type(&column.data_type),
@@ -803,13 +965,18 @@ fn entity_field(
         .then(|| java_string(quoted.as_ref().unwrap_or(&column.name)));
     if key {
         let annotation = names.of(&format!("{PLUS}.TableId"));
-        let auto = is_auto_key(column, table.dialect)
-            .then(|| format!("type = {}.AUTO", names.of(&format!("{PLUS}.IdType"))));
-        out.push_str(&match (written, auto) {
+        let id_type = match &table.key_type {
+            KeyType::Guess => is_auto_key(column, table.dialect).then_some("AUTO"),
+            KeyType::Global => None,
+            KeyType::Named(name) => Some(name.as_str()),
+        };
+        let id_type =
+            id_type.map(|name| format!("type = {}.{name}", names.of(&format!("{PLUS}.IdType"))));
+        out.push_str(&match (written, id_type) {
             (None, None) => format!("    @{annotation}\n"),
             (Some(name), None) => format!("    @{annotation}({name})\n"),
-            (None, Some(auto)) => format!("    @{annotation}({auto})\n"),
-            (Some(name), Some(auto)) => format!("    @{annotation}(value = {name}, {auto})\n"),
+            (None, Some(ty)) => format!("    @{annotation}({ty})\n"),
+            (Some(name), Some(ty)) => format!("    @{annotation}(value = {name}, {ty})\n"),
         });
     } else if let Some(name) = written {
         let annotation = names.of(&format!("{PLUS}.TableField"));
@@ -1287,38 +1454,86 @@ pub fn generate_statement_command(ctx: &Invocation) -> Result<String, Error> {
         .first()
         .and_then(|r| crate::text::byte_at(&doc.text, r.start))
         .unwrap_or(0);
+    // 没写成声明的名字会被并进下一个方法。
+    if let Some(Target::Bare(start, end)) = target(&doc.text, &java, byte)
+        && looks_generable(&doc.text[start..end])
+    {
+        return Err(Error::Invalid(tr!(
+            "{} 还没有写成方法，请用 Alt+Enter 里的「按方法名生成 SQL」",
+            "{} is not a method yet. Use Alt+Enter, Generate SQL from the method name",
+            &doc.text[start..end]
+        )));
+    }
+    let mapper = JavaFile {
+        path: editor.path(),
+        text: doc.text,
+        java,
+    };
+    let java = &mapper.java;
     let method = java
         .methods
         .iter()
         .find(|m| byte >= m.start && byte <= m.end)
-        .or_else(|| java.methods.iter().find(|m| m.is_abstract()))
         .ok_or_else(|| {
             Error::Invalid(tr!(
                 "光标不在 Mapper 方法内",
                 "The caret is not in a mapper method"
             ))
         })?;
-    let had_xml = find_xml(&project, &java).0.is_some();
-    let (xml_path, edits) = generate_statement_edits(&project, &editor.path(), &java, method)?;
+    // 同一个 namespace 的任何一个 XML 里有，就不能再写一条，否则 MyBatis 启动不了。
+    let files = find_xmls(&project, &java.fqn);
+    if let Some((file, node)) = files.with_id(RefKind::Statement, &method.name).next() {
+        let line = crate::text::line_of(&file.text, node.start);
+        host::open_location(&file.path, line, 0)?;
+        return Ok(tr!(
+            "语句已在 XML 中：{}",
+            "The statement is already in the XML: {}",
+            method.name
+        ));
+    }
+    if let Some(reason) = needs_no_statement(&project, &mapper, method) {
+        return Err(Error::Invalid(reason));
+    }
+    let (xml_path, edits) = generate_statement_edits(&project, &mapper.path, java, method)?;
+    // 新建的 XML 里已经有这条语句，没有编辑。
     if !edits.is_empty() {
         change_file(&project, &xml_path, &edits)?;
     }
-    // 新建的 XML 里已经有这条语句，没有编辑。
-    let created = !had_xml || !edits.is_empty();
     let text = project.read_file(&xml_path)?;
     let line = parse_mapper(&text)
         .and_then(|xml| xml.statement(&method.name).map(|s| s.start))
         .map_or(0, |at| crate::text::line_of(&text, at));
     host::open_location(&xml_path, line, 0)?;
-    Ok(if created {
-        tr!("已生成语句：{}", "Generated the statement {}", method.name)
-    } else {
-        tr!(
-            "语句已在 XML 中：{}",
-            "The statement is already in the XML: {}",
-            method.name
-        )
-    })
+    Ok(tr!(
+        "已生成语句：{}",
+        "Generated the statement {}",
+        method.name
+    ))
+}
+
+/// 不需要 XML 语句的方法，说明为什么。写了的话 MyBatis 启动不了，或者会替换掉 MyBatis-Plus 的实现。
+fn needs_no_statement(project: &Project, mapper: &JavaFile, method: &Method) -> Option<String> {
+    let name = &method.name;
+    if method.has_annotation_sql() {
+        return Some(tr!(
+            "{name} 的 SQL 已经写在注解里，不需要 XML 语句",
+            "The SQL of {name} is in its annotation, so it needs no XML statement"
+        ));
+    }
+    if !method.is_abstract() {
+        return Some(tr!(
+            "{name} 有自己的方法体，不需要 XML 语句",
+            "{name} has a body, so it needs no XML statement"
+        ));
+    }
+    MapperMethods::of(project, mapper.clone())
+        .is_built_in(name)
+        .then(|| {
+            tr!(
+                "{name} 由 MyBatis-Plus 提供，写进 XML 会替换掉它",
+                "MyBatis-Plus provides {name}, and a statement in the XML would replace it"
+            )
+        })
 }
 
 pub fn generate_param_command(ctx: &Invocation) -> Result<String, Error> {
@@ -1365,6 +1580,7 @@ mod tests {
             dialect: Dialect::Postgres,
             comment: None,
             columns: columns.to_vec(),
+            key_type: KeyType::Guess,
         }
     }
 

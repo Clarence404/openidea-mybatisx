@@ -42,6 +42,9 @@
 - 条件后缀：`Equals Is Between LessThan LessThanEqual GreaterThan GreaterThanEqual Before After IsNull IsNotNull NotNull
   Like NotLike StartWith EndWith Containing Not In NotIn True False IgnoreCase`，用 `And`、`Or` 连接。
 - 实体取自 `BaseMapper<实体>`，没有时取 XML 里的 `resultMap`。父类字段也算。
+- 不用 MyBatis-Plus 时，集合、数组、Map 和项目里的其他类不算列。`resultMap` 写了一半以上的字段时，只算它写了的，
+  以及它没写、但和列同名、又在同一个 XML 里用到的。
+- 方法已经声明了参数时，先按名字对应，再按类型，同一类型有几个时按顺序。
 - 没有条件的更新和删除不会生成。
 - 实体有 `@TableLogic` 时，查询跳过已删除的行，删除改成更新。
 
@@ -67,7 +70,7 @@ Wrapper 还原。入口在左侧的小鸟面板和编辑器右键菜单。
 | `project.write` | 写 Mapper XML 和生成的代码。已有文件不覆盖；Mapper XML 的 namespace 对不上或有语法错误时也不覆盖，会提示要改什么。已有实体只补缺少的字段。 |
 | `database.sources` | 点「连接」或「运行 SQL」时，按 `application-dev.yml` 这类配置文件添加数据源。不使用生产和预发配置：名字里带 `prod`（`product-service` 这类业务名除外）、以 `prd` 开头或结尾的，以及 `uat`、`pre`、`pro`、`stg`、`stage`、`staging`、`online`、`live`、`release`、`gray`，后面带数字的（`prod1`）也算。公共配置文件会读，用来判断激活的是哪个环境；一个文件里写了多个环境时，只排除生产的那部分。密码存入 IDE 的安全存储，只用于保存时的那台服务器：地址、用户名或连接参数变了就是新的数据源，不带旧密码。 |
 | `database.schema` | 代码生成时读取 Schema、表和字段。 |
-| `database.query` | 点「执行」时运行语句。只接受单条只读的 `SELECT` / `WITH`，写语句和 `setval` 这类已知会写数据的函数会被拒绝。你自己写的函数认不出来，有顾虑时请用只读账号。 |
+| `database.query` | 点「执行」时运行语句。只接受单条只读的 `SELECT` / `WITH`，写语句和 `setval` 这类已知会写数据的函数会被拒绝。你自己写的函数认不出来，有顾虑时请用只读账号。从表生成代码时，还会查一次系统表，看主键是不是由数据库生成（`auto_increment`、identity）；没有这项权限时，按项目里已有的实体和 `id-type` 配置来写。 |
 | `run.output`、`clipboard`、`clipboard.read` | 显示和复制 SQL；只在你要求时读取剪贴板里的日志。 |
 
 ## 构建

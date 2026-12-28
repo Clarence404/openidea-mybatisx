@@ -9,7 +9,7 @@ use openidea_plugin::providers::{CompletionItem, CompletionKind, Document};
 use openidea_plugin::{Error, NotificationLevel, Project, TextEdit, host};
 
 use crate::java::{Annotation, JavaType, Method, Param, parse_java};
-use crate::project::{base_type, find_java_from, is_scalar, table_of};
+use crate::project::{base_type, extends_plus, find_java_from, is_scalar, table_of};
 use crate::text::{camel_to_snake, capitalize, line_bounds, mask_java, range};
 use crate::xml::{attribute, parse_mapper, tags};
 
@@ -106,8 +106,10 @@ pub struct Mapping {
     /// SQL 里的写法，可能带 schema 和引号；`@TableName` 里是常量、看不出表名时为空。
     pub table: String,
     pub columns: Vec<Column>,
-    /// 不对应列的属性：`exist = false`、transient、静态字段。
+    /// 不对应列的属性：`exist = false`、transient、静态字段，以及 [`keep_columns`] 去掉的。
     pub skipped: Vec<String>,
+    /// 用 MyBatis-Plus：不是列的字段都有标记，其余的都是列。
+    pub plus: bool,
     /// `@TableId` 标的主键属性；没有时按 `id`。
     pub key: Option<String>,
     pub result_map: Option<String>,
@@ -573,7 +575,7 @@ fn elements<'a>(text: &str, param: &'a Param) -> Option<(&'static str, &'a str)>
     Some((name, inner.strip_prefix("? extends ").unwrap_or(inner)))
 }
 
-/// 类型属于哪一类；按位置对应参数时，类别不同说明顺序对不上。
+/// 类型属于哪一类。
 fn family(ty: &str) -> &str {
     match base_type(ty) {
         "int" | "Integer" | "long" | "Long" | "short" | "Short" | "byte" | "Byte" | "double"
@@ -638,41 +640,72 @@ fn bind(slots: &[Slot], text: &str, method: &Method, mapping: &Mapping) -> Optio
             _ => {}
         }
     }
+    let paired = pair(slots, text, &declared)?;
+    Some(paired.into_iter().map(reference).collect())
+}
+
+/// 方法名要的每个参数是哪个声明的参数。先看名字，剩下的看类型，再看类别（都是数、都是时间）。
+/// 同一种有几个时按顺序；两边个数不同就分不清谁是谁，留给下一步。
+fn pair<'a>(slots: &[Slot], text: &str, declared: &[&'a Param]) -> Option<Vec<&'a Param>> {
+    fn exact(ty: &str) -> &str {
+        boxed(base_type(ty))
+    }
     if declared.len() != slots.len() {
         return None;
     }
-    let fits = |slot: &Slot, param: &Param| match (slot.shape, elements(text, param)) {
-        (Shape::List, Some((_, element))) => {
-            let wanted = slot.ty.split_once('<').map_or("", |(_, inner)| inner);
-            element.is_empty() || family(element) == family(wanted.trim_end_matches('>'))
-        }
-        (Shape::Property | Shape::Value, None) => family(&param.ty) == family(&slot.ty),
-        _ => false,
+    // 是不是集合，和（元素的）类型。
+    let wanted: Vec<_> = slots
+        .iter()
+        .map(|slot| match (slot.shape, slot.ty.split_once('<')) {
+            (Shape::List, Some((_, element))) => (true, element.trim_end_matches('>')),
+            _ => (false, slot.ty.as_str()),
+        })
+        .collect();
+    let given: Vec<_> = declared
+        .iter()
+        .map(|param| match elements(text, param) {
+            Some((_, element)) => (true, element),
+            None => (false, param.ty.as_str()),
+        })
+        .collect();
+    let named = |slot: &Slot| {
+        let mut params = declared.iter();
+        params.position(|param| param_name(param).unwrap_or(&param.name) == slot.name)
     };
-    let same_name = |slot: &Slot| declared.iter().find(|p| name(p) == slot.name);
-    if slots.iter().all(|slot| same_name(slot).is_some()) {
-        return slots
-            .iter()
-            .map(|slot| {
-                let param = same_name(slot)?;
-                let many = elements(text, param).is_some();
-                (many == (slot.shape == Shape::List)).then(|| reference(param))
-            })
-            .collect();
+    let mut found: Vec<Option<usize>> = slots.iter().map(named).collect();
+    for kind in [exact as fn(&str) -> &str, family] {
+        let before = found.clone();
+        for (i, (many, ty)) in wanted.iter().enumerate() {
+            let alike = |other: &(bool, &str)| other.0 == *many && kind(other.1) == kind(ty);
+            let same: Vec<_> = (0..slots.len())
+                .filter(|&k| before[k].is_none() && alike(&wanted[k]))
+                .collect();
+            let params: Vec<_> = (0..declared.len())
+                .filter(|&j| !before.contains(&Some(j)) && alike(&given[j]))
+                .collect();
+            if same.len() == params.len()
+                && let Some(nth) = same.iter().position(|&k| k == i)
+            {
+                found[i] = Some(params[nth]);
+            }
+        }
     }
-    // 名字不同就按位置，和 Spring Data 一样；名字对上了别的位置，说明顺序是乱的。
-    let shuffled = declared.iter().enumerate().any(|(i, param)| {
-        slots
-            .iter()
-            .enumerate()
-            .any(|(j, slot)| i != j && slot.name == name(param))
+    let left: Vec<_> = (0..declared.len())
+        .filter(|&j| !found.contains(&Some(j)))
+        .collect();
+    let mut left = left.into_iter();
+    let pairs = found.into_iter().zip(&wanted).map(|(found, wanted)| {
+        let j = found.or_else(|| left.next())?;
+        let (many, ty) = given[j];
+        // 类型对不上时，没写元素类型的集合可以用；只有一个参数时，写成什么类型都行。
+        let usable = if many {
+            ty.is_empty()
+        } else {
+            slots.len() == 1 && is_scalar(base_type(ty))
+        };
+        (many == wanted.0 && (found.is_some() || usable)).then(|| declared[j])
     });
-    let lone_value = slots.len() == 1 && slots[0].shape != Shape::List;
-    let fit = slots.iter().zip(&declared).all(|(slot, param)| {
-        fits(slot, param)
-            || (lone_value && elements(text, param).is_none() && is_scalar(base_type(&param.ty)))
-    });
-    (fit && !shuffled).then(|| declared.iter().map(|param| reference(param)).collect())
+    pairs.collect()
 }
 
 fn draft(name: &str, mapping: &Mapping, params: &mut Params) -> Option<Draft> {
@@ -1332,32 +1365,69 @@ fn own_columns(body: &str) -> Vec<&str> {
     out
 }
 
-fn apply_xml(mapping: &mut Mapping, xml: &str) {
-    for (tag, after) in tags(xml, "resultMap") {
-        let matches = attribute(tag, "type").is_some_and(|t| {
-            t == mapping.entity_fqn || t.rsplit('.').next() == Some(mapping.entity.as_str())
-        });
-        let Some(id) = attribute(tag, "id").filter(|_| matches) else {
-            continue;
+/// 一个 resultMap 写了的 `<id>` / `<result>`。
+#[derive(Default)]
+struct ResultRows<'a> {
+    /// 自己的在前，继承来的在后。
+    tags: Vec<&'a str>,
+    /// 父级在别的文件里，不知道还写了哪些。
+    partial: bool,
+}
+
+fn result_rows<'a>(xml: &'a str, id: &'a str) -> ResultRows<'a> {
+    let namespace = tags(xml, "mapper")
+        .next()
+        .and_then(|(tag, _)| attribute(tag, "namespace"));
+    let mut rows = ResultRows::default();
+    let mut next = Some(id);
+    let mut seen = Vec::new();
+    while let Some(id) = next.filter(|id| !seen.contains(id)) {
+        seen.push(id);
+        let Some((tag, after)) =
+            tags(xml, "resultMap").find(|(tag, _)| attribute(tag, "id") == Some(id))
+        else {
+            rows.partial = true;
+            break;
         };
-        if mapping.result_map.is_some() && id != "BaseResultMap" {
-            continue;
+        if !tag.ends_with('/') {
+            let body = after.split("</resultMap>").next().unwrap_or("");
+            rows.tags.extend(own_columns(body));
         }
-        mapping.result_map = Some(id.to_owned());
-        let body = after.split("</resultMap>").next().unwrap_or("");
-        for tag in own_columns(body) {
-            if let (Some(column), Some(property)) =
-                (attribute(tag, "column"), attribute(tag, "property"))
-                && let Some(field) = mapping.columns.iter_mut().find(|c| c.property == property)
-            {
-                // resultMap 里写的是结果集的列名，没有引号；还是同一列时保留实体里带引号的写法。
-                if field.quoted.is_none() || !field.column.eq_ignore_ascii_case(column) {
-                    field.quoted = None;
-                    field.column = column.to_owned();
-                }
-                if let Some(handler) = attribute(tag, "typeHandler") {
-                    field.type_handler = Some(handler.to_owned());
-                }
+        next = attribute(tag, "extends").map(|parent| match parent.rsplit_once('.') {
+            Some((of, id)) if namespace == Some(of) => id,
+            _ => parent,
+        });
+    }
+    rows
+}
+
+/// 列名以 XML 里的 resultMap 为准，返回它写了哪些。
+fn apply_xml<'a>(mapping: &mut Mapping, xml: &'a str) -> ResultRows<'a> {
+    let ids: Vec<_> = tags(xml, "resultMap")
+        .filter(|(tag, _)| {
+            attribute(tag, "type").is_some_and(|t| {
+                t == mapping.entity_fqn || t.rsplit('.').next() == Some(mapping.entity.as_str())
+            })
+        })
+        .filter_map(|(tag, _)| attribute(tag, "id"))
+        .collect();
+    let base = ids.iter().find(|id| **id == "BaseResultMap");
+    let id = base.or(ids.first()).copied();
+    let rows = id.map(|id| result_rows(xml, id)).unwrap_or_default();
+    mapping.result_map = id.map(str::to_owned);
+    // 自己写的盖过继承来的。
+    for row in rows.tags.iter().rev() {
+        if let (Some(column), Some(property)) =
+            (attribute(row, "column"), attribute(row, "property"))
+            && let Some(field) = mapping.columns.iter_mut().find(|c| c.property == property)
+        {
+            // resultMap 里写的是结果集的列名，没有引号；还是同一列时保留实体里带引号的写法。
+            if field.quoted.is_none() || !field.column.eq_ignore_ascii_case(column) {
+                field.quoted = None;
+                field.column = column.to_owned();
+            }
+            if let Some(handler) = attribute(row, "typeHandler") {
+                field.type_handler = Some(handler.to_owned());
             }
         }
     }
@@ -1370,6 +1440,57 @@ fn apply_xml(mapping: &mut Mapping, xml: &str) {
             )
         })
         .map(str::to_owned);
+    rows
+}
+
+/// 不用 MyBatis-Plus 的实体里，关联对象、查询条件和列写在一起，没有标记，SQL 里带上它们就执行不了。
+///
+/// resultMap 写了的一定算列，没写的不一定不是：和属性同名的列 MyBatis 会自动对应，常常不写。
+/// 写了不到一半的，看不出什么；写了一半以上的，没写的同名字段在这个文件里用到了才算。
+fn keep_columns(project: &Project, mapping: &mut Mapping, xml: &str, rows: &ResultRows) {
+    let listed = |column: &Column| {
+        let mut tags = rows.tags.iter();
+        tags.any(|tag| attribute(tag, "property") == Some(&column.property))
+    };
+    let used = |name: &str| {
+        let mut words = xml.split(|c: char| !c.is_alphanumeric() && c != '_');
+        words.any(|word| word.eq_ignore_ascii_case(name))
+    };
+    let all = std::mem::take(&mut mapping.columns);
+    let mut kept = all.clone();
+    kept.retain(|column| listed(column) || !is_related(project, mapping, column));
+    if !rows.partial && kept.iter().filter(|column| listed(column)).count() * 2 >= kept.len() {
+        kept.retain(|column| {
+            let same_name = column.column.eq_ignore_ascii_case(&column.property);
+            listed(column) || (same_name && used(&column.column))
+        });
+    }
+    let dropped = all.into_iter().map(|column| column.property);
+    mapping
+        .skipped
+        .extend(dropped.filter(|property| !kept.iter().any(|c| c.property == *property)));
+    mapping.columns = kept;
+}
+
+/// 存不进一列的类型：数组、集合、Map 和项目里的其他类。枚举可以，有 typeHandler 的都可以。
+fn is_related(project: &Project, mapping: &Mapping, column: &Column) -> bool {
+    let ty = column.ty.trim();
+    let base = base_type(ty);
+    if column.type_handler.is_some() {
+        return false;
+    }
+    if ty.ends_with(']') {
+        return !matches!(base, "byte" | "Byte");
+    }
+    if ty.contains('<') || matches!(base, "List" | "Set" | "Map" | "Collection") {
+        return true;
+    }
+    let is_object = |fqn: &String| {
+        // 分不清来自哪个通配 import 的，不去找。
+        !fqn.ends_with('*')
+            && find_java_from(project, fqn, None).is_some_and(|(_, java)| java.kind != "enum")
+    };
+    !is_scalar(base) && imports_for(project, base, mapping).iter().any(is_object)
 }
 
 /// 由 Mapper 找实体：先看 `BaseMapper<T>`，再看 XML 的 resultMap。
@@ -1382,8 +1503,10 @@ pub fn mapping_for(project: &Project, java: &JavaType, xml: Option<&str>) -> Opt
         maps.first().map(|(_, ty)| (*ty).to_owned())
     })?;
     let mut mapping = entity_mapping_from(project, &name, Some(java))?;
-    if let Some(xml) = xml {
-        apply_xml(&mut mapping, xml);
+    let xml = xml.unwrap_or("");
+    let rows = apply_xml(&mut mapping, xml);
+    if !mapping.plus {
+        keep_columns(project, &mut mapping, xml, &rows);
     }
     Some(mapping)
 }
@@ -1397,7 +1520,7 @@ pub fn entity_mapping(project: &Project, name: &str) -> Option<Mapping> {
 fn entity_mapping_from(project: &Project, name: &str, from: Option<&JavaType>) -> Option<Mapping> {
     let (path, entity) = find_java_from(project, name, from)?;
     let text = project.read_file(&path).ok()?;
-    let plus = uses_plus(&entity) || from.is_some_and(|java| java.base_mapper_entity.is_some());
+    let plus = uses_plus(&entity) || from.is_some_and(|java| extends_plus(project, java));
     Some(mapping_of(project, &text, entity, plus))
 }
 
@@ -1413,6 +1536,7 @@ pub fn mapping_of(project: &Project, text: &str, entity: JavaType, plus: bool) -
         entity: entity.name.clone(),
         entity_fqn: entity.fqn.clone(),
         table,
+        plus,
         ..Mapping::default()
     };
     add_fields(&mut mapping, text, &entity, plus);
@@ -1504,10 +1628,10 @@ fn completion_mapping(doc: &Document, java: &JavaType) -> Option<Mapping> {
         return cached;
     }
     let project = host::project_of(&doc.path)?;
-    let xml = if java.base_mapper_entity.is_none() {
-        crate::features::find_xml_text(&project, java).map(|(_, text)| text)
-    } else {
+    let xml = if extends_plus(&project, java) {
         None
+    } else {
+        crate::features::find_xml_text(&project, java).map(|(_, text)| text)
     };
     let mapping = mapping_for(&project, java, xml.as_deref())?;
     RECENT.with(|r| *r.borrow_mut() = Some((doc.path.clone(), Instant::now(), mapping.clone())));
@@ -1672,11 +1796,17 @@ fn plan(
     };
     let generated = generated.map_err(|refusal| {
         Error::Invalid(match refusal {
-            Refusal::Name => tr!(
-                "无法从方法名 {name} 推导 SQL：字段名要与 {} 的属性一致",
-                "No SQL can be derived from the method name {name}: field names must match the properties of {}",
-                mapping.entity
-            ),
+            Refusal::Name => match mapping.skipped.iter().find(|p| needs(name, p, &mapping)) {
+                Some(property) => tr!(
+                    "无法从方法名 {name} 推导 SQL：{property} 不是列（标了 exist = false，或者 resultMap 里没有写）",
+                    "No SQL can be derived from the method name {name}: {property} is not a column (it is marked exist = false, or the resultMap does not list it)"
+                ),
+                None => tr!(
+                    "无法从方法名 {name} 推导 SQL：字段名要与 {} 的属性一致",
+                    "No SQL can be derived from the method name {name}: field names must match the properties of {}",
+                    mapping.entity
+                ),
+            },
             Refusal::Params(wanted) => tr!(
                 "{name} 的参数和方法名对不上，按方法名需要的是：({wanted})。请改成一致，或手写 SQL",
                 "The parameters of {name} do not match its name, which needs ({wanted}). Make them match, or write the SQL by hand"
@@ -1689,6 +1819,17 @@ fn plan(
         })
     })?;
     Ok((mapping, generated))
+}
+
+/// 名字推导不出 SQL，只是因为 `property` 不是列。
+fn needs(name: &str, property: &str, mapping: &Mapping) -> bool {
+    let mut mapping = mapping.clone();
+    mapping.columns.push(Column {
+        property: property.to_owned(),
+        column: property.to_owned(),
+        ..Column::default()
+    });
+    generate(name, &mapping).is_some()
 }
 
 /// 在 `</mapper>` 前加一条语句。

@@ -1,7 +1,7 @@
 {
   "Generates Mapper XML, entities, services, controllers, and fills missing Mapper XML statements.": "生成 Mapper XML、实体、Service、Controller 等代码文件，并在 Mapper XML 中补齐缺失语句。",
   "Reads non-sensitive identities of connected data sources to resolve host connection IDs for Mapper SQL execution and table structures for code generation.": "读取已连接数据源的非敏感标识，通过连接前后差集解析 Mapper SQL 执行所需的宿主连接 ID，并读取表结构生成代码。",
-  "Runs a statement only when the user clicks Run in the SQL Log, Dynamic SQL or Wrapper panel or on a Mapper XML SELECT statement. Only a single read-only SELECT/WITH is accepted.": "仅在用户点击 SQL 日志、动态 SQL、Wrapper 面板的“执行”，或 Mapper XML 查询语句的“运行 SQL”时执行。只接受单条只读的 SELECT/WITH。",
+  "Runs a statement when the user clicks Run in the SQL Log, Dynamic SQL or Wrapper panel or on a Mapper XML SELECT statement; only a single read-only SELECT/WITH is accepted. Also asks the database catalog whether it generates the key (auto_increment, identity) when the user generates code from a table.": "用户点击 SQL 日志、动态 SQL、Wrapper 面板的“执行”，或 Mapper XML 查询语句的“运行 SQL”时执行，只接受单条只读的 SELECT/WITH。用户从表生成代码时，还会查一次数据库的系统表，看主键是不是由数据库生成（auto_increment、identity）。",
   "Adds a data source from a non-production configuration file of the project when the user clicks Connect or Run, for running SQL and generating code. The password goes to the secure storage of the IDE; .openidea/data-sources.toml is never edited directly.": "用户点“连接”或“运行 SQL”时，按项目里的非生产配置文件添加数据源，用于执行 SQL 和生成代码。密码存入 IDE 的安全存储；不会直接改写 .openidea/data-sources.toml。",
   "Writes restored or rendered SQL to the Output panel.": "将还原或渲染后的 SQL 输出到 Output 面板。",
   "Reads MyBatis SQL logs from the clipboard only when the user runs the restore command.": "仅在用户运行日志还原命令时读取剪贴板中的 MyBatis SQL 日志。",

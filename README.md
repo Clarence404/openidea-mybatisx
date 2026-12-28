@@ -22,7 +22,10 @@ with several hundred mappers.
 
 `StartWith` and `EndWith` match what their names say; MybatisX has them the other way round.
 Updates and deletes without a condition are not generated. With `@TableLogic`, queries skip deleted rows and
-deletes become updates.
+deletes become updates. Parameters you already declared are matched by name, then by type, then in order.
+Without MyBatis-Plus, collections, arrays, maps and other classes of the project are not columns. When the
+`resultMap` lists at least half of the fields, only those count, plus fields named like their column that the
+XML uses elsewhere.
 
 Not done yet: the advanced dialog of the method-name action, Kotlin mappers, choosing batch SQL by
 database dialect.
@@ -38,7 +41,7 @@ when you install it:
 | `project.write` | Writing mapper XML and generated code. Existing files are not overwritten, also when a mapper XML has another namespace or a syntax error: you are told what to fix. An existing entity only gets the fields it lacks. |
 | `database.sources` | Adding a data source from a configuration file such as `application-dev.yml` when you click Connect or Run SQL. Production and staging profiles are not used: names containing `prod` (but not business names such as `product-service`) or starting or ending with `prd`, and `uat`, `pre`, `pro`, `stg`, `stage`, `staging`, `online`, `live`, `release`, `gray`, with or without a number (`prod1`). A base file is read to find out which profile it activates, and in a file with several profiles only the production part is left out. Passwords go to the IDE's secure storage and are only used for the server they were saved for: a changed address, user or connection setting makes a new data source without the old password. |
 | `database.schema` | Listing schemas, tables and columns for code generation. |
-| `database.query` | Running a statement when you click Run. Only a single read-only `SELECT` / `WITH` is accepted; writes, and known functions that write such as `setval`, are refused. A function you wrote yourself is not recognized: use a read-only account when that matters. |
+| `database.query` | Running a statement when you click Run. Only a single read-only `SELECT` / `WITH` is accepted; writes, and known functions that write such as `setval`, are refused. A function you wrote yourself is not recognized: use a read-only account when that matters. Generating code from a table also reads from the database catalog whether the key is generated (`auto_increment`, identity); without this permission, the entities and the `id-type` of the project decide. |
 | `run.output`, `clipboard`, `clipboard.read` | Showing and copying SQL, and reading a log you copied when you ask for it. |
 
 ## Build
