@@ -6,7 +6,7 @@ import { renderMappers } from "./mappers.js";
 import { renderSqlLog } from "./sqllog.js";
 import { renderTemplates, resetTemplates } from "./templates.js";
 import { renderWrappers, resetWrappers } from "./wrappers.js";
-import { errorMessage, escapeHtml } from "./util.js";
+import { errorMessage, escapeHtml, redraw } from "./util.js";
 
 const EMPTY_SNAPSHOT = {
   root: "",
@@ -80,6 +80,8 @@ const state = {
   isZh: false,
   loading: true,
   loadFailed: false,
+  refreshing: false,
+  outOfDate: false,
   tab: "mappers",
   filter: "",
   toast: "",
@@ -92,17 +94,42 @@ const state = {
     sourceId: "",
     results: {},
     errors: {},
+    running: {},
   },
 };
 
+const RENDER = {
+  mappers: renderMappers,
+  codegen: renderCodeGen,
+  sqllog: renderSqlLog,
+  dynamicsql: renderDynamicSql,
+  wrapper: renderWrappers,
+  templates: renderTemplates,
+};
+
+// 每个标签页一个容器，只建一次：回复到得晚时画在自己的容器里，不会盖住用户正在用的页，
+// 刷新或切换语言后也不会画到已经丢掉的元素上。
 const app = document.querySelector("#app");
+app.innerHTML = `
+  <div class="mb-shell">
+    <header id="header" class="mb-header"></header>
+    <nav id="tabs" class="mb-tabs"></nav>
+    <main id="content" class="mb-views">
+      <div id="loading" class="mb-body"></div>
+      ${TABS.map(([id]) => `<div class="mb-body" data-view="${id}" hidden></div>`).join("")}
+    </main>
+    <div id="toast" class="mb-toast" hidden></div>
+  </div>
+`;
+const header = app.querySelector("#header");
+const tabs = app.querySelector("#tabs");
+const loading = app.querySelector("#loading");
+const views = new Map([...app.querySelectorAll("[data-view]")].map((view) => [view.dataset.view, view]));
+
 let toastTimer = 0;
 const viewState = {
   get snapshot() {
     return state.snapshot;
-  },
-  set snapshot(value) {
-    state.snapshot = value;
   },
   get isZh() {
     return state.isZh;
@@ -115,6 +142,7 @@ const viewState = {
   },
   log: state.log,
   toast: showToast,
+  refresh,
 };
 
 function showToast(message) {
@@ -130,163 +158,162 @@ function showToast(message) {
   }, 2800);
 }
 
-function applyInit(message) {
-  if (message.locale) state.locale = message.locale;
+function useSnapshot(snapshot, locale) {
+  if (locale) state.locale = locale;
   state.isZh = setLocale(state.locale);
-  if (message.snapshot) state.snapshot = { ...EMPTY_SNAPSHOT, ...message.snapshot };
+  state.snapshot = { ...EMPTY_SNAPSHOT, ...snapshot };
   state.loading = false;
   state.loadFailed = false;
-  state.toast = "";
-  renderShell();
+  state.outOfDate = false;
+  // 数据源、Wrapper 和内置模板的文字也重新读一遍，否则刷新后还是旧的。
+  resetCodeGen();
+  resetWrappers();
+  resetTemplates();
+  render();
 }
 
 async function load() {
   state.loading = true;
   state.loadFailed = false;
-  renderContent();
-  const message = await bridge.requestInit();
-  if (message) {
-    applyInit(message);
-  } else if (state.loading) {
+  render();
+  // 收到 init 时由 onPush 画出来，这里只管没等到的情况。
+  if (!(await bridge.requestInit()) && state.loading) {
     state.loadFailed = true;
-    renderContent();
+    render();
   }
 }
 
-function renderShell() {
-  const zh = state.isZh;
-  const frameworks = state.snapshot.detectedFrameworks || [];
-  app.innerHTML = `
-    <div class="mb-shell">
-      <header class="mb-header">
-        <div class="mb-title-group">
-          <!-- 小鸟图标与插件的工具窗口图标保持一致。 -->
-          <img class="mb-logo" src="./logo.svg" alt="MyBatisX" title="MyBatisX" />
-          <span class="mb-title">MyBatisX</span>
-          ${frameworks.map((name) => `<span class="mb-pill">${escapeHtml(name)}</span>`).join("")}
-        </div>
-        <button id="refresh" class="mb-btn">${text(zh, "刷新索引", "Refresh")}</button>
-      </header>
-      <nav class="mb-tabs">
-        ${TABS.map(
-          ([id, zhLabel, enLabel]) =>
-            `<button class="mb-tab ${state.tab === id ? "active" : ""}" data-tab="${id}">${text(zh, zhLabel, enLabel)}</button>`,
-        ).join("")}
-      </nav>
-      <main id="content" class="mb-body"></main>
-      <div id="toast" class="mb-toast" ${state.toast ? "" : "hidden"}>${escapeHtml(state.toast)}</div>
-    </div>
-  `;
-  app.querySelector("#refresh").onclick = refresh;
-  app.querySelectorAll("[data-tab]").forEach((button) => {
-    button.onclick = () => {
-      state.tab = button.dataset.tab;
-      app.querySelectorAll("[data-tab]").forEach((item) => {
-        item.classList.toggle("active", item.dataset.tab === state.tab);
-      });
-      renderContent();
-    };
-  });
+function render() {
+  renderHeader();
+  renderTabs();
   renderContent();
 }
 
+function renderHeader() {
+  const zh = state.isZh;
+  const refreshLabel = state.refreshing
+    ? text(zh, "刷新中...", "Refreshing...")
+    : state.outOfDate
+      ? text(zh, "有改动，刷新", "Out of date, refresh")
+      : text(zh, "刷新索引", "Refresh");
+  redraw(
+    header,
+    `<div class="mb-title-group">
+      <!-- 小鸟图标与插件的工具窗口图标保持一致。 -->
+      <img class="mb-logo" src="./logo.svg" alt="MyBatisX" title="MyBatisX" />
+      <span class="mb-title">MyBatisX</span>
+      ${(state.snapshot.detectedFrameworks || []).map((name) => `<span class="mb-pill">${escapeHtml(name)}</span>`).join("")}
+    </div>
+    <button id="refresh" class="mb-btn ${state.outOfDate ? "stale" : ""}" ${state.refreshing || state.loading ? "disabled" : ""}
+      title="${escapeHtml(state.outOfDate ? text(zh, "项目文件改过，面板里的内容可能不是最新的", "Project files changed. The panel may be out of date") : "")}">${refreshLabel}</button>`,
+  );
+  header.querySelector("#refresh").onclick = () => refresh(text(state.isZh, "索引已刷新", "Index refreshed"));
+}
+
+function renderTabs() {
+  redraw(
+    tabs,
+    TABS.map(
+      ([id, zhLabel, enLabel]) =>
+        `<button class="mb-tab ${state.tab === id ? "active" : ""}" data-tab="${id}">${text(state.isZh, zhLabel, enLabel)}</button>`,
+    ).join(""),
+  );
+  tabs.querySelector(".active").scrollIntoView({ block: "nearest", inline: "nearest" });
+  tabs.querySelectorAll("[data-tab]").forEach((button) => {
+    button.onclick = () => {
+      state.tab = button.dataset.tab;
+      renderTabs();
+      renderContent();
+    };
+  });
+}
+
 function renderContent() {
-  const content = app.querySelector("#content");
-  if (!content) return;
-  content.onclick = null;
-  content.oninput = null;
+  loading.hidden = !state.loading;
+  for (const [id, view] of views) view.hidden = state.loading || id !== state.tab;
   if (state.loading) {
-    content.innerHTML = state.loadFailed
+    // 还不知道界面语言，两种都写。
+    loading.innerHTML = state.loadFailed
       ? `<div class="mb-card mb-error-box">
           <div>没有读到项目的 Mapper，请重试。 Could not read the mappers.</div>
           <div class="mb-row"><button id="load-retry" class="mb-btn">重试 Retry</button></div>
         </div>`
-      : `<div class="mb-loading">Loading MyBatisX...</div>`;
-    const retry = content.querySelector("#load-retry");
+      : `<div class="mb-loading">正在读取 Mapper… Reading mappers…</div>`;
+    const retry = loading.querySelector("#load-retry");
     if (retry) retry.onclick = load;
     return;
   }
-  if (state.tab === "mappers") {
-    renderMappers(content, viewState);
-  } else if (state.tab === "sqllog") {
-    renderSqlLog(content, viewState);
-  } else if (state.tab === "codegen") {
-    renderCodeGen(content, viewState);
-  } else if (state.tab === "dynamicsql") {
-    renderDynamicSql(content, viewState);
-  } else if (state.tab === "wrapper") {
-    void renderWrappers(content, viewState);
-  } else {
-    renderTemplates(content, viewState);
-  }
+  RENDER[state.tab](views.get(state.tab), viewState);
 }
 
-const LOCALE_CHECK_MS = 3000;
-let checkingLocale = false;
+const CHECK_MS = 5000;
+// 宿主会回收 5 分钟没有请求的插件：一直问就永远不会被回收，所以没人用面板时停下来。
+const IN_USE_MS = 120000;
+let lastUsed = Date.now();
+let checking = false;
 
-// 宿主切换语言时不通知插件页面，只能自己问；面板收起或不可见时不问。
-async function followLocale() {
-  if (checkingLocale || state.loading || document.hidden || !window.innerWidth) return;
-  checkingLocale = true;
+// 宿主切换语言、项目文件有改动时都不通知插件页面，只能自己问。
+async function checkStatus() {
+  if (checking || state.loading || state.refreshing || document.hidden || !window.innerWidth) return;
+  if (Date.now() - lastUsed > IN_USE_MS) return;
+  checking = true;
   try {
-    const { locale } = await bridge.rpc("locale", {}, 5000);
-    if (!locale || locale === state.locale) return;
-    // 检查结果、警告和内置模板里的文字由后端生成，要一起重新取。
-    const snapshot = await bridge.rpc("getSnapshot");
-    resetCodeGen();
-    resetWrappers();
-    resetTemplates();
-    applyInit({ locale, snapshot });
+    const { locale, generation } = await bridge.rpc("status", {}, CHECK_MS);
+    if (locale && locale !== state.locale) {
+      // 检查结果、警告和内置模板里的文字由后端生成，要一起重新取。
+      useSnapshot(await bridge.rpc("getSnapshot"), locale);
+      return;
+    }
+    // 只提示，不自己刷新：用户可能正在填参数、看结果。
+    const outOfDate = generation !== state.snapshot.generation;
+    if (outOfDate !== state.outOfDate && !state.refreshing) {
+      state.outOfDate = outOfDate;
+      renderHeader();
+    }
   } catch {
     // 插件正在重启时会失败，下次再问。
   } finally {
-    checkingLocale = false;
+    checking = false;
   }
 }
 
-async function refresh() {
-  const button = app.querySelector("#refresh");
-  if (button) {
-    button.disabled = true;
-    button.textContent = text(state.isZh, "刷新中...", "Refreshing...");
-  }
+function used() {
+  const away = Date.now() - lastUsed > CHECK_MS;
+  lastUsed = Date.now();
+  if (away) checkStatus();
+}
+
+async function refresh(done) {
+  if (state.refreshing) return;
+  state.refreshing = true;
+  renderHeader();
   try {
-    state.snapshot = await bridge.rpc("refreshIndex");
-    state.loading = false;
-    // 数据源和 Wrapper 也重新读一遍，否则刷新后还是旧的。
-    resetCodeGen();
-    resetWrappers();
-    renderShell();
-    showToast(text(state.isZh, "索引已刷新", "Index refreshed"));
+    const snapshot = await bridge.rpc("refreshIndex");
+    state.refreshing = false;
+    useSnapshot(snapshot);
+    showToast(done);
   } catch (error) {
+    state.refreshing = false;
+    renderHeader();
     showToast(errorMessage(error));
-  } finally {
-    const current = app.querySelector("#refresh");
-    if (current) {
-      current.disabled = false;
-      current.textContent = text(state.isZh, "刷新索引", "Refresh");
-    }
   }
 }
 
 applyHostTheme(window.openidea?.theme);
 window.openidea?.onThemeChange?.((theme) => applyHostTheme(theme));
 bridge.onPush((message) => {
-  if (message.op === "init") applyInit(message);
+  if (message.op === "init") useSnapshot(message.snapshot, message.locale);
 });
-renderShell();
 if (bridge.hosted) {
   load();
-  setInterval(followLocale, LOCALE_CHECK_MS);
-  document.addEventListener("pointerenter", followLocale);
+  setInterval(checkStatus, CHECK_MS);
+  // 从别处回到面板时马上问一次。
+  for (const event of ["pointerenter", "pointerdown", "keydown"]) document.documentElement.addEventListener(event, used, true);
+  window.addEventListener("focus", used);
 } else {
-  state.snapshot = DEMO_SNAPSHOT;
-  state.locale = "zh";
-  state.isZh = true;
-  state.loading = false;
   state.log.raw =
     "==>  Preparing: SELECT id, user_name FROM user WHERE status = ? AND id > ?\n" +
     "==> Parameters: ACTIVE(String), 10(Long)\n" +
     "<==      Total: 3";
-  renderShell();
+  useSnapshot(DEMO_SNAPSHOT, "zh");
 }

@@ -1,12 +1,26 @@
 import { bridge } from "./bridge.js";
 import { bindCombo, comboHtml } from "./combo.js";
 import { text } from "./i18n.js";
-import { errorMessage, escapeHtml } from "./util.js";
+import { currentSourceId, deniedCapability, errorMessage, escapeHtml, redraw, sourceOptionsHtml, whileSame } from "./util.js";
+
+const DEFAULTS = {
+  moduleDir: "",
+  mapperDir: "src/main/resources/mapper",
+  basePackage: "com.example",
+  mapperPackage: "mapper",
+  author: "",
+  useLombok: true,
+  generateComments: true,
+  entitySuffix: "",
+  tablePrefix: "",
+  logicDeleteColumn: "deleted",
+};
 
 const state = {
+  // 每次刷新加一：刷新之前发出的读取，回复不能算数。
+  version: 0,
   loaded: false,
   settingsLoaded: false,
-  previewed: false,
   module: "",
   loading: false,
   error: "",
@@ -18,28 +32,40 @@ const state = {
   tables: [],
   table: "",
   tableInfo: null,
-  settings: {
-    moduleDir: "",
-    mapperDir: "src/main/resources/mapper",
-    basePackage: "com.example",
-    mapperPackage: "mapper",
-    author: "",
-    useLombok: true,
-    generateComments: true,
-    entitySuffix: "",
-    tablePrefix: "",
-    logicDeleteColumn: "deleted",
-  },
+  settings: { ...DEFAULTS },
   files: [],
+  // 现在的预览是按哪个请求生成的，见 previewed()。
+  previewedFor: "",
   activeFile: 0,
   busy: false,
   connecting: false,
-  message: "",
 };
 
 export function resetCodeGen() {
+  state.version += 1;
   state.loaded = false;
   state.error = "";
+}
+
+function request() {
+  return {
+    sourceId: state.sourceId,
+    schema: state.schema,
+    table: state.table,
+    settings: state.settings,
+    mergeEntity: true,
+  };
+}
+
+// 换了表或改了设置，之前的预览就不算数，不能按没看过的内容写文件。
+function previewed() {
+  return state.files.length > 0 && state.previewedFor === JSON.stringify(request());
+}
+
+function clearPreview() {
+  state.files = [];
+  state.previewedFor = "";
+  state.activeFile = 0;
 }
 
 // 从已有的 Mapper 看出每个模块的包名、Mapper 子包和 XML 目录，选模块时一起填好。
@@ -78,7 +104,7 @@ function projectModules(snapshot) {
       const at = cut < 0 ? name.lastIndexOf(".") : cut;
       return {
         dir: item.dir,
-        basePackage: name.slice(0, at),
+        basePackage: name.slice(0, Math.max(0, at)),
         mapperPackage: name.slice(at + 1),
         mapperDir: most(item.xmlDirs),
       };
@@ -87,7 +113,25 @@ function projectModules(snapshot) {
   return modules;
 }
 
-// 多模块项目没选模块时，文件会生成到根目录，这里拦住。
+function useModule(item) {
+  state.settings.moduleDir = item.dir;
+  state.settings.basePackage = item.basePackage || state.settings.basePackage;
+  state.settings.mapperPackage = item.mapperPackage || DEFAULTS.mapperPackage;
+  state.settings.mapperDir = item.mapperDir || DEFAULTS.mapperDir;
+}
+
+// Mapper 都在一个子目录里（比如 backend/）时没有别的可选，直接填好；在设置里改过的值不动。
+function useOnlyModule(snapshot) {
+  const all = projectModules(snapshot);
+  if (all.length !== 1 || !all[0].dir || state.settings.moduleDir.trim()) return;
+  const before = { ...state.settings };
+  useModule(all[0]);
+  for (const key of ["basePackage", "mapperPackage", "mapperDir"]) {
+    if (before[key] !== DEFAULTS[key]) state.settings[key] = before[key];
+  }
+}
+
+// Mapper 都在子目录里却没填模块时，文件会生成到根目录，这里拦住。
 function missingModule(appState) {
   const all = projectModules(appState.snapshot);
   return all.length > 0 && !state.settings.moduleDir.trim() && !all.some((item) => item.dir === "");
@@ -98,7 +142,9 @@ export function renderCodeGen(root, appState) {
     loadOptions(root, appState);
   }
   const zh = appState.isZh;
-  root.innerHTML = `
+  redraw(
+    root,
+    `
     <div class="mb-split">
       <section class="mb-pane mb-left-pane">
         ${state.error ? errorCard(zh) : ""}
@@ -110,37 +156,48 @@ export function renderCodeGen(root, appState) {
         ${previewCard(zh, appState)}
       </section>
     </div>
-  `;
+  `,
+  );
   bind(root, appState);
 }
 
 async function loadOptions(root, appState) {
   state.loading = true;
   renderCodeGen(root, appState);
+  const same = whileSame(() => state.version);
   try {
     const response = await bridge.rpc("codegenOptions");
+    // 等待期间刷新过：重画时会再读一次。
+    if (!same()) return finish(root, appState);
     state.sources = response.sources || [];
     // 只在第一次读默认值，连接或刷新后保留已经填好的内容。
     if (!state.settingsLoaded) {
       state.settings = { ...state.settings, ...(response.settings || {}) };
       state.settingsLoaded = true;
+      useOnlyModule(appState.snapshot);
     }
     state.loaded = true;
     state.error = "";
-    if (state.sources.length) {
-      state.sourceId = (currentSource() || state.sources[0]).sourceId;
-      await loadSchemas(root, appState);
-      return;
-    }
+    state.sourceId = currentSourceId(state.sources, state.sourceId);
   } catch (error) {
-    state.error = errorMessage(error);
-    state.needPermission = needsPermission(state.error);
     // 失败后也停止自动重试，避免错误状态下反复请求宿主；用户可点“重试”。
-    state.loaded = true;
-  } finally {
-    state.loading = false;
-    renderCodeGen(root, appState);
+    if (same()) {
+      state.loaded = true;
+      setError(error);
+    }
+    return finish(root, appState);
   }
+  await loadSchemas(root, appState);
+}
+
+function setError(error) {
+  state.error = errorMessage(error);
+  state.needPermission = Boolean(deniedCapability(error.message));
+}
+
+function finish(root, appState) {
+  state.loading = false;
+  renderCodeGen(root, appState);
 }
 
 function currentSource() {
@@ -158,91 +215,92 @@ async function connectSource(root, appState) {
   state.connecting = true;
   state.error = "";
   renderCodeGen(root, appState);
+  const same = whileSame(() => state.sourceId);
   try {
-    const response = await bridge.rpc("codegenConnect", { name: source.name }, 60000);
-    state.sourceId = response.sourceId;
+    const response = await bridge.rpc("codegenConnect", { name: source.name });
     state.connecting = false;
+    // 等待期间换成了别的数据源，就不再切回来；重新读一遍，让它显示为已连接。
+    if (same()) state.sourceId = response.sourceId;
     await loadOptions(root, appState);
   } catch (error) {
     state.connecting = false;
-    state.error = errorMessage(error);
+    if (same()) setError(error);
     renderCodeGen(root, appState);
   }
 }
 
 async function loadSchemas(root, appState) {
-  if (!state.sourceId) return;
-  if (!currentSource()?.connected) {
-    // 没连接时读不了表结构：不请求，由页面提示连接。
-    state.schemas = [];
-    state.tables = [];
-    state.loading = false;
-    renderCodeGen(root, appState);
-    return;
-  }
+  state.schemas = [];
+  state.tables = [];
+  state.tableInfo = null;
+  clearPreview();
+  // 没连接时读不了表结构：不请求，由页面提示连接。
+  if (!currentSource()?.connected) return finish(root, appState);
+  state.loading = true;
+  renderCodeGen(root, appState);
+  const same = whileSame(() => state.sourceId);
   try {
     const response = await bridge.rpc("codegenSchemas", { sourceId: state.sourceId });
+    if (!same()) return;
     state.schemas = response.schemas || [];
-    // 刷新后保留原来选的；第一次优先 public。
-    if (!state.schemas.includes(state.schema)) {
-      state.schema = state.schemas.includes("public") ? "public" : state.schemas[0] || "";
-    }
-    state.tables = [];
-    state.tableInfo = null;
-    state.files = [];
-    state.previewed = false;
     state.error = "";
-    if (state.schema) await loadTables(root, appState);
   } catch (error) {
-    state.error = errorMessage(error);
-    state.needPermission = needsPermission(state.error);
+    if (!same()) return;
+    setError(error);
+    return finish(root, appState);
   }
-  state.loading = false;
-  renderCodeGen(root, appState);
+  // 刷新后保留原来选的；第一次优先 public。
+  if (!state.schemas.includes(state.schema)) {
+    state.schema = state.schemas.includes("public") ? "public" : state.schemas[0] || "";
+    state.table = "";
+  }
+  await loadTables(root, appState);
 }
 
 async function loadTables(root, appState) {
-  if (!state.sourceId || !state.schema) return;
-  try {
-    const response = await bridge.rpc("codegenTables", {
-      sourceId: state.sourceId,
-      schema: state.schema,
-    });
-    state.tables = response.tables || [];
-    // 不替用户选表：自动选中第一张，容易没留意就生成了它。
-    if (!state.tables.some((table) => table.name === state.table)) state.table = "";
-    state.tableInfo = null;
-    state.files = [];
-    state.previewed = false;
-    state.error = "";
-    if (state.table) await loadTable(root, appState);
-  } catch (error) {
-    state.error = errorMessage(error);
-    state.needPermission = needsPermission(state.error);
-  }
-  state.loading = false;
+  state.tables = [];
+  state.tableInfo = null;
+  clearPreview();
+  if (!state.schema) return finish(root, appState);
+  state.loading = true;
   renderCodeGen(root, appState);
+  const same = whileSame(() => [state.sourceId, state.schema]);
+  try {
+    const response = await bridge.rpc("codegenTables", { sourceId: state.sourceId, schema: state.schema });
+    if (!same()) return;
+    state.tables = response.tables || [];
+    state.error = "";
+  } catch (error) {
+    if (!same()) return;
+    setError(error);
+    return finish(root, appState);
+  }
+  // 不替用户选表：自动选中第一张，容易没留意就生成了它。
+  if (!state.tables.some((table) => table.name === state.table)) state.table = "";
+  await loadTable(root, appState);
 }
 
 async function loadTable(root, appState) {
-  if (!state.sourceId || !state.schema || !state.table) return;
+  state.tableInfo = null;
+  clearPreview();
+  if (!state.table) return finish(root, appState);
+  state.loading = true;
+  renderCodeGen(root, appState);
+  const same = whileSame(() => [state.sourceId, state.schema, state.table]);
   try {
     const response = await bridge.rpc("codegenTable", {
       sourceId: state.sourceId,
       schema: state.schema,
       table: state.table,
     });
+    if (!same()) return;
     state.tableInfo = response.schema || null;
-    state.files = [];
-    state.previewed = false;
-    state.activeFile = 0;
     state.error = "";
   } catch (error) {
-    state.error = errorMessage(error);
-    state.needPermission = needsPermission(state.error);
+    if (!same()) return;
+    setError(error);
   }
-  state.loading = false;
-  renderCodeGen(root, appState);
+  finish(root, appState);
 }
 
 function sourceCard(zh) {
@@ -250,18 +308,13 @@ function sourceCard(zh) {
     <div class="mb-card">
       <strong>${text(zh, "数据源与表", "Data Source & Table")}</strong>
       <div class="mb-grid">
-        <label class="mb-field">
+        <label class="mb-field mb-span-2">
           <span>${text(zh, "数据源", "Source")}</span>
           <select id="cg-source" class="mb-select" ${state.sources.length ? "" : "disabled"}>
-            ${state.sources
-              .map(
-                (source) =>
-                  `<option value="${escapeHtml(source.sourceId)}" ${source.sourceId === state.sourceId ? "selected" : ""}>${escapeHtml(source.name)} (${escapeHtml(source.driver)})</option>`,
-              )
-              .join("")}
+            ${sourceOptionsHtml(state.sources, state.sourceId, zh, (source) => `${source.name} (${source.driver})`)}
           </select>
         </label>
-        <label class="mb-field">
+        <label class="mb-field mb-span-2">
           <span>Schema</span>
           ${comboHtml("cg-schema", state.schema, text(zh, "输入搜索", "Type to search"), !state.schemas.length)}
         </label>
@@ -273,7 +326,7 @@ function sourceCard(zh) {
       ${connectNotice(zh)}
       ${state.loading ? `<div class="mb-empty">${text(zh, "正在读取数据源...", "Loading metadata...")}</div>` : ""}
       ${
-        !state.sources.length && !state.loading
+        !state.sources.length && !state.loading && !state.error
           ? `<div class="mb-empty">${text(
               zh,
               "项目配置文件里没有找到数据源（不读取生产配置）。可以在 Database 工具窗口连接一个，再点刷新索引。",
@@ -383,7 +436,7 @@ function columnsCard(zh) {
 
 function previewCard(zh, appState) {
   const noModule = missingModule(appState);
-  const merges = state.previewed && state.files.some((item) => item.status === "merge");
+  const merges = previewed() && state.files.some((item) => item.status === "merge");
   const file = state.files[state.activeFile];
   return `
     <div class="mb-card mb-preview-card">
@@ -391,7 +444,7 @@ function previewCard(zh, appState) {
         <strong>${text(zh, "生成预览", "Generation Preview")}</strong>
         <div class="mb-row">
           <button id="cg-preview" class="mb-btn" ${state.busy || !state.table || noModule ? "disabled" : ""}>${text(zh, "预览", "Preview")}</button>
-          <button id="cg-generate" class="mb-btn primary" ${state.busy || !state.table || noModule || !state.previewed || !state.files.length ? "disabled" : ""} title="${escapeHtml(text(zh, "先预览再生成", "Preview first"))}">${text(zh, "生成", "Generate")}</button>
+          <button id="cg-generate" class="mb-btn primary" ${state.busy || noModule || !previewed() ? "disabled" : ""} title="${escapeHtml(text(zh, "先预览再生成", "Preview first"))}">${text(zh, "生成", "Generate")}</button>
         </div>
       </div>
       <div class="mb-empty">${text(
@@ -399,7 +452,7 @@ function previewCard(zh, appState) {
         "先预览，再生成。只创建缺少的文件；已有的实体只补上缺的字段，其他已有文件不动。",
         "Preview, then generate. Only missing files are created; an existing entity only gets the fields it lacks, and other existing files are left alone.",
       )}</div>
-      ${noModule ? `<div class="mb-notice">${text(zh, "这是多模块项目，请先在左侧选择模块。", "This project has several modules. Choose one on the left first.")}</div>` : ""}
+      ${noModule ? `<div class="mb-notice">${escapeHtml(moduleNotice(zh, appState))}</div>` : ""}
       ${merges ? `<div class="mb-notice">${text(zh, "已有实体，点「生成」会往里面补字段，请先看清楚预览。", "The entity exists: Generate adds the missing fields to it. Check the preview first.")}</div>` : ""}
       ${
         state.files.length
@@ -418,6 +471,12 @@ function previewCard(zh, appState) {
     </div>`;
 }
 
+function moduleNotice(zh, appState) {
+  const all = projectModules(appState.snapshot);
+  if (all.length > 1) return text(zh, "这是多模块项目，请先选择模块。", "This project has several modules. Choose one first.");
+  return text(zh, `请填写模块目录，已有的 Mapper 在 ${all[0].dir} 下。`, `Fill in the module directory. The existing mappers are in ${all[0].dir}.`);
+}
+
 function errorCard(zh) {
   return `
     <div class="mb-card mb-error-box">
@@ -428,7 +487,6 @@ function errorCard(zh) {
           ? `<div class="mb-row">
               <button id="cg-permissions" class="mb-btn primary">${text(zh, "打开权限设置", "Open Permissions")}</button>
               <button id="cg-retry" class="mb-btn">${text(zh, "重试", "Retry")}</button>
-              <span class="mb-empty">${text(zh, "代码生成需要 database.schema 权限。", "Code generation needs database.schema.")}</span>
             </div>`
           : `<div class="mb-row"><button id="cg-retry" class="mb-btn">${text(zh, "重试", "Retry")}</button></div>`
       }
@@ -452,10 +510,6 @@ function statusLabel(status, zh) {
   return text(zh, "已存在", "exists");
 }
 
-function needsPermission(message) {
-  return /denied|permission|授权|权限|grant/i.test(String(message || ""));
-}
-
 function bind(root, appState) {
   const source = root.querySelector("#cg-source");
   const schema = root.querySelector("#cg-schema");
@@ -465,9 +519,6 @@ function bind(root, appState) {
       state.sourceId = source.value;
       state.schema = "";
       state.table = "";
-      state.tableInfo = null;
-      state.files = [];
-      state.previewed = false;
       state.error = "";
       await loadSchemas(root, appState);
     };
@@ -476,28 +527,22 @@ function bind(root, appState) {
   bindCombo(schema, state.schemas.map((name) => ({ value: name })), state.schema, zh, async (value) => {
     state.schema = value;
     state.table = "";
-    state.tableInfo = null;
-    state.files = [];
-    state.previewed = false;
     await loadTables(root, appState);
   });
   const tables = state.tables.map((item) => ({ value: item.name, detail: item.comment }));
   bindCombo(table, tables, state.table, zh, async (value) => {
     state.table = value;
-    state.files = [];
-    state.previewed = false;
     await loadTable(root, appState);
   });
   root.querySelectorAll("[data-setting]").forEach((input) => {
     input.oninput = () => {
       const key = input.dataset.setting;
       state.settings[key] = input.type === "checkbox" ? input.checked : input.value;
-      // 设置变了，之前的预览就不算数。
-      state.previewed = false;
+      const noModule = missingModule(appState);
       const generate = root.querySelector("#cg-generate");
-      if (generate) generate.disabled = true;
+      if (generate) generate.disabled = state.busy || noModule || !previewed();
       const preview = root.querySelector("#cg-preview");
-      if (preview) preview.disabled = state.busy || !state.table || missingModule(appState);
+      if (preview) preview.disabled = state.busy || !state.table || noModule;
     };
     if (input.type === "checkbox") {
       input.onchange = input.oninput;
@@ -508,12 +553,8 @@ function bind(root, appState) {
     module.onchange = () => {
       const item = projectModules(appState.snapshot)[Number(module.value)];
       if (module.value === "" || !item) return;
-      state.settings.moduleDir = item.dir;
-      state.settings.basePackage = item.basePackage || state.settings.basePackage;
-      state.settings.mapperPackage = item.mapperPackage || "mapper";
-      state.settings.mapperDir = item.mapperDir || "src/main/resources/mapper";
-      state.files = [];
-      state.previewed = false;
+      useModule(item);
+      clearPreview();
       renderCodeGen(root, appState);
     };
   }
@@ -553,24 +594,24 @@ function bind(root, appState) {
 }
 
 async function runPreview(root, appState, write) {
-  if (!state.table) return;
+  if (!state.table || state.busy) return;
+  const sent = JSON.stringify(request());
+  const same = whileSame(request);
   state.busy = true;
-  state.message = "";
+  state.error = "";
   renderCodeGen(root, appState);
   try {
-    const response = await bridge.rpc(write ? "generateCode" : "previewCode", {
-      sourceId: state.sourceId,
-      schema: state.schema,
-      table: state.table,
-      settings: state.settings,
-      mergeEntity: true,
-    });
-    state.files = response.files || [];
-    state.previewed = !write;
-    state.activeFile = Math.min(state.activeFile, Math.max(0, state.files.length - 1));
-    state.error = "";
-    state.needPermission = false;
+    const response = await bridge.rpc(write ? "generateCode" : "previewCode", request());
+    if (same()) {
+      state.files = response.files || [];
+      state.previewedFor = sent;
+      state.activeFile = Math.min(state.activeFile, Math.max(0, state.files.length - 1));
+    } else if (!write) {
+      appState.toast(text(appState.isZh, "表或设置已经改了，请重新预览", "The table or settings changed. Preview again"));
+    }
     if (write) {
+      // 文件已经写了，预览里的“新建”不再成立，再生成要重新预览。
+      state.previewedFor = "";
       const created = (response.results || []).filter((item) => item.action === "created").length;
       const merged = (response.results || []).filter((item) => item.action === "merged").length;
       appState.toast(
@@ -582,9 +623,10 @@ async function runPreview(root, appState, write) {
       );
     }
   } catch (error) {
-    state.error = errorMessage(error);
-    state.needPermission = needsPermission(state.error);
-    appState.toast(state.error);
+    if (same() || write) {
+      setError(error);
+      appState.toast(state.error);
+    }
   } finally {
     state.busy = false;
     renderCodeGen(root, appState);

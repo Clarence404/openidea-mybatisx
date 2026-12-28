@@ -1,6 +1,9 @@
 import { bridge } from "./bridge.js";
 import { text } from "./i18n.js";
-import { errorMessage, escapeHtml } from "./util.js";
+import { errorMessage, escapeHtml, redraw } from "./util.js";
+
+// 上千条问题时只画前面这些，过滤后就能看到其余的。
+const MAX_ISSUES = 200;
 
 let selectedFqn = "";
 let selectedMethod = "";
@@ -14,15 +17,23 @@ export function renderMappers(root, appState) {
     selectedFqn = snapshot.mappers[0]?.fqn || "";
     selectedMethod = snapshot.mappers[0]?.methods[0]?.name || "";
   }
-  root.innerHTML = `
+  const index = indexOf(snapshot);
+  const selected = index.mappers.get(selectedFqn);
+  const names = [...(selected?.methods || []).map((item) => item.name), ...(index.xmls.get(selectedFqn)?.statements || []).map((item) => item.id)];
+  // 刷新后选中的方法可能已经改名或删掉。
+  if (!names.includes(selectedMethod)) selectedMethod = selected?.methods[0]?.name || "";
+  redraw(
+    root,
+    `
     <div class="mb-row mb-toolbar">
       <input id="mapper-filter" class="mb-input" value="${escapeHtml(appState.filter)}"
         placeholder="${escapeHtml(text(zh, "过滤 Mapper、方法名、XML 语句...", "Filter mappers, methods, XML statements..."))}" />
       <label class="mb-check"><input id="mapper-only-issues" type="checkbox" ${onlyIssues ? "checked" : ""}/> ${text(zh, "只看问题", "Issues only")}</label>
-      <span class="mb-pill">${snapshot.mappers.length} Mappers</span>
+      <span class="mb-pill">${snapshot.mappers.length} ${text(zh, "个 Mapper", "mappers")}</span>
       <span class="mb-pill">${snapshot.xmlMappers.length} XML</span>
-      <span class="mb-pill">${snapshot.issues.length} ${text(zh, "问题", "Issues")}</span>
+      <span class="mb-pill">${snapshot.issues.length} ${text(zh, "个问题", "issues")}</span>
     </div>
+    ${snapshot.cut ? `<div class="mb-notice">${text(zh, `项目太大，这里只列出 ${snapshot.mappers.length} 个 Mapper。没列出的在编辑器里照常跳转和检查。`, `This project is too big to list everything: ${snapshot.mappers.length} mappers are shown. The others still have navigation and inspections in the editor.`)}</div>` : ""}
     <div class="mb-split mb-mapper-split">
       <section class="mb-pane mb-left-pane">
         <div class="mb-card mb-tree-card">
@@ -35,26 +46,27 @@ export function renderMappers(root, appState) {
       </section>
       <section class="mb-pane">
         <div class="mb-card mb-detail-card">
-          <div class="mb-detail-tabs">
-            <button class="mb-detail-tab ${detailMode === "method" ? "active" : ""}" data-detail="method">${text(zh, "方法", "Method")}</button>
-            <button class="mb-detail-tab ${detailMode === "xml" ? "active" : ""}" data-detail="xml">${text(zh, "XML 语句", "XML Statement")}</button>
-          </div>
+          <div id="mapper-detail-tabs" class="mb-detail-tabs"></div>
           <div id="mapper-detail"></div>
         </div>
       </section>
     </div>
-  `;
+  `,
+  );
 
   const tree = root.querySelector("#mapper-tree");
   const detail = root.querySelector("#mapper-detail");
+  const detailTabs = root.querySelector("#mapper-detail-tabs");
   const issues = root.querySelector("#mapper-issues");
   const filter = root.querySelector("#mapper-filter");
   const only = root.querySelector("#mapper-only-issues");
 
   const draw = () => {
-    tree.innerHTML = treeHtml(snapshot, appState.filter, zh);
-    detail.innerHTML = detailHtml(snapshot, zh);
-    issues.innerHTML = issueList(snapshot, zh);
+    const shown = shownMappers(index, appState.filter);
+    redraw(tree, treeHtml(index, shown, zh));
+    redraw(detailTabs, detailTabsHtml(zh));
+    detail.innerHTML = detailHtml(index, zh);
+    issues.innerHTML = issueList(index, shown, zh);
   };
 
   filter.oninput = () => {
@@ -69,7 +81,7 @@ export function renderMappers(root, appState) {
     const mapper = event.target.closest("[data-mapper]");
     if (mapper) {
       selectedFqn = mapper.dataset.mapper;
-      const item = snapshot.mappers.find((entry) => entry.fqn === selectedFqn);
+      const item = index.mappers.get(selectedFqn);
       selectedMethod = item?.methods[0]?.name || "";
       draw();
       return;
@@ -88,13 +100,13 @@ export function renderMappers(root, appState) {
       draw();
     }
   };
-  detail.onclick = async (event) => {
+  detailTabs.onclick = (event) => {
     const tab = event.target.closest("[data-detail]");
-    if (tab) {
-      detailMode = tab.dataset.detail;
-      draw();
-      return;
-    }
+    if (!tab) return;
+    detailMode = tab.dataset.detail;
+    draw();
+  };
+  detail.onclick = async (event) => {
     const target = event.target.closest("[data-open]");
     if (!target) return;
     await openLocation(target, appState);
@@ -119,14 +131,23 @@ async function openLocation(target, appState) {
   }
 }
 
-function treeHtml(snapshot, filter, zh) {
+// 每输入一个字都要对全部 Mapper 过滤一遍，先按名称和路径建好索引。
+function indexOf(snapshot) {
+  return {
+    all: snapshot.mappers,
+    // 不同模块可能有同名的接口，按名称找时取第一个。
+    mappers: new Map([...snapshot.mappers].reverse().map((mapper) => [mapper.fqn, mapper])),
+    xmls: new Map(snapshot.xmlMappers.map((xml) => [xml.namespace, xml])),
+    issues: snapshot.issues,
+    issuePaths: new Set(snapshot.issues.map((issue) => issue.path)),
+  };
+}
+
+function shownMappers(index, filter) {
   const query = filter.trim().toLowerCase();
-  const mappers = snapshot.mappers.filter((mapper) => {
-    const xml = snapshot.xmlMappers.find((item) => item.namespace === mapper.fqn);
-    const hasIssue =
-      snapshot.issues.some((issue) => issue.path === mapper.path) ||
-      snapshot.issues.some((issue) => issue.path === xml?.path);
-    if (onlyIssues && !hasIssue) return false;
+  return index.all.filter((mapper) => {
+    const xml = index.xmls.get(mapper.fqn);
+    if (onlyIssues && !index.issuePaths.has(mapper.path) && !index.issuePaths.has(xml?.path)) return false;
     if (!query) return true;
     return (
       mapper.fqn.toLowerCase().includes(query) ||
@@ -134,12 +155,24 @@ function treeHtml(snapshot, filter, zh) {
       (xml?.statements || []).some((statement) => statement.id.toLowerCase().includes(query))
     );
   });
+}
+
+function detailTabsHtml(zh) {
+  return [
+    ["method", text(zh, "方法", "Method")],
+    ["xml", text(zh, "XML 语句", "XML Statement")],
+  ]
+    .map(([id, label]) => `<button class="mb-detail-tab ${detailMode === id ? "active" : ""}" data-detail="${id}">${label}</button>`)
+    .join("");
+}
+
+function treeHtml(index, mappers, zh) {
   if (!mappers.length) {
     return `<div class="mb-empty">${text(zh, "没有匹配的 Mapper。", "No matching mappers.")}</div>`;
   }
   return mappers
     .map((mapper) => {
-      const xml = snapshot.xmlMappers.find((item) => item.namespace === mapper.fqn);
+      const xml = index.xmls.get(mapper.fqn);
       const selected = mapper.fqn === selectedFqn;
       const methods = selected
         ? mapper.methods
@@ -168,7 +201,7 @@ function treeHtml(snapshot, filter, zh) {
       return `<div class="mb-tree-node">
         <button class="mb-tree-row mb-tree-mapper ${selected ? "active" : ""}" data-mapper="${escapeHtml(mapper.fqn)}">
           <span class="mb-tree-caret">${selected ? "▾" : "▸"}</span>
-          <span class="mb-tree-label">${escapeHtml(mapper.fqn)}</span>
+          <span class="mb-tree-label" title="${escapeHtml(mapper.fqn)}">${escapeHtml(mapper.simpleName)} <small>${escapeHtml(mapper.fqn.slice(0, -mapper.simpleName.length - 1))}</small></span>
           <span class="mb-pill">${escapeHtml(mapper.framework)}</span>
         </button>
         ${methods}
@@ -178,14 +211,17 @@ function treeHtml(snapshot, filter, zh) {
     .join("");
 }
 
-function detailHtml(snapshot, zh) {
-  const mapper = snapshot.mappers.find((item) => item.fqn === selectedFqn);
+function detailHtml(index, zh) {
+  const mapper = index.mappers.get(selectedFqn);
   if (!mapper) {
     return `<div class="mb-empty">${text(zh, "选择左侧 Mapper 查看详情。", "Select a mapper on the left.")}</div>`;
   }
-  const xml = snapshot.xmlMappers.find((item) => item.namespace === mapper.fqn);
-  const method = mapper.methods.find((item) => item.name === selectedMethod) || mapper.methods[0];
+  const xml = index.xmls.get(mapper.fqn);
   if (detailMode === "method") {
+    const method = mapper.methods.find((item) => item.name === selectedMethod);
+    if (!method && selectedMethod) {
+      return `<div class="mb-empty">${escapeHtml(text(zh, `接口里没有 ${selectedMethod} 方法。`, `The interface has no method ${selectedMethod}.`))}</div>`;
+    }
     if (!method) {
       return `<div class="mb-empty">${text(zh, "这个 Mapper 没有方法。", "This mapper has no methods.")}</div>`;
     }
@@ -231,7 +267,11 @@ function detailHtml(snapshot, zh) {
       }
     `;
   }
-  const statement = xml?.statements.find((item) => item.id === selectedMethod) || xml?.statements[0];
+  // 选了方法就只看它的语句：拿 XML 里的第一条顶替，会当成是它的。
+  const statement = selectedMethod ? xml?.statements.find((item) => item.id === selectedMethod) : xml?.statements[0];
+  if (!statement && selectedMethod) {
+    return `<div class="mb-empty">${escapeHtml(text(zh, `XML 里没有 ${selectedMethod} 的语句。`, `The XML has no statement for ${selectedMethod}.`))}</div>`;
+  }
   if (!statement) {
     return `<div class="mb-empty">${text(zh, "这个 Mapper 没有 XML 语句。", "This mapper has no XML statements.")}</div>`;
   }
@@ -251,11 +291,23 @@ function detailHtml(snapshot, zh) {
   `;
 }
 
-function issueList(snapshot, zh) {
-  if (snapshot.issues.length === 0) {
+function issueList(index, shown, zh) {
+  if (index.issues.length === 0) {
     return `<div class="mb-success">${text(zh, "未发现 MyBatis 映射问题。", "No MyBatis inspection issues detected.")}</div>`;
   }
-  return snapshot.issues
+  // 和左边的列表用同样的过滤条件。
+  const paths = new Set(shown.flatMap((mapper) => [mapper.path, index.xmls.get(mapper.fqn)?.path]));
+  const issues = index.issues.filter((issue) => paths.has(issue.path));
+  if (!issues.length) {
+    return `<div class="mb-empty">${text(zh, "列出的 Mapper 没有问题。", "No issues in the mappers listed.")}</div>`;
+  }
+  const rest = issues.length - MAX_ISSUES;
+  const more =
+    rest > 0
+      ? `<div class="mb-empty">${text(zh, `还有 ${rest} 个，过滤 Mapper 后查看。`, `${rest} more. Filter the mappers to see them.`)}</div>`
+      : "";
+  return issues
+    .slice(0, MAX_ISSUES)
     .map((issue) => {
       const line = issue.range?.start?.line ?? issue.line ?? 0;
       const character = issue.range?.start?.character ?? 0;
@@ -270,5 +322,5 @@ function issueList(snapshot, zh) {
             data-path="${escapeHtml(issue.path)}" data-line="${line}" data-character="${character}">L${line + 1}</button>
         </div>`;
     })
-    .join("");
+    .join("") + more;
 }

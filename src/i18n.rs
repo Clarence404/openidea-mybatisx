@@ -138,9 +138,12 @@ mod tests {
             };
             let left: Vec<_> = leftovers(&without_calls(&text, "text("))
                 .into_iter()
-                // 还不知道语言时的提示写成双语；权限判断要认得两种语言的报错。
-                .filter(|line| !line.contains("Retry") && !line.contains("Could not read"))
-                .filter(|line| !line.contains("denied|permission"))
+                // 还不知道语言时的提示写成双语。
+                .filter(|line| {
+                    !["Retry", "Could not read", "Reading mappers"]
+                        .iter()
+                        .any(|english| line.contains(english))
+                })
                 .collect();
             assert!(left.is_empty(), "{path}: {left:#?}");
         }
@@ -159,7 +162,13 @@ mod tests {
                 assert!(zh.contains_key(text), "{key}.{field} 缺少中文：{text}");
             }
         }
-        for line in read("plugin.toml").lines() {
+        let manifest = read("plugin.toml").replace("\r\n", "\n");
+        let reasons = manifest.split_once("[capabilities.reasons]\n").unwrap().1;
+        for line in reasons.lines().take_while(|line| !line.is_empty()) {
+            let text = line.split_once(" = ").unwrap().1.trim_matches('"');
+            assert!(zh.contains_key(text), "权限说明缺少中文：{text}");
+        }
+        for line in manifest.lines() {
             assert!(!is_chinese(line) || line.trim().starts_with('#'), "{line}");
             let Some(text) = line.strip_prefix("title = \"") else {
                 continue;

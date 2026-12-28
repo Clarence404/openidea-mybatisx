@@ -1,25 +1,26 @@
 import { bridge } from "./bridge.js";
 import { text } from "./i18n.js";
-import { CHOOSE_AGAIN, currentSourceId, errorMessage, escapeHtml, sourceOptionsHtml } from "./util.js";
+import { currentSourceId, errorMessage, escapeHtml, hasSource, redraw, resultHtml, sourceOptionsHtml, whileSame } from "./util.js";
 
 const state = {
+  // 每次刷新加一：刷新之前开始的分析，回复不能算数。
+  version: 0,
   loaded: false,
+  loading: false,
   chains: [],
   filter: "",
-  files: [],
   selected: "",
   disabled: new Set(),
   result: null,
+  rows: null,
   error: "",
-  busy: false,
+  // 正在执行的链。
+  busy: new Set(),
   sourceId: "",
 };
 
-function canUseSource() {
-  return state.sourceId && state.sourceId !== CHOOSE_AGAIN;
-}
-
 export function resetWrappers() {
+  state.version += 1;
   state.loaded = false;
 }
 
@@ -36,43 +37,46 @@ function chainListHtml() {
     .join("");
 }
 
-export async function renderWrappers(root, appState) {
+function currentChain() {
+  return state.chains.find((chain) => chain.id === state.selected);
+}
+
+export function renderWrappers(root, appState) {
   const zh = appState.isZh;
-  if (!state.loaded) {
-    await loadChains(root, appState);
-    return;
+  if (!state.loaded && !state.loading) {
+    void loadChains(root, appState);
   }
-  const current = state.chains.find((chain) => chain.id === state.selected) || state.chains[0];
-  if (current && current.id !== state.selected) {
-    state.selected = current.id;
-    state.disabled = new Set();
-    state.result = null;
-    await refreshResult(current);
-  }
+  const current = currentChain();
   const sources = appState.snapshot.connectedSources || [];
   state.sourceId = currentSourceId(sources, state.sourceId);
   // 条件的值来自 Java 变量，这里只有 `?`，不能直接执行。
-  const canRun = current && current.kind === "select" && state.result?.sql && !state.result.params?.length;
-  root.innerHTML = `
+  const canRun = current?.kind === "select" && state.result?.sql && !state.result.params?.length;
+  const busy = state.busy.has(state.selected);
+  redraw(
+    root,
+    `
     <div class="mb-split">
       <section class="mb-pane mb-left-pane">
         <div class="mb-card">
           <div class="mb-row mb-between">
             <strong>${text(zh, "Wrapper 链", "Wrapper Chains")}</strong>
-            <button id="wr-reload" class="mb-btn">${text(zh, "重新分析", "Re-analyze")}</button>
+            <button id="wr-reload" class="mb-btn" ${state.loading ? "disabled" : ""}>${text(zh, "重新分析", "Re-analyze")}</button>
           </div>
           <div class="mb-empty">${text(
             zh,
             "静态解析 LambdaQueryWrapper / QueryWrapper / LambdaUpdateWrapper / UpdateWrapper 链，不连接数据库。",
             "Statically parses LambdaQueryWrapper / QueryWrapper / LambdaUpdateWrapper / UpdateWrapper chains without a database.",
           )}</div>
+          ${state.loading ? `<div class="mb-empty">${text(zh, "正在分析 Java 文件...", "Reading the Java files...")}</div>` : ""}
           ${state.error && !state.chains.length ? `<div class="mb-error-box">${escapeHtml(state.error)}</div>` : ""}
           ${
             state.chains.length
               ? `<input id="wr-filter" class="mb-input" value="${escapeHtml(state.filter)}"
                    placeholder="${escapeHtml(text(zh, "过滤文件名、实体...", "Filter files, entities..."))}" />
                  <div id="wr-list" class="mb-statement-list">${chainListHtml()}</div>`
-              : `<div class="mb-empty">${text(zh, "没有发现 MyBatis-Plus Wrapper 链。打开含 Wrapper 的 Java 文件后点击“重新分析”。", "No MyBatis-Plus wrapper chains found. Open a Java file using wrappers and re-analyze.")}</div>`
+              : state.loading
+                ? ""
+                : `<div class="mb-empty">${text(zh, "没有发现 MyBatis-Plus Wrapper 链。打开含 Wrapper 的 Java 文件后点击“重新分析”。", "No MyBatis-Plus wrapper chains found. Open a Java file using wrappers and re-analyze.")}</div>`
           }
         </div>
       </section>
@@ -104,42 +108,33 @@ export async function renderWrappers(root, appState) {
                       : ""
                   }
                   <button id="wr-copy" class="mb-btn" ${!state.result?.sql ? "disabled" : ""}>${text(zh, "复制 SQL", "Copy SQL")}</button>
-                  <button id="wr-output" class="mb-btn" ${!state.result?.sql ? "disabled" : ""}>Output</button>
-                  <button id="wr-run" class="mb-btn" ${!canRun || !canUseSource() ? "disabled" : ""} title="${escapeHtml(text(zh, "没有参数的 SELECT 才能直接执行；带 ? 的请复制后填值", "Only a SELECT without ? can run; copy the others and fill in the values"))}">${text(zh, "执行", "Run")}</button>
+                  <button id="wr-output" class="mb-btn" ${!state.result?.sql ? "disabled" : ""}>${text(zh, "输出到 Output", "Send to Output")}</button>
+                  <button id="wr-run" class="mb-btn" ${!canRun || !hasSource(state.sourceId) || busy ? "disabled" : ""} title="${escapeHtml(text(zh, "没有参数的 SELECT 才能直接执行；带 ? 的请复制后填值", "Only a SELECT without ? can run; copy the others and fill in the values"))}">${busy ? text(zh, "执行中...", "Running...") : text(zh, "执行", "Run")}</button>
                 </div>
                 ${state.error ? `<div class="mb-error-box">${escapeHtml(state.error)}</div>` : ""}
                 ${state.result?.sql ? `<pre class="mb-code mb-sql-result">${escapeHtml(state.result.sql)}</pre>` : ""}
                 ${warningsHtml(state.result, zh)}
                 ${paramsHtml(state.result, zh)}
                 ${skippedHtml(state.result, zh)}
-                ${state.result?.rows ? rowsHtml(state.result) : ""}
+                ${state.rows ? resultHtml(state.rows, zh) : ""}
               </div>`
             : `<div class="mb-empty">${text(zh, "选择一条 Wrapper 链查看还原后的 SQL。", "Select a wrapper chain to see the rendered SQL.")}</div>`
         }
       </section>
     </div>
-  `;
+  `,
+  );
   const reload = root.querySelector("#wr-reload");
-  if (reload) {
-    reload.onclick = async () => {
-      state.loaded = false;
-      await loadChains(root, appState);
-    };
-  }
+  if (reload) reload.onclick = () => loadChains(root, appState);
   const list = root.querySelector("#wr-list");
   if (list) {
-    list.onclick = async (event) => {
+    list.onclick = (event) => {
       const button = event.target.closest("[data-chain]");
       if (!button) return;
-      const top = list.scrollTop;
       state.selected = button.dataset.chain;
       state.disabled = new Set();
       state.result = null;
-      state.error = "";
-      await refreshResult(state.chains.find((chain) => chain.id === state.selected));
-      await renderWrappers(root, appState);
-      const next = root.querySelector("#wr-list");
-      if (next) next.scrollTop = top;
+      void refreshResult(root, appState);
     };
   }
   const filter = root.querySelector("#wr-filter");
@@ -150,11 +145,10 @@ export async function renderWrappers(root, appState) {
     };
   }
   root.querySelectorAll("[data-toggle]").forEach((checkbox) => {
-    checkbox.onchange = async () => {
+    checkbox.onchange = () => {
       if (checkbox.checked) state.disabled.delete(checkbox.dataset.toggle);
       else state.disabled.add(checkbox.dataset.toggle);
-      await refreshResult(current);
-      await renderWrappers(root, appState);
+      void refreshResult(root, appState);
     };
   });
   const copy = root.querySelector("#wr-copy");
@@ -162,7 +156,9 @@ export async function renderWrappers(root, appState) {
   if (sourceSelect) {
     sourceSelect.onchange = () => {
       state.sourceId = sourceSelect.value;
-      void renderWrappers(root, appState);
+      // 查询结果是上一个数据源的。
+      state.rows = null;
+      renderWrappers(root, appState);
     };
   }
   if (copy) {
@@ -191,59 +187,79 @@ export async function renderWrappers(root, appState) {
     };
   }
   const run = root.querySelector("#wr-run");
-  if (run) {
-    run.onclick = async () => {
-      if (!canUseSource() || current?.kind !== "select") return;
-      state.busy = true;
-      state.error = "";
-      try {
-        const result = await bridge.rpc("executeSql", {
-          sourceId: state.sourceId,
-          sql: state.result.sql,
-          maxRows: 100,
-        });
-        state.result = { ...state.result, rows: result };
-      } catch (error) {
-        state.error = errorMessage(error);
-      } finally {
-        state.busy = false;
-        await renderWrappers(root, appState);
-      }
-    };
+  if (run) run.onclick = () => execute(root, appState);
+}
+
+async function execute(root, appState) {
+  const { selected } = state;
+  if (!hasSource(state.sourceId) || currentChain()?.kind !== "select" || state.busy.has(selected)) return;
+  // 回复到了，用户可能已经在看别的链：不能把这条的结果放到那条下面。
+  const same = whileSame(() => [state.selected, state.sourceId, state.result?.sql]);
+  state.busy.add(selected);
+  state.rows = null;
+  state.error = "";
+  renderWrappers(root, appState);
+  try {
+    const rows = await bridge.rpc("executeSql", {
+      sourceId: state.sourceId,
+      sql: state.result.sql,
+      maxRows: 100,
+    });
+    if (same()) state.rows = rows;
+  } catch (error) {
+    if (same()) state.error = errorMessage(error);
+  } finally {
+    state.busy.delete(selected);
+    renderWrappers(root, appState);
   }
 }
 
 async function loadChains(root, appState) {
+  state.loading = true;
+  renderWrappers(root, appState);
+  const same = whileSame(() => state.version);
   try {
     const response = await bridge.rpc("wrapperChains", {});
-    state.chains = response.chains || [];
-    state.files = response.files || [];
-    state.loaded = true;
-    state.selected = state.chains[0]?.id || "";
-    state.disabled = new Set();
-    state.result = null;
-    state.error = "";
-    if (state.chains.length) await refreshResult(state.chains[0]);
+    if (same()) {
+      state.loaded = true;
+      state.chains = response.chains || [];
+      state.result = null;
+      state.error = "";
+      if (!currentChain()) {
+        state.selected = state.chains[0]?.id || "";
+        state.disabled = new Set();
+      }
+    }
   } catch (error) {
-    state.loaded = true;
-    state.error = errorMessage(error);
-    appState.toast(state.error);
+    if (same()) {
+      state.loaded = true;
+      state.error = errorMessage(error);
+      appState.toast(state.error);
+    }
   }
-  await renderWrappers(root, appState);
+  state.loading = false;
+  // 等待期间刷新过：重画时会再分析一次。
+  if (state.loaded && currentChain() && !state.error) void refreshResult(root, appState);
+  else renderWrappers(root, appState);
 }
 
-async function refreshResult(chain) {
+async function refreshResult(root, appState) {
+  const chain = currentChain();
   if (!chain) return;
+  const same = whileSame(() => [state.version, state.selected, [...state.disabled]]);
+  state.rows = null;
+  state.error = "";
+  renderWrappers(root, appState);
   try {
-    state.result = await bridge.rpc("renderWrapper", {
-      chain,
-      disabled: [...state.disabled],
-    });
-    state.error = "";
+    const result = await bridge.rpc("renderWrapper", { chain, disabled: [...state.disabled] });
+    if (!same()) return;
+    state.result = result;
   } catch (error) {
+    if (!same()) return;
     state.error = errorMessage(error);
     state.result = null;
   }
+  renderWrappers(root, appState);
 }
 
 function shortPath(path) {
@@ -278,24 +294,6 @@ function paramsHtml(result, zh) {
             )
             .join("")}
         </tbody>
-      </table>
-    </div>`;
-}
-
-function rowsHtml(result) {
-  const rows = result.rows.rows || [];
-  if (!result.rows.columns?.length) {
-    return `<div class="mb-pill">Affected: ${result.rows.affected ?? 0} · ${result.rows.elapsedMs ?? 0} ms</div>`;
-  }
-  return `
-    <div class="mb-row">
-      <span class="mb-pill">${rows.length} rows</span>
-      <span class="mb-pill">${result.rows.elapsedMs ?? 0} ms</span>
-    </div>
-    <div class="mb-table-wrap">
-      <table class="mb-table">
-        <thead><tr>${result.rows.columns.map((column) => `<th>${escapeHtml(column.name)}</th>`).join("")}</tr></thead>
-        <tbody>${rows.map((row) => `<tr>${row.map((cell) => `<td>${cell === null ? "<span class=mb-empty>NULL</span>" : escapeHtml(cell)}</td>`).join("")}</tr>`).join("")}</tbody>
       </table>
     </div>`;
 }

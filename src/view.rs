@@ -8,7 +8,7 @@ use openidea_plugin::{Error, Invocation, host};
 use serde_json::{Value, json};
 
 use crate::codegen::{self, GenSettings};
-use crate::project::{MapperFile, scan_mappers};
+use crate::project::{MapperFile, load_mapper, mapper_xmls, scan_mappers};
 use crate::sql_log;
 use crate::sql_preview;
 use crate::templates;
@@ -41,10 +41,6 @@ impl Views for PanelView {
         };
         match message["op"].as_str().unwrap_or("") {
             "ready" => {
-                let _task = host::begin_task(
-                    &tr!("MyBatisX: 读取 Mapper", "MyBatisX: Reading mappers"),
-                    false,
-                );
                 let payload = json!({
                     "op": "init",
                     "locale": host::locale(),
@@ -56,25 +52,7 @@ impl Views for PanelView {
                 let id = message["id"].as_u64().unwrap_or(0);
                 let method = message["method"].as_str().unwrap_or("");
                 let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
-                // 要扫描项目、连数据库的请求可能超过普通调用的 5 秒；任务期间放宽到 60 秒。
-                let slow = matches!(
-                    method,
-                    "getSnapshot"
-                        | "refreshIndex"
-                        | "wrapperChains"
-                        | "renderWrapper"
-                        | "executeSql"
-                        | "openInDbConsole"
-                        | "dynamicParams"
-                        | "codegenOptions"
-                        | "codegenConnect"
-                        | "codegenSchemas"
-                        | "codegenTables"
-                        | "codegenTable"
-                        | "previewCode"
-                        | "generateCode"
-                );
-                let _task = slow.then(|| host::begin_task(&format!("MyBatisX: {method}"), false));
+                let _task = task_title(method).map(|title| host::begin_task(&title, false));
                 let reply = match handle_rpc(method, &params, ctx) {
                     Ok(data) => json!({"op": "rpc-result", "id": id, "ok": true, "data": data}),
                     Err(error) => {
@@ -87,6 +65,25 @@ impl Views for PanelView {
         }
         Ok(())
     }
+}
+
+/// 要扫描项目、连数据库的请求可能超过普通调用的 5 秒，任务期间放宽到 60 秒；标题显示在进度里。
+fn task_title(method: &str) -> Option<String> {
+    Some(match method {
+        "wrapperChains" | "renderWrapper" => {
+            tr!("MyBatisX: 分析 Wrapper", "MyBatisX: Reading wrappers")
+        }
+        "executeSql" => tr!("MyBatisX: 执行 SQL", "MyBatisX: Running SQL"),
+        "openInDbConsole" => tr!("MyBatisX: 打开查询控制台", "MyBatisX: Opening the console"),
+        "dynamicParams" => tr!("MyBatisX: 读取语句参数", "MyBatisX: Reading parameters"),
+        "codegenConnect" => tr!("MyBatisX: 连接数据源", "MyBatisX: Connecting"),
+        "codegenOptions" | "codegenSchemas" | "codegenTables" | "codegenTable" => {
+            tr!("MyBatisX: 读取表结构", "MyBatisX: Reading tables")
+        }
+        "previewCode" => tr!("MyBatisX: 预览代码", "MyBatisX: Previewing code"),
+        "generateCode" => tr!("MyBatisX: 生成代码", "MyBatisX: Generating code"),
+        _ => return None,
+    })
 }
 
 pub fn refresh_panel(ctx: &Invocation) -> Result<(), Error> {
@@ -103,15 +100,15 @@ pub fn refresh_panel(ctx: &Invocation) -> Result<(), Error> {
 
 fn handle_rpc(method: &str, params: &Value, ctx: &Invocation) -> Result<Value, Error> {
     match method {
-        "locale" => Ok(json!({"locale": host::locale()})),
+        // 页面隔几秒问一次：语言换了要重画，generation 变了说明项目文件有改动。
+        "status" => Ok(json!({
+            "locale": host::locale(),
+            "generation": ctx.project().map_or(0, |project| project.generation().unwrap_or(0)),
+        })),
         "getSnapshot" => Ok(build_snapshot(ctx, false)),
         "refreshIndex" => Ok(build_snapshot(ctx, true)),
         "openPermissions" => {
             host::open_permissions()?;
-            Ok(json!({"opened": true}))
-        }
-        "openSettings" => {
-            host::open_settings(None)?;
             Ok(json!({"opened": true}))
         }
         "openLocation" => {
@@ -171,14 +168,15 @@ fn handle_rpc(method: &str, params: &Value, ctx: &Invocation) -> Result<Value, E
             host::output_reveal(channel)?;
             Ok(json!({"sent": true}))
         }
-        "runCommand" => {
-            let command = params["command"]
-                .as_str()
-                .ok_or_else(|| Error::Invalid(tr!("缺少命令 id", "The command id is missing")))?;
-            let value = host::execute_command(command, None)?;
-            Ok(json!({"result": value}))
+        "codegenOptions" => {
+            // 没有权限时数据源列表是空的，要说缺哪项权限，不能让页面说没找到数据源。
+            if let Some(project) = ctx.project()
+                && let Err(error @ Error::Denied(_)) = project.connected_data_sources()
+            {
+                return Err(error);
+            }
+            codegen_options(ctx)
         }
-        "codegenOptions" => codegen_options(ctx),
         "codegenConnect" => {
             let name = params["name"].as_str().unwrap_or("");
             let source_id = crate::sql_run::connect_by_name(ctx, name)?;
@@ -549,14 +547,22 @@ pub(crate) fn build_snapshot(ctx: &Invocation, refresh: bool) -> Value {
     {
         return cached;
     }
-    let mappers = scan_mappers(&project, 500);
+    // 大项目扫描会超过普通调用的 5 秒；每次汇报进度，宿主都重新给足时间和计算额度。
+    let task = host::begin_task(
+        &tr!("MyBatisX: 读取 Mapper", "MyBatisX: Reading mappers"),
+        false,
+    );
+    let (mappers, cut) = list_mappers(&project, &task);
     let mut frameworks = BTreeSet::new();
     let mut mappers_json = Vec::new();
     let mut xml_json = Vec::new();
     let mut issues = Vec::new();
     let mut seen_xml = BTreeSet::new();
 
-    for mapper in &mappers {
+    for (index, mapper) in mappers.iter().enumerate() {
+        if index % REPORT_EVERY == 0 {
+            task.report(index as u32, Some(mappers.len() as u32), None);
+        }
         let framework = if mapper.java.base_mapper_entity.is_some()
             || mapper.java_text.contains("com.baomidou")
         {
@@ -768,7 +774,9 @@ pub(crate) fn build_snapshot(ctx: &Invocation, refresh: bool) -> Value {
         "root": root,
         "detectedFrameworks": frameworks.into_iter().collect::<Vec<_>>(),
         "connectedSources": sources,
+        "generation": generation,
         "mappers": mappers_json,
+        "cut": cut,
         "xmlMappers": xml_json,
         "entities": [],
         "tables": [],
@@ -792,7 +800,9 @@ fn empty_snapshot() -> Value {
         "root": "",
         "detectedFrameworks": [],
         "connectedSources": [],
+        "generation": 0,
         "mappers": [],
+        "cut": false,
         "xmlMappers": [],
         "entities": [],
         "tables": [],
@@ -801,6 +811,87 @@ fn empty_snapshot() -> Value {
         "defaultFramework": "auto",
         "defaultDialect": "mysql",
     })
+}
+
+/// 面板最多列出的 Mapper 数。
+const MAX_MAPPERS: usize = 500;
+/// 名字不是 `XxxMapper` 的文件最多读多少个来判断，免得 dao 包很大的项目一直读下去。
+const MAX_CANDIDATES: usize = 1_000;
+const MAX_JAVA_FILES: usize = 20_000;
+/// 每处理这么多个文件汇报一次进度。
+const REPORT_EVERY: usize = 50;
+
+/// 面板里的 Mapper，以及是不是没列全。
+///
+/// 除了 `XxxMapper`，还有 `XxxDao`、在 mapper / dao 包下的，和 XML 的 namespace 指到的接口。
+/// 逐个去找，几百个就会超时，所以只列一次 Java 文件，按路径挑出来再读。
+fn list_mappers(project: &openidea_plugin::Project, task: &host::Task) -> (Vec<MapperFile>, bool) {
+    let mut mappers = scan_mappers(project, MAX_MAPPERS as u32);
+    let xmls = mapper_xmls(project);
+    let named: HashSet<String> = xmls
+        .by_namespace
+        .keys()
+        .map(|namespace| format!("{}.java", namespace.replace('.', "/")))
+        .collect();
+    let known: HashSet<String> = mappers.iter().map(|m| m.java_path.clone()).collect();
+    let files = project
+        .find_files("**/*.java", MAX_JAVA_FILES as u32)
+        .unwrap_or_default();
+    let mut cut = files.len() >= MAX_JAVA_FILES;
+    let mut rest: Vec<(u8, String)> = files
+        .into_iter()
+        .filter(|path| !known.contains(path))
+        .filter_map(|path| Some((mapper_rank(&path.replace('\\', "/"), &named)?, path)))
+        .collect();
+    rest.sort();
+    cut |= rest.len() > MAX_CANDIDATES;
+    for (index, (_, path)) in rest.into_iter().take(MAX_CANDIDATES).enumerate() {
+        if index % REPORT_EVERY == 0 {
+            task.report(index as u32, None, None);
+        }
+        let Some(mapper) = load_mapper(project, &path, &xmls).filter(uses_mybatis) else {
+            continue;
+        };
+        if mappers.len() >= MAX_MAPPERS {
+            cut = true;
+            break;
+        }
+        mappers.push(mapper);
+    }
+    mappers.sort_by(|a, b| a.java_path.cmp(&b.java_path));
+    (mappers, cut)
+}
+
+/// 名字不是 `XxxMapper` 的，要有 XML、注解或实体才算：`XxxDao` 也可能是 JDBC、Hibernate 的接口，
+/// 列进来会把它的每个方法都报成缺少 SQL。
+fn uses_mybatis(mapper: &MapperFile) -> bool {
+    let java = &mapper.java;
+    java.name.ends_with("Mapper")
+        || mapper.xml.is_some()
+        || java.base_mapper_entity.is_some()
+        || java.annotations.iter().any(|a| a.name == "Mapper")
+        || java.methods.iter().any(|m| m.has_annotation_sql())
+}
+
+/// 这个 Java 文件像不像 Mapper：有 XML 的排最前，再看文件名，最后看包名。真假由 `load_mapper` 判断。
+fn mapper_rank(path: &str, named: &HashSet<String>) -> Option<u8> {
+    let has_xml = path
+        .match_indices('/')
+        .any(|(at, _)| named.contains(&path[at + 1..]));
+    let (dir, file) = path.rsplit_once('/').unwrap_or(("", path));
+    let name = file.strip_suffix(".java").unwrap_or(file);
+    if has_xml {
+        Some(0)
+    } else if ["Mapper", "Dao", "DAO"].iter().any(|s| name.ends_with(s)) {
+        Some(1)
+    } else if dir
+        .split('/')
+        .any(|part| matches!(part, "mapper" | "mappers" | "dao"))
+    {
+        Some(2)
+    } else {
+        None
+    }
 }
 
 fn linked_xml(mapper: &MapperFile) -> Option<&MapperXml> {
@@ -1177,3 +1268,7 @@ public class UserQueryService {
         assert_eq!(refreshed["mappers"].as_array().unwrap().len(), 1);
     }
 }
+
+#[cfg(test)]
+#[path = "view_tests.rs"]
+mod panel_tests;

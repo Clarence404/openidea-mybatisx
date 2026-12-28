@@ -28,11 +28,11 @@ optional = [
 [capabilities.reasons]
 "project.write" = "Generates Mapper XML, entities, services, controllers, and fills missing Mapper XML statements."
 "database.schema" = "Reads non-sensitive identities of connected data sources to resolve host connection IDs for Mapper SQL execution and table structures for code generation."
-"database.query" = "Runs SQL only when the user clicks Run SQL in the SQL log, Dynamic SQL or Wrapper panel or on a Mapper XML SELECT statement (Mapper XML entry allows read-only SELECT/WITH only)."
-"database.sources" = "Creates database connections from non-production project configs in host secure storage for Mapper XML SQL; never rewrites .openidea/data-sources.toml."
+"database.query" = "Runs a statement only when the user clicks Run in the SQL Log, Dynamic SQL or Wrapper panel or on a Mapper XML SELECT statement. Only a single read-only SELECT/WITH is accepted."
+"database.sources" = "Adds a data source from a non-production configuration file of the project when the user clicks Connect or Run, for running SQL and generating code. The password goes to the secure storage of the IDE; .openidea/data-sources.toml is never edited directly."
 "run.output" = "Writes restored or rendered SQL to the Output panel."
 "clipboard.read" = "Reads MyBatis SQL logs from the clipboard only when the user runs the restore command."
-"clipboard" = "Copies restored or rendered SQL to the clipboard; never executes it."
+"clipboard" = "Copies restored or rendered SQL and converted camelCase names to the clipboard when the user asks for it."
 
 [[contributes.providers]]
 kinds = ["completion", "definition", "code-actions", "diagnostics", "document-symbols", "rename", "injections"]

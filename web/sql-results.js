@@ -1,4 +1,5 @@
-import { setLocale, text } from "./i18n.js";
+import { currentZh, setLocale, text } from "./i18n.js";
+import { errorMessage, escapeHtml } from "./util.js";
 
 const host = window.openidea || null;
 const app = document.querySelector("#app");
@@ -15,28 +16,19 @@ function dedent(sql) {
   return [first, ...rest.map((line) => line.slice(cut))].join("\n");
 }
 
-function escapeHtml(value) {
-  return String(value ?? "")
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#39;");
-}
-
 function shortPath(value) {
   const parts = String(value || "").split(/[\\/]/).filter(Boolean);
   return parts[parts.length - 1] || String(value || "");
 }
 
-function showToast(message) {
+function showToast(message, ms = 1600) {
   const old = document.querySelector(".toast");
   old?.remove();
   const toast = document.createElement("div");
   toast.className = "toast";
   toast.textContent = message;
   document.body.append(toast);
-  setTimeout(() => toast.remove(), 1600);
+  setTimeout(() => toast.remove(), ms);
 }
 
 function render(payload) {
@@ -82,16 +74,16 @@ function render(payload) {
     </div>
   `;
   document.querySelector("#close").onclick = () => window.openidea?.dialog?.close?.();
-  document.querySelector("#copy-sql").onclick = () => {
-    send({ op: "copy-sql", sql: payload.sql || "" });
-    showToast(text(zh, "SQL 已复制", "SQL copied"));
-  };
+  document.querySelector("#copy-sql").onclick = () => send({ op: "copy-sql", sql: payload.sql || "" });
 }
 
 host?.onMessage?.((raw) => {
   let message;
   try { message = JSON.parse(raw); } catch { return; }
   if (message.op === "init") render(message);
+  // 没有剪贴板权限时复制不了，等插件说复制好了再提示。
+  if (message.op === "copied") showToast(text(currentZh(), "SQL 已复制", "SQL copied"));
+  if (message.op === "error") showToast(errorMessage(message.message), 5000);
 });
 
 send({ op: "ready" });
