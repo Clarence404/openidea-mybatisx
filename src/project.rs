@@ -1,11 +1,12 @@
 //! 项目级 MyBatis 关联：Mapper 接口与 XML 的互相查找、实体属性解析。
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Mutex, OnceLock};
 
-use openidea_plugin::{ConnectedDataSource, Location, Project, TextQuery};
+use openidea_plugin::{ConnectedDataSource, Error, Location, Project, TextMatch, TextQuery};
 
-use crate::java::{JavaType, Method, Param, parse_java};
-use crate::xml::{MapperXml, parse_mapper};
+use crate::java::{JavaType, Method, parse_java};
+use crate::xml::{MapperXml, ObjectScope, XmlNode, parse_mapper};
 
 #[derive(Clone, Debug)]
 pub struct MapperFile {
@@ -18,9 +19,22 @@ pub struct MapperFile {
     /// XML 原文，用于把语句偏移换算成行号。
     #[allow(dead_code)]
     pub xml_text: String,
+    /// 同一 namespace 的其他 XML 里的语句。
+    other_statements: BTreeSet<String>,
 }
 
 impl MapperFile {
+    /// 接口的任何一个 XML 里有这条语句。
+    #[allow(dead_code)]
+    pub fn has_statement(&self, id: &str) -> bool {
+        self.xml_path.is_some()
+            && self
+                .xml
+                .as_ref()
+                .is_some_and(|xml| xml.statement(id).is_some())
+            || self.other_statements.contains(id)
+    }
+
     /// 语句在 XML 中的行号。
     #[allow(dead_code)]
     pub fn statement_line(&self, id: &str) -> Option<u32> {
@@ -183,12 +197,24 @@ pub fn load_mapper(project: &Project, java_path: &str, all: &MapperXmls) -> Opti
     if !java.is_mapper() {
         return None;
     }
-    let linked = all.by_namespace.get(&java.fqn);
+    let paths = all
+        .by_namespace
+        .get(&java.fqn)
+        .map_or(&[][..], Vec::as_slice);
+    let linked = paths.first();
     // namespace 写错时按同名文件找，供检查提示；此时不算关联上。
     let path = linked.or_else(|| {
         let suffix = format!("/{}.xml", java.name);
-        all.by_namespace.values().find(|p| p.ends_with(&suffix))
+        let mut paths = all.by_namespace.values().flatten();
+        paths.find(|p| p.ends_with(&suffix))
     });
+    let other_statements = paths
+        .iter()
+        .skip(1)
+        .filter_map(|path| parse_mapper(&project.read_file(path).ok()?))
+        .flat_map(|xml| xml.statements)
+        .filter_map(|statement| statement.attr_value("id").map(str::to_owned))
+        .collect();
     let xml_text = path
         .and_then(|p| project.read_file(p).ok())
         .unwrap_or_default();
@@ -200,14 +226,15 @@ pub fn load_mapper(project: &Project, java_path: &str, all: &MapperXmls) -> Opti
         xml_path: linked.filter(|_| xml.is_some()).cloned(),
         xml,
         xml_text,
+        other_statements,
     })
 }
 
 /// 项目里全部 Mapper XML。一次搜索得到：逐个 Mapper 去搜，几百个就会超过 5 秒被宿主中断。
 #[derive(Debug, Default)]
 pub struct MapperXmls {
-    /// namespace → 文件。
-    pub by_namespace: BTreeMap<String, String>,
+    /// namespace → 文件；自动生成的、手写的、按数据库分的可以各有一个。
+    pub by_namespace: BTreeMap<String, Vec<String>>,
 }
 
 pub fn mapper_xmls(project: &Project) -> MapperXmls {
@@ -224,11 +251,12 @@ pub fn mapper_xmls(project: &Project) -> MapperXmls {
         .map(|found| found.matches)
         .unwrap_or_default();
     found.sort_by(|a, b| a.location.path.cmp(&b.location.path));
+    let root = project.root().unwrap_or_default();
     let mut out = MapperXmls::default();
     for hit in found {
         let path = hit.location.path;
         // `<cache-ref namespace="…">` 指的是别的 Mapper；构建产物是源文件的副本。
-        if hit.line.contains("cache-ref") || path.contains("/target/") || path.contains("/build/") {
+        if hit.line.contains("cache-ref") || is_build_output(&root, &path) {
             continue;
         }
         let namespace = hit
@@ -237,16 +265,27 @@ pub fn mapper_xmls(project: &Project) -> MapperXmls {
             .nth(1)
             .and_then(|rest| rest.split(['"', '\'']).nth(1));
         if let Some(namespace) = namespace {
-            out.by_namespace.entry(namespace.to_owned()).or_insert(path);
+            let paths = out.by_namespace.entry(namespace.to_owned()).or_default();
+            if paths.last() != Some(&path) {
+                paths.push(path);
+            }
         }
     }
     out
 }
 
+/// 编译输出里的文件是源文件的副本。项目自己可以放在叫 `build` 的目录下，所以只看项目内的路径。
+pub(crate) fn is_build_output(root: &str, path: &str) -> bool {
+    let inside = path.strip_prefix(root).unwrap_or(path);
+    ["/target/", "/build/resources/", "/build/classes/"]
+        .iter()
+        .any(|dir| inside.contains(dir))
+}
+
 /// 按 namespace 找 Mapper 接口。
 pub fn find_java_by_namespace(project: &Project, namespace: &str) -> Option<(String, String)> {
     let simple = namespace.rsplit('.').next().unwrap_or(namespace);
-    let paths = project.find_files(&format!("**/{simple}.java"), 10).ok()?;
+    let paths = project.find_files(&format!("**/{simple}.java"), 100).ok()?;
     for path in paths {
         let Ok(text) = project.read_file(&path) else {
             continue;
@@ -266,7 +305,7 @@ pub fn find_java_by_name(project: &Project, name: &str) -> Option<(String, JavaT
 }
 
 /// 按类名找 Java 类型。同名的类可能有好几个：带包名的按包名，否则按引用它的 `from` 的 import、
-/// 同包、通配 import 依次判断，都没有线索时取第一个。
+/// 同包、通配 import 依次判断；都没有线索、又有好几个时分不清是哪个，返回 `None`。
 pub fn find_java_from(
     project: &Project,
     name: &str,
@@ -283,6 +322,7 @@ pub fn find_java_from(
     };
     let paths = project.find_files(&format!("**/{simple}.java"), 100).ok()?;
     let mut best: Option<(u8, String, JavaType)> = None;
+    let mut ambiguous = false;
     for path in paths {
         let Ok(text) = project.read_file(&path) else {
             continue;
@@ -302,16 +342,136 @@ pub fn find_java_from(
             {
                 1
             }
+            // 测试代码里的同名类不影响正式代码。
+            _ if path.contains("/src/test/") => 3,
             _ => 2,
         };
         if rank == 0 {
             return Some((path, ty));
         }
-        if best.as_ref().is_none_or(|(found, ..)| rank < *found) {
-            best = Some((rank, path, ty));
+        match &best {
+            Some((found, ..)) if rank > *found => {}
+            // 几个模块里包名也相同的是同一个类。
+            Some((found, _, other)) if rank == *found => ambiguous |= other.fqn != ty.fqn,
+            _ => {
+                ambiguous = false;
+                best = Some((rank, path, ty));
+            }
         }
     }
-    best.map(|(_, path, ty)| (path, ty))
+    best.filter(|_| !ambiguous).map(|(_, path, ty)| (path, ty))
+}
+
+/// 一个 Java 文件和它里面的类型。
+#[derive(Clone, Debug)]
+pub struct JavaFile {
+    pub path: String,
+    pub text: String,
+    pub java: JavaType,
+}
+
+impl JavaFile {
+    /// 同 [`find_java_from`]，连原文一起读出来。
+    pub fn find(project: &Project, name: &str, from: Option<&JavaType>) -> Option<Self> {
+        let (path, java) = find_java_from(project, name, from)?;
+        let text = project.read_file(&path).ok()?;
+        Some(Self { path, text, java })
+    }
+
+    pub fn of_namespace(project: &Project, namespace: &str) -> Option<Self> {
+        let (path, text) = find_java_by_namespace(project, namespace)?;
+        let java = parse_java(&text)?;
+        Some(Self { path, text, java })
+    }
+
+    pub fn location(&self, start: usize, end: usize) -> Location {
+        Location {
+            path: self.path.clone(),
+            range: crate::text::range(&self.text, start, end),
+        }
+    }
+}
+
+/// 实体的一个属性：字段，或只有 getter 时的 getter。
+pub struct Property {
+    /// 声明它的类，可能是父类。
+    pub owner: JavaFile,
+    pub ty: String,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// 按名字找属性，也找父类里的（`BaseEntity` 的 id、createTime）。
+pub fn find_property(project: &Project, owner: JavaFile, name: &str) -> Option<Property> {
+    let mut owner = owner;
+    for _ in 0..5 {
+        if let Some(field) = owner.java.fields.iter().find(|f| f.name == name) {
+            let (ty, start, end) = (field.ty.clone(), field.name_start, field.name_end);
+            return Some(Property {
+                owner,
+                ty,
+                start,
+                end,
+            });
+        }
+        // 属性名首字母大写后拼 `get` / `is`，与 JavaBean 命名一致。
+        let capitalized = crate::text::capitalize(name);
+        let getter = owner.java.methods.iter().find(|m| {
+            ["get", "is"]
+                .iter()
+                .any(|prefix| m.name.strip_prefix(prefix) == Some(capitalized.as_str()))
+        });
+        if let Some(method) = getter {
+            let ty = method.return_type.clone();
+            let (start, end) = (method.name_start, method.name_end);
+            return Some(Property {
+                owner,
+                ty,
+                start,
+                end,
+            });
+        }
+        let parent = owner.java.superclass.as_deref()?;
+        owner = JavaFile::find(project, parent, Some(&owner.java))?;
+    }
+    None
+}
+
+/// `<resultMap>` 里光标所在那层对象的类。
+pub fn object_at(
+    project: &Project,
+    scopes: &[ObjectScope],
+    mapper: Option<&JavaType>,
+) -> Option<JavaFile> {
+    let mut current: Option<JavaFile> = None;
+    for scope in scopes {
+        current = match (scope.ty, scope.property) {
+            // 按包注册的别名就是类名，不分大小写，常写成 `type="user"`。
+            (Some(ty), _) => JavaFile::find(project, ty, mapper)
+                .or_else(|| JavaFile::find(project, &crate::text::capitalize(ty), mapper)),
+            // 没写类型时 MyBatis 也是按属性的类型来。
+            (None, Some(name)) => {
+                let property = find_property(project, current?, name)?;
+                JavaFile::find(
+                    project,
+                    element_type(&property.ty),
+                    Some(&property.owner.java),
+                )
+            }
+            (None, None) => current,
+        };
+    }
+    current
+}
+
+/// `List<User>`、`User[]` 的元素类型，保留包名；不是集合时就是类型自己。
+fn element_type(ty: &str) -> &str {
+    match (base_type(ty), ty.split_once('<')) {
+        ("List" | "Set" | "Collection" | "ArrayList" | "HashSet" | "LinkedList", Some((_, of))) => {
+            type_name(of.trim().trim_end_matches('>'))
+        }
+        _ => type_name(ty),
+    }
 }
 
 /// 短名可能重名：用 package 校验全限定名，保留全部项目内候选交给宿主选择。
@@ -361,12 +521,16 @@ pub fn class_locations(project: &Project, name: &str, xml_path: &str) -> Vec<Loc
         .collect()
 }
 
-/// 找 Mapper 对应的 XML：先按接口名，再按 namespace 校验。
+/// 找 Mapper 对应的 XML：先按接口名，再按 namespace 校验。有好几个时见 [`find_xmls`]。
 pub fn find_xml(project: &Project, java: &JavaType) -> (Option<String>, Option<MapperXml>) {
-    // 定义跳转只有 50ms 软超时：先用宿主索引按 namespace 定位 XML，避免逐个读全量 XML。
-    let candidates = xml_candidates(project, java);
+    // 定义跳转只有 50ms 软超时：同名文件查宿主的文件索引就有，通常不用全文搜索。
+    let mut named = same_named_xmls(project, &java.fqn);
+    if !named.files.is_empty() {
+        let file = named.files.swap_remove(0);
+        return (Some(file.path), Some(file.xml));
+    }
     let mut fallback = None;
-    for path in candidates {
+    for path in xml_candidates(project, java) {
         let Ok(text) = project.read_file(&path) else {
             continue;
         };
@@ -376,12 +540,245 @@ pub fn find_xml(project: &Project, java: &JavaType) -> (Option<String>, Option<M
         if xml.namespace.as_deref() == Some(java.fqn.as_str()) {
             return (Some(path), Some(xml));
         }
-        if fallback.is_none() {
-            fallback = Some((path, xml));
+        fallback = fallback.or(Some(xml));
+    }
+    (None, fallback)
+}
+
+/// 一个 Mapper XML。
+#[derive(Debug)]
+pub struct XmlFile {
+    pub path: String,
+    pub text: String,
+    pub xml: MapperXml,
+}
+
+impl XmlFile {
+    pub fn location(&self, start: usize, end: usize) -> Location {
+        Location {
+            path: self.path.clone(),
+            range: crate::text::range(&self.text, start, end),
         }
     }
-    (None, fallback.map(|(_, xml)| xml))
 }
+
+/// 同一个 namespace 的 XML。
+#[derive(Debug, Default)]
+pub struct XmlFiles {
+    pub files: Vec<XmlFile>,
+    /// 有属于它的文件读不出来（多半正在编辑），或搜索没做完；这时不能说「没有」。
+    pub incomplete: bool,
+}
+
+impl XmlFiles {
+    fn read(project: &Project, namespace: &str, mut paths: Vec<String>) -> Self {
+        paths.sort();
+        paths.dedup();
+        let root = project.root().unwrap_or_default();
+        let mut out = Self::default();
+        for path in paths {
+            if is_build_output(&root, &path) {
+                continue;
+            }
+            let Ok(text) = project.read_file(&path) else {
+                continue;
+            };
+            match parse_mapper(&text) {
+                Some(xml) if xml.namespace.as_deref() == Some(namespace) => {
+                    out.files.push(XmlFile { path, text, xml });
+                }
+                None if text.contains("<mapper") && text.contains(namespace) => {
+                    out.incomplete = true;
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// 带这个 id 的标签；同一个 id 可以按 `databaseId` 写几份。
+    pub fn with_id<'a>(
+        &'a self,
+        kind: crate::xml::RefKind,
+        id: &'a str,
+    ) -> impl Iterator<Item = (&'a XmlFile, &'a XmlNode)> {
+        self.files.iter().flat_map(move |file| {
+            let nodes = file.xml.targets(kind).iter();
+            nodes
+                .filter(move |node| node.attr_value("id") == Some(id))
+                .map(move |node| (file, node))
+        })
+    }
+
+    fn has_statement(&self, id: &str) -> bool {
+        self.files.iter().any(|f| f.xml.statement(id).is_some())
+    }
+}
+
+/// 和接口同名的 XML。只查宿主的文件索引，不搜索文件内容，可以在每次编辑时用。
+pub fn same_named_xmls(project: &Project, namespace: &str) -> XmlFiles {
+    let simple = namespace.rsplit('.').next().unwrap_or(namespace);
+    let paths = project
+        .find_files(&format!("**/{simple}.xml"), 20)
+        .unwrap_or_default();
+    XmlFiles::read(project, namespace, paths)
+}
+
+/// 一个 namespace 的全部 XML：自动生成的、手写的、按数据库分的可以各有一个，MyBatis 会合在一起。
+pub fn find_xmls(project: &Project, namespace: &str) -> XmlFiles {
+    let simple = namespace.rsplit('.').next().unwrap_or(namespace);
+    let mut paths = project
+        .find_files(&format!("**/{simple}.xml"), 20)
+        .unwrap_or_default();
+    let found = cached_search(project, namespace, &["*.xml"]);
+    paths.extend(found.iter().flatten().map(|hit| hit.location.path.clone()));
+    let mut out = XmlFiles::read(project, namespace, paths);
+    out.incomplete |= found.is_err();
+    out
+}
+
+/// `ids` 里确实没有 XML 语句的。
+pub fn missing_statements<'a>(
+    project: &Project,
+    namespace: &str,
+    ids: impl Iterator<Item = &'a str>,
+) -> Vec<&'a str> {
+    let named = same_named_xmls(project, namespace);
+    let mut missing: Vec<_> = ids.filter(|id| !named.has_statement(id)).collect();
+    // 同名文件里都有时，不用搜索整个项目。
+    if !missing.is_empty() {
+        let all = find_xmls(project, namespace);
+        missing.retain(|id| !all.incomplete && !all.has_statement(id));
+    }
+    missing
+}
+
+/// 全文搜索，按磁盘上的变化缓存：检查和代码操作在每次编辑、每次移动光标时都会来问。
+/// 文件内容仍要重新读，这里只记哪些文件里有。
+pub fn cached_search(
+    project: &Project,
+    pattern: &str,
+    include: &[&str],
+) -> Result<Vec<TextMatch>, Error> {
+    type Found = HashMap<(String, String), Vec<TextMatch>>;
+    thread_local! {
+        /// 项目根路径 + generation + 搜索结果。
+        static CACHE: RefCell<(String, u64, Found)> = RefCell::default();
+    }
+    let version = project.root().ok().zip(project.generation().ok());
+    let key = (pattern.to_owned(), include.join(","));
+    let cached = version.as_ref().and_then(|(root, generation)| {
+        CACHE.with_borrow_mut(|(cached_root, cached_generation, found)| {
+            if (&*cached_root, &*cached_generation) != (root, generation) {
+                found.clear();
+                (*cached_root, *cached_generation) = (root.clone(), *generation);
+            }
+            found.get(&key).cloned()
+        })
+    });
+    if let Some(cached) = cached {
+        return Ok(cached);
+    }
+    let query = TextQuery {
+        pattern: pattern.to_owned(),
+        regex: false,
+        case_sensitive: true,
+        whole_word: false,
+        include: include.iter().map(|&glob| glob.to_owned()).collect(),
+        exclude: vec![],
+    };
+    let found = project.search_text(&query, 1_000)?.matches;
+    if version.is_some() {
+        CACHE.with_borrow_mut(|(.., cache)| cache.insert(key, found.clone()));
+    }
+    Ok(found)
+}
+
+/// 接口自己和它在项目里的父接口。
+pub struct MapperMethods {
+    /// 第一个是接口自己。
+    pub files: Vec<JavaFile>,
+    /// 继承了 MyBatis-Plus 的 `BaseMapper`。
+    base_mapper: bool,
+    /// 有父接口不在项目里，不知道它有哪些方法。
+    incomplete: bool,
+}
+
+impl MapperMethods {
+    pub fn of(project: &Project, mapper: JavaFile) -> Self {
+        let mut out = Self {
+            files: vec![mapper],
+            base_mapper: false,
+            incomplete: false,
+        };
+        let mut at = 0;
+        while at < out.files.len() && at < 16 {
+            let java = out.files[at].java.clone();
+            for name in &java.supertypes {
+                match JavaFile::find(project, name, Some(&java)) {
+                    Some(parent) if out.files.iter().any(|f| f.java.fqn == parent.java.fqn) => {}
+                    Some(parent) => out.files.push(parent),
+                    None if name == "BaseMapper" && is_mybatis_plus(&java) => {
+                        out.base_mapper = true;
+                    }
+                    None => out.incomplete = true,
+                }
+            }
+            at += 1;
+        }
+        out
+    }
+
+    /// 有 SQL 的是抽象方法；同名的 default 方法只是它的重载。
+    pub fn find(&self, name: &str) -> Option<(&JavaFile, &Method)> {
+        let named = |abstract_only: bool| {
+            self.files.iter().find_map(|file| {
+                let mut methods = file.java.methods.iter();
+                methods
+                    .find(|m| m.name == name && (m.is_abstract() || !abstract_only))
+                    .map(|method| (file, method))
+            })
+        };
+        named(true).or_else(|| named(false))
+    }
+
+    /// 确实没有这个方法；看不全父接口时不下结论。
+    pub fn lacks(&self, name: &str) -> bool {
+        !self.incomplete
+            && self.find(name).is_none()
+            && !(self.base_mapper && BASE_MAPPER_METHODS.contains(&name))
+    }
+}
+
+fn is_mybatis_plus(java: &JavaType) -> bool {
+    let import = java.imports.iter().find(|i| i.ends_with(".BaseMapper"));
+    import.is_none_or(|i| i.starts_with("com.baomidou."))
+}
+
+/// 在 XML 里可以重写的 MyBatis-Plus 内置方法。
+const BASE_MAPPER_METHODS: &[&str] = &[
+    "insert",
+    "deleteById",
+    "deleteByMap",
+    "delete",
+    "deleteBatchIds",
+    "deleteByIds",
+    "updateById",
+    "update",
+    "selectById",
+    "selectBatchIds",
+    "selectByIds",
+    "selectByMap",
+    "selectOne",
+    "exists",
+    "selectCount",
+    "selectList",
+    "selectMaps",
+    "selectObjs",
+    "selectPage",
+    "selectMapsPage",
+    "insertOrUpdate",
+];
 
 /// 候选的 Mapper XML 路径：优先索引搜 namespace，其次按接口名找同名文件。
 pub(crate) fn xml_candidates(project: &Project, java: &JavaType) -> Vec<String> {
@@ -407,12 +804,6 @@ pub(crate) fn xml_candidates(project: &Project, java: &JavaType) -> Vec<String> 
     out.sort();
     out.dedup();
     out
-}
-
-/// 找 Mapper 接口对应的实体类（优先 BaseMapper<T> 声明的 T）。
-pub fn entity_for_mapper(project: &Project, java: &JavaType) -> Option<JavaType> {
-    let name = java.base_mapper_entity.as_ref()?;
-    find_java_from(project, name, Some(java)).map(|(_, t)| t)
 }
 
 /// 扫描项目中的 Mapper 接口（用于工具窗口）。
@@ -471,69 +862,71 @@ pub fn project_class_names(project: &Project) -> Vec<(String, String)> {
     names
 }
 
+/// `#{}` 里的表达式指向的参数或属性；`mapper` 是声明 `method` 的文件。
 pub fn resolve_property(
     project: &Project,
+    mapper: &JavaFile,
     method: &Method,
     expr: &str,
-) -> Option<(String, usize, usize)> {
+) -> Option<Location> {
     let expr = expr.trim();
     if expr.is_empty() || matches!(expr, "_parameter" | "value" | "parameter") {
         return None;
     }
-    let mut parts = expr.split('.');
+    // `ids[0]` 是 ids 的一个元素。
+    let mut parts = expr.split('.').map(|part| {
+        let name = part.split('[').next().unwrap_or(part);
+        name.trim()
+    });
     let head = parts.next()?;
-    let mut current: Option<JavaType> = None;
     let mut rest: Vec<&str> = parts.collect();
-    if let Some(param) = method.params.iter().find(|p| p.name == head) {
-        if rest.is_empty() {
-            return Some((String::new(), param.name_start, param.name_end));
-        }
-        current = resolve_param_type(project, param);
-    } else if method.params.len() == 1 {
-        let param = &method.params[0];
-        if let Some(ty) = resolve_param_type(project, param) {
-            current = Some(ty);
+    let named = method
+        .params
+        .iter()
+        .find(|p| p.binding() == head)
+        .or_else(|| method.params.iter().find(|p| p.name == head));
+    let param = match (named, method.only_param()) {
+        (Some(param), _) => param,
+        (None, Some(param)) => {
             rest.insert(0, head);
-        } else {
-            return Some((String::new(), param.name_start, param.name_end));
+            param
         }
-    } else if let Some(param) = method.params.iter().find(|p| {
-        p.annotation("Param")
-            .and_then(|a| a.value())
-            .is_some_and(|v| v == head)
-    }) {
-        if rest.is_empty() {
-            return Some((String::new(), param.name_start, param.name_end));
-        }
-        current = resolve_param_type(project, param);
+        (None, None) => return None,
+    };
+    let itself = || Some(mapper.location(param.name_start, param.name_end));
+    let Some((last, path)) = rest.split_last() else {
+        return itself();
+    };
+    let ty = element_type(&param.ty);
+    if is_scalar(base_type(ty)) || base_type(ty) == "Object" {
+        // 唯一的简单参数写什么名字都行。
+        return if named.is_none() { itself() } else { None };
     }
-    let mut ty = current?;
-    for (index, part) in rest.iter().enumerate() {
-        let field = ty.fields.iter().find(|f| f.name == *part)?;
-        if index + 1 == rest.len() {
-            let (path, _) = find_java_by_name(project, &ty.name)?;
-            return Some((path, field.name_start, field.name_end));
-        }
-        ty = find_java_by_name(project, &field.ty).map(|(_, t)| t)?;
+    let Some(mut owner) = JavaFile::find(project, ty, Some(&mapper.java)) else {
+        return if named.is_none() { itself() } else { None };
+    };
+    for part in path {
+        let property = find_property(project, owner, part)?;
+        owner = JavaFile::find(
+            project,
+            element_type(&property.ty),
+            Some(&property.owner.java),
+        )?;
     }
-    None
+    let found = find_property(project, owner, last)?;
+    Some(found.owner.location(found.start, found.end))
 }
 
-/// 参数类型对应的实体（排除集合、Map、基本类型）。
-pub fn resolve_param_type(project: &Project, param: &Param) -> Option<JavaType> {
-    let ty = base_type(&param.ty);
-    if ty.is_empty() || is_scalar(ty) || ty == "Object" {
-        return None;
-    }
-    find_java_by_name(project, ty).map(|(_, t)| t)
+/// 去掉 `final`、泛型参数和数组括号，保留包名。
+pub fn type_name(ty: &str) -> &str {
+    let ty = ty.trim();
+    let ty = ty.strip_prefix("final ").unwrap_or(ty);
+    ty.split(['<', '[']).next().unwrap_or(ty).trim()
 }
 
 pub fn base_type(ty: &str) -> &str {
-    let ty = ty.trim();
-    let ty = ty.strip_prefix("final ").unwrap_or(ty);
-    let head = ty.split('<').next().unwrap_or(ty);
-    let head = head.split('[').next().unwrap_or(head);
-    head.rsplit('.').next().unwrap_or(head).trim()
+    let name = type_name(ty);
+    name.rsplit('.').next().unwrap_or(name).trim()
 }
 
 pub fn is_scalar(ty: &str) -> bool {

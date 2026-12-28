@@ -4,7 +4,8 @@
 use openidea_plugin::indexing::{Anchor, Document, DocumentIndexer, Edges};
 
 use crate::java::parse_java;
-use crate::xml::parse_mapper;
+use crate::text::Lines;
+use crate::xml::{RefKind, parse_mapper};
 
 #[derive(Default)]
 pub struct MybatisIndexer;
@@ -28,9 +29,10 @@ fn java_edges(doc: &Document) -> Edges {
     if !java.is_mapper() {
         return injected_mappers(doc, &java);
     }
+    let lines = Lines::new(&doc.text);
     let mut edges = Edges::default();
     // 接口名 ↔ `<mapper>` 标签；注入字段也跳到这里。
-    let name = crate::text::range(&doc.text, java.name_start, java.name_end);
+    let name = lines.range(java.name_start, java.name_end);
     edges.definitions.push(Anchor {
         key: type_key("mb-java", &java.fqn),
         range: name,
@@ -41,23 +43,21 @@ fn java_edges(doc: &Document) -> Edges {
     });
     // default 方法有自己的实现，没有对应的 XML 语句。
     for method in java.methods.iter().filter(|m| m.is_abstract()) {
+        let name = lines.range(method.name_start, method.name_end);
         // 宿主优先使用索引跳转：Java 定义与 XML 语句使用不同的键，避免跳回自身。
-        let key = method_key(&java.fqn, &method.name);
-        edges.definitions.push(Anchor {
-            key,
-            range: crate::text::range(&doc.text, method.name_start, method.name_end),
-        });
-        edges.definitions.push(Anchor {
-            key: marker_key("mb-java", &java.fqn, &method.name),
-            range: crate::text::range(&doc.text, method.name_start, method.name_end),
-        });
+        for key in [
+            method_key(&java.fqn, &method.name),
+            marker_key("mb-java", &java.fqn, &method.name),
+        ] {
+            edges.definitions.push(Anchor { key, range: name });
+        }
         edges.references.push(Anchor {
-            key: statement_key(&java.fqn, &method.name),
-            range: crate::text::range(&doc.text, method.name_start, method.name_end),
+            key: target_key(RefKind::Statement, &java.fqn, &method.name),
+            range: name,
         });
         edges.markers.push(Anchor {
             key: marker_key("mb-xml", &java.fqn, &method.name),
-            range: crate::text::range(&doc.text, method.name_start, method.name_end),
+            range: name,
         });
     }
     edges.aliases.push(openidea_plugin::indexing::Alias {
@@ -74,36 +74,50 @@ fn xml_edges(doc: &Document) -> Edges {
     let (Some(xml), Some(ns)) = (&xml, namespace) else {
         return Edges::default();
     };
+    let lines = Lines::new(&doc.text);
     let mut edges = Edges::default();
     edges.definitions.push(Anchor {
         key: type_key("mb-xml", ns),
-        range: crate::text::range(&doc.text, xml.namespace_start, xml.namespace_end),
+        range: lines.range(xml.namespace_start, xml.namespace_end),
     });
     if let Some(tag) = doc.text[..xml.namespace_start].rfind("<mapper") {
         edges.markers.push(Anchor {
             key: type_key("mb-java", ns),
-            range: crate::text::range(&doc.text, tag, tag + "<mapper".len()),
+            range: lines.range(tag, tag + "<mapper".len()),
+        });
+    }
+    for kind in [RefKind::Statement, RefKind::ResultMap, RefKind::Fragment] {
+        for id in xml.targets(kind).iter().filter_map(|node| node.attr("id")) {
+            edges.definitions.push(Anchor {
+                key: target_key(kind, ns, &id.value),
+                range: lines.range(id.value_start, id.value_end),
+            });
+        }
+    }
+    // `refid`、`resultMap`、`extends`、`select`：跳到被引用的标签，改名时也一起改。
+    // 只登记 id 那一段：宿主改名时替换整个区间，不能把 namespace 一起换掉。
+    for reference in xml.references() {
+        let namespace = reference.namespace.unwrap_or(ns);
+        edges.references.push(Anchor {
+            key: target_key(reference.kind, namespace, reference.id),
+            range: lines.range(reference.id_start, reference.end),
         });
     }
     for stmt in &xml.statements {
         let Some(id) = stmt.attr("id") else { continue };
-        let key = statement_key(ns, &id.value);
-        edges.definitions.push(Anchor {
-            key,
-            range: crate::text::range(&doc.text, id.value_start, id.value_end),
-        });
+        let range = lines.range(id.value_start, id.value_end);
         edges.definitions.push(Anchor {
             key: marker_key("mb-xml", ns, &id.value),
-            range: crate::text::range(&doc.text, id.value_start, id.value_end),
+            range,
         });
         edges.references.push(Anchor {
             key: method_key(ns, &id.value),
-            range: crate::text::range(&doc.text, id.value_start, id.value_end),
+            range,
         });
         edges.markers.push(Anchor {
             key: marker_key("mb-java", ns, &id.value),
             // 图标放在标签那一行：id 可能写在下一行。
-            range: crate::text::range(&doc.text, stmt.start, stmt.start + 1),
+            range: lines.range(stmt.start, stmt.start + 1),
         });
     }
     edges
@@ -116,6 +130,7 @@ fn injected_mappers(doc: &Document, java: &crate::java::JavaType) -> Edges {
     if java.kind != "class" {
         return edges;
     }
+    let lines = Lines::new(&doc.text);
     let masked = crate::text::mask_java(&doc.text);
     for field in &java.fields {
         if !["Mapper", "Dao", "DAO"]
@@ -146,7 +161,7 @@ fn injected_mappers(doc: &Document, java: &crate::java::JavaType) -> Edges {
         for fqn in candidates {
             edges.markers.push(Anchor {
                 key: type_key("mb-java", &fqn),
-                range: crate::text::range(&doc.text, field.name_start, field.name_end),
+                range: lines.range(field.name_start, field.name_end),
             });
         }
     }
@@ -162,8 +177,13 @@ fn method_key(namespace: &str, name: &str) -> String {
     format!("{namespace}#method:{name}")
 }
 
-fn statement_key(namespace: &str, name: &str) -> String {
-    format!("{namespace}#stmt:{name}")
+fn target_key(kind: RefKind, namespace: &str, id: &str) -> String {
+    let kind = match kind {
+        RefKind::Statement => "stmt",
+        RefKind::ResultMap => "map",
+        RefKind::Fragment => "sql",
+    };
+    format!("{namespace}#{kind}:{id}")
 }
 
 fn marker_key(direction: &str, namespace: &str, name: &str) -> String {
@@ -183,7 +203,7 @@ mod tests {
             symbols: vec![],
         };
         let edges = MybatisIndexer.index(&doc);
-        let key = statement_key("AreaMapper", "selectProvince");
+        let key = target_key(RefKind::Statement, "AreaMapper", "selectProvince");
         assert_eq!(edges.references.len(), 1);
         assert_eq!(edges.references[0].key, key);
         assert_eq!(edges.markers[0].key, type_key("mb-xml", "AreaMapper"));
@@ -205,7 +225,7 @@ mod tests {
             symbols: vec![],
         };
         let edges = MybatisIndexer.index(&doc);
-        let key = statement_key("AreaMapper", "selectProvince");
+        let key = target_key(RefKind::Statement, "AreaMapper", "selectProvince");
         assert_eq!(edges.definitions[0].key, type_key("mb-xml", "AreaMapper"));
         assert_eq!(edges.definitions[1].key, key);
         assert_eq!(edges.markers[0].key, type_key("mb-java", "AreaMapper"));

@@ -33,7 +33,7 @@ pub fn show_all() {
     );
     let mut paths = BTreeSet::new();
     for project in host::projects().unwrap_or_default() {
-        paths.extend(mapper_xmls(&project).by_namespace.into_values());
+        paths.extend(mapper_xmls(&project).by_namespace.into_values().flatten());
     }
     let icons: Vec<_> = paths
         .iter()

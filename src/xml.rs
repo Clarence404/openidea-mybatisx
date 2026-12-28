@@ -43,6 +43,7 @@ pub struct MapperXml {
     pub statements: Vec<XmlNode>,
     /// `<sql id="...">` 片段，供动态 SQL 的 `<include>` 展开。
     pub fragments: Vec<XmlNode>,
+    pub result_maps: Vec<XmlNode>,
 }
 
 impl MapperXml {
@@ -50,6 +51,91 @@ impl MapperXml {
         self.statements
             .iter()
             .find(|s| s.attr_value("id") == Some(id))
+    }
+
+    /// 带 `id`、能被别处引用的标签。
+    pub fn targets(&self, kind: RefKind) -> &[XmlNode] {
+        match kind {
+            RefKind::Statement => &self.statements,
+            RefKind::ResultMap => &self.result_maps,
+            RefKind::Fragment => &self.fragments,
+        }
+    }
+
+    /// 按 id 引用语句、resultMap 和 `<sql>` 的全部属性。
+    pub fn references(&self) -> Vec<Reference<'_>> {
+        fn walk<'a>(nodes: &'a [XmlNode], out: &mut Vec<Reference<'a>>) {
+            for node in nodes {
+                for attr in &node.attrs {
+                    if let Some(kind) = reference_kind(&node.tag, &attr.name) {
+                        Reference::read(kind, attr, out);
+                    }
+                }
+                walk(&node.children, out);
+            }
+        }
+        let mut out = Vec::new();
+        for nodes in [&self.statements, &self.fragments, &self.result_maps] {
+            walk(nodes, &mut out);
+        }
+        out
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RefKind {
+    Statement,
+    ResultMap,
+    Fragment,
+}
+
+fn reference_kind(tag: &str, attr: &str) -> Option<RefKind> {
+    match (tag, attr) {
+        ("association" | "collection" | "arg" | "idArg", "select") => Some(RefKind::Statement),
+        ("select" | "association" | "collection" | "case" | "arg" | "idArg", "resultMap")
+        | ("resultMap", "extends") => Some(RefKind::ResultMap),
+        ("include", "refid") => Some(RefKind::Fragment),
+        _ => None,
+    }
+}
+
+/// `select="a.UserMapper.findRoles"` 这样的引用；不写 namespace 时指当前文件的。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reference<'a> {
+    pub kind: RefKind,
+    pub namespace: Option<&'a str>,
+    pub id: &'a str,
+    pub start: usize,
+    /// id 的起点，在 namespace 之后。
+    pub id_start: usize,
+    pub end: usize,
+}
+
+impl<'a> Reference<'a> {
+    fn read(kind: RefKind, attr: &'a XmlAttribute, out: &mut Vec<Self>) {
+        let mut at = attr.value_start;
+        // 多个结果集时是 `resultMap="a,b"`。
+        for part in attr.value.split(',') {
+            let text = part.trim();
+            let start = at + (part.len() - part.trim_start().len());
+            at += part.len() + 1;
+            // `${alias}` 要到运行时才知道是哪个。
+            if text.is_empty() || text.contains('$') {
+                continue;
+            }
+            let (namespace, id) = match text.rsplit_once('.') {
+                Some((namespace, id)) => (Some(namespace), id),
+                None => (None, text),
+            };
+            out.push(Self {
+                kind,
+                namespace,
+                id,
+                start,
+                id_start: start + text.len() - id.len(),
+                end: start + text.len(),
+            });
+        }
     }
 }
 
@@ -238,25 +324,21 @@ pub fn parse_mapper(text: &str) -> Option<MapperXml> {
     let namespace = root.attr("namespace").cloned();
     let namespace_start = namespace.as_ref().map_or(0, |a| a.value_start);
     let namespace_end = namespace.as_ref().map_or(0, |a| a.value_end);
-    let statements = root
-        .children
-        .iter()
-        .filter(|n| matches!(n.tag.as_str(), "select" | "insert" | "update" | "delete"))
-        .cloned()
-        .collect();
-    let fragments = root
-        .children
-        .iter()
-        .filter(|n| n.tag == "sql")
-        .cloned()
-        .collect();
-    Some(MapperXml {
+    let mut out = MapperXml {
         namespace: namespace.map(|a| a.value),
         namespace_start,
         namespace_end,
-        statements,
-        fragments,
-    })
+        ..MapperXml::default()
+    };
+    for node in root.children {
+        match node.tag.as_str() {
+            "select" | "insert" | "update" | "delete" => out.statements.push(node),
+            "sql" => out.fragments.push(node),
+            "resultMap" => out.result_maps.push(node),
+            _ => {}
+        }
+    }
+    Some(out)
 }
 
 /// 光标所在的属性值：限制在指定标签与属性名上，避免误跳。
@@ -341,31 +423,128 @@ pub fn property_at(text: &str, byte: usize) -> Option<&str> {
     )
 }
 
-/// 光标所在的嵌套查询引用 `select="..."`（association / collection）。
-pub fn select_ref_at(text: &str, byte: usize) -> Option<&str> {
-    attr_value_at(text, byte, &["association", "collection"], "select")
+/// 光标所在的 `<resultMap>` 和它里面嵌套的一层对象。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ObjectScope<'a> {
+    /// 在外层对象里的属性名。
+    pub property: Option<&'a str>,
+    /// 写明的类型。`<association>` 常不写，要按外层属性的类型来推。
+    pub ty: Option<&'a str>,
 }
 
-/// 光标所在 `<resultMap>` 的 `type` 属性，用于把 property 跳到实体字段。
-pub fn enclosing_result_map_type(text: &str, byte: usize) -> Option<String> {
-    let before = &text[..byte.min(text.len())];
-    let start = before.rfind("<resultMap")?;
-    let tag_end = text[start..].find('>')? + start;
-    // 该 resultMap 已在光标前闭合时，说明光标不在其内部。
-    if let Some(close) = before.rfind("</resultMap>")
-        && close > tag_end
-    {
-        return None;
+/// 光标处的 `<result>` 属于哪个对象，由外到内；不在 `<resultMap>` 里时为空。
+pub fn object_scopes(text: &str, byte: usize) -> Vec<ObjectScope<'_>> {
+    let Some(start) = last_open_tag(text, byte, &["resultMap"]) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut at = start;
+    while let Some(open) = text[at..byte].find('<').map(|i| at + i) {
+        let rest = &text[open..];
+        if rest.starts_with("<!--") {
+            at = rest.find("-->").map_or(byte, |i| open + i + 3).min(byte);
+            continue;
+        }
+        let Some(end) = tag_end(&rest[1..]).map(|i| open + 1 + i) else {
+            break;
+        };
+        // 光标还在这个标签里：`<association property="|">` 的属性属于外层对象。
+        if end >= byte {
+            break;
+        }
+        at = end + 1;
+        let tag = &text[open + 1..end];
+        let name = tag.trim_start_matches('/');
+        let name = name
+            .split(|c: char| c.is_whitespace() || c == '/')
+            .next()
+            .unwrap_or("");
+        let ty = match name {
+            "resultMap" => "type",
+            "association" => "javaType",
+            "collection" => "ofType",
+            "case" => "resultType",
+            _ => continue,
+        };
+        if tag.starts_with('/') {
+            out.pop();
+        } else if !tag.ends_with('/') {
+            out.push(ObjectScope {
+                property: attribute(tag, "property"),
+                ty: attribute(tag, ty),
+            });
+        }
     }
-    let tag_text = &text[start..=tag_end];
-    let type_pos = tag_text.find("type=")?;
-    let rest = &tag_text[type_pos + 5..];
-    let quote = rest.chars().next()?;
-    if quote != '"' && quote != '\'' {
-        return None;
+    out
+}
+
+/// 光标前最近的、名字在 `names` 里的开始标签；`<select` 不会认成 `<selectKey`。
+pub fn last_open_tag(text: &str, byte: usize, names: &[&str]) -> Option<usize> {
+    text[..byte.min(text.len())]
+        .rmatch_indices('<')
+        .map(|(at, _)| at)
+        .find(|&at| {
+            names.iter().any(|name| {
+                text[at + 1..]
+                    .strip_prefix(name)
+                    .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+            })
+        })
+}
+
+/// 标签里 `>` 的位置，引号里的不算；`tag` 从标签名开始。
+fn tag_end(tag: &str) -> Option<usize> {
+    let mut quote = None;
+    for (at, c) in tag.char_indices() {
+        match (quote, c) {
+            (Some(open), _) if c == open => quote = None,
+            // 属性值里不能有 `<`：引号没写完，按最近的 `>` 算。
+            (Some(_), '<') => break,
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '>') => return Some(at),
+            _ => {}
+        }
     }
-    let end = rest[1..].find(quote)? + 1;
-    Some(rest[1..end].to_owned())
+    tag.find('>')
+}
+
+/// 开始标签和结束标签之间的内容，去掉注释。
+pub fn body_without_comments(text: &str, node: &XmlNode) -> String {
+    let whole = &text[node.start..node.end];
+    let start = tag_end(&whole[1..]).map_or(whole.len(), |i| i + 2);
+    let end = whole.rfind("</").unwrap_or(whole.len()).max(start);
+    let mut out = String::new();
+    let mut rest = &whole[start..end];
+    while let Some((before, comment)) = rest.split_once("<!--") {
+        out.push_str(before);
+        rest = comment.split_once("-->").map_or("", |(_, after)| after);
+    }
+    out + rest
+}
+
+/// 标签之间的 SQL 文本；标签、注释和 CDATA 的边界不算。
+pub fn sql_ranges(body: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < body.len() {
+        let rest = &body[at..];
+        if let Some(inner) = rest.strip_prefix("<![CDATA[") {
+            let from = at + "<![CDATA[".len();
+            let len = inner.find("]]>").unwrap_or(inner.len());
+            out.push((from, from + len));
+            at = (from + len + 3).min(body.len());
+        } else if rest.starts_with("<!--") {
+            at = rest.find("-->").map_or(body.len(), |i| at + i + 3);
+        } else if let Some(tag) = rest.strip_prefix('<') {
+            at = tag_end(tag).map_or(body.len(), |i| at + i + 2);
+        } else {
+            let end = rest.find('<').map_or(body.len(), |i| at + i);
+            out.push((at, end));
+            at = end;
+        }
+    }
+    out.retain(|&(start, end)| !body[start..end].trim().is_empty());
+    out
 }
 
 fn parse_node(text: &str, from: usize, expected: Option<&str>) -> Option<(XmlNode, usize)> {
@@ -492,12 +671,16 @@ fn skip_xml_ws(text: &str, mut i: usize) -> usize {
     i
 }
 
-/// 找出 XML 中的 `#{}` / `${}` 占位符。
+/// 找出 XML 中的 `#{}` / `${}` 占位符；XML 注释里的不算。
 pub fn param_refs(text: &str) -> Vec<ParamRef> {
     let mut out = Vec::new();
     let bytes = text.as_bytes();
     let mut i = 0;
     while i + 1 < bytes.len() {
+        if bytes[i..].starts_with(b"<!--") {
+            i = text[i..].find("-->").map_or(bytes.len(), |end| i + end + 3);
+            continue;
+        }
         let kind = bytes[i] as char;
         if (kind == '#' || kind == '$') && bytes[i + 1] == b'{' {
             let expr_start = i + 2;
@@ -611,7 +794,7 @@ pub fn tags<'a>(xml: &'a str, name: &'a str) -> impl Iterator<Item = (&'a str, &
             if !tail.starts_with(|c: char| c.is_whitespace()) {
                 continue;
             }
-            let end = rest.find('>')?;
+            let end = tag_end(rest)?;
             return Some((&rest[..end], &rest[end + 1..]));
         }
     })
@@ -641,6 +824,62 @@ mod tests {
         assert_eq!(xml.namespace.as_deref(), Some("com.example.UserMapper"));
         assert_eq!(xml.statements.len(), 2);
         assert_eq!(xml.statements[1].attr_value("id"), Some("updateName"));
+    }
+
+    #[test]
+    fn placeholders_in_comments_are_ignored() {
+        let refs = param_refs("a = #{a} <!-- 旧的 #{b} ${c} --> d = #{d} <!-- #{e}");
+        let names: Vec<_> = refs.iter().map(|r| r.expr.as_str()).collect();
+        assert_eq!(names, ["a", "d"]);
+    }
+
+    #[test]
+    fn a_tag_ends_outside_its_quotes() {
+        let xml = "<bind value=\"ids.size() > 0\" name=\"has\"/><bind name='b' value='1'/>";
+        assert_eq!(local_vars(xml), ["has", "b"]);
+        // 引号没写完时按最近的 `>` 算，不吞掉后面的标签。
+        let xml = "<if test=\"a >\n<bind name=\"x\" value=\"1\"/>";
+        assert_eq!(local_vars(xml), ["x"]);
+    }
+
+    #[test]
+    fn nested_objects_are_known_from_outside_in() {
+        let xml = "<resultMap id=\"old\" type=\"X\"/>\n<resultMap id=\"m\" type=\"User\">\n<!-- <association property=\"no\"> -->\n<association property=\"dept\"><result property=\"1\"/><collection property=\"roles\" ofType=\"Role\"><id property=\"2\"/></collection><result property=\"3\"/></association>\n<association property=\"shop\" select=\"s\"/>\n<result property=\"4\"/></resultMap><sql id=\"5\"/>";
+        let at = |mark: &str| -> Vec<(Option<&str>, Option<&str>)> {
+            object_scopes(xml, xml.find(&format!("\"{mark}\"")).unwrap() + 1)
+                .into_iter()
+                .map(|scope| (scope.property, scope.ty))
+                .collect()
+        };
+        let user = (None, Some("User"));
+        let dept = (Some("dept"), None);
+        assert_eq!(at("1"), [user, dept]);
+        assert_eq!(at("2"), [user, dept, (Some("roles"), Some("Role"))]);
+        assert_eq!(at("3"), [user, dept]);
+        assert_eq!(at("4"), [user]);
+        assert_eq!(at("dept"), [user], "标签自己的属性属于外层");
+        assert!(at("5").is_empty());
+    }
+
+    #[test]
+    fn references_point_at_the_id_only() {
+        let text = "<mapper namespace=\"a.M\"><resultMap id=\"m\" extends=\"b.N.base\"><collection property=\"x\" select=\"one\"/></resultMap><select id=\"s\" resultMap=\"m, n\">select <include refid=\"cols\"/><include refid=\"${dyn}\"/></select></mapper>";
+        let xml = parse_mapper(text).unwrap();
+        let found: Vec<_> = xml
+            .references()
+            .iter()
+            .map(|r| (r.kind, r.namespace, &text[r.id_start..r.end]))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (RefKind::ResultMap, None, "m"),
+                (RefKind::ResultMap, None, "n"),
+                (RefKind::Fragment, None, "cols"),
+                (RefKind::ResultMap, Some("b.N"), "base"),
+                (RefKind::Statement, None, "one"),
+            ]
+        );
     }
 
     #[test]

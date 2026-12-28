@@ -1,8 +1,9 @@
 //! Search Everywhere 的 MyBatis 分类：按 Mapper 方法名和 XML 语句检索。
 use openidea_plugin::search::{SearchItem, SearchPage, SearchProvider, SearchTarget};
-use openidea_plugin::{Error, Invocation, Location, TextQuery};
+use openidea_plugin::{Error, Invocation, Location, Project, TextQuery};
 
 use crate::java::parse_java;
+use crate::text::Lines;
 use crate::xml::parse_mapper;
 
 #[derive(Default)]
@@ -22,107 +23,113 @@ impl SearchProvider for MybatisSearch {
         let Some(project) = ctx.project() else {
             return Ok(SearchPage::default());
         };
-        let needle = query.trim().to_ascii_lowercase();
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return Ok(SearchPage::default());
+        }
+        let limit = limit as usize;
+        let matches = |name: &str| name.to_lowercase().contains(&needle);
         let mut items = Vec::new();
-        // 候选必须先按 Mapper 文件名收窄，否则大型项目的普通 Java 文件会占满上限。
-        // 局部变量不与入参 query 同名，后面还要用未转小写的原始查询过滤。
-        let java_query = TextQuery {
-            pattern: needle.clone(),
-            regex: false,
-            case_sensitive: false,
-            whole_word: false,
-            include: vec!["**/*Mapper.java".into()],
-            exclude: vec![],
-        };
-        let mut paths: Vec<_> = project
-            .search_text(&java_query, 64)?
-            .matches
-            .into_iter()
-            .map(|m| m.location.path)
-            .collect();
-        paths.sort();
-        paths.dedup();
+        // 只搜方法声明那样的行：常见的词（`select`）在一个文件里就能出现几百次，会占满上限。
+        let name = regex_escape(&needle);
+        let (paths, more_java) = files_with(&project, &format!(r"{name}\w*\s*\("), JAVA_FILES)?;
         for path in paths {
+            if items.len() > limit {
+                break;
+            }
             let Ok(text) = project.read_file(&path) else {
                 continue;
             };
             let Some(java) = parse_java(&text).filter(|java| java.is_mapper()) else {
                 continue;
             };
-            for method in &java.methods {
-                if !needle.is_empty() && !method.name.to_ascii_lowercase().contains(&needle) {
-                    continue;
-                }
+            let lines = Lines::new(&text);
+            for method in java.methods.iter().filter(|m| matches(&m.name)) {
                 items.push(SearchItem {
                     id: format!("{}#{}", java.fqn, method.name),
                     title: method.name.clone(),
                     description: Some(format!("{} · {}", java.fqn, method.return_type)),
                     target: SearchTarget::Location(Location {
                         path: path.clone(),
-                        range: crate::text::range(&text, method.name_start, method.name_end),
+                        range: lines.range(method.name_start, method.name_end),
                     }),
                 });
-                if items.len() >= limit as usize {
-                    return Ok(SearchPage {
-                        items,
-                        has_more: true,
-                    });
-                }
             }
         }
-        // XML 语句同样交给宿主索引定位，避免再全量扫描 Mapper。
-        let xml_query = TextQuery {
-            pattern: needle.clone(),
-            regex: false,
-            case_sensitive: false,
-            whole_word: false,
-            include: vec!["**/*Mapper.xml".into()],
-            exclude: vec![],
-        };
-        let mut xml_paths: Vec<_> = project
-            .search_text(&xml_query, 32)?
-            .matches
-            .into_iter()
-            .map(|m| m.location.path)
-            .collect();
-        xml_paths.sort();
-        xml_paths.dedup();
-        for path in xml_paths {
+        // Mapper XML 按内容认，不看文件名。
+        let id = format!(r#"id\s*=\s*["'][^"']*{name}"#);
+        let (paths, more_xml) = files_with(&project, &id, &["*.xml"])?;
+        for path in paths {
+            if items.len() > limit {
+                break;
+            }
             let Ok(text) = project.read_file(&path) else {
                 continue;
             };
             let Some(xml) = parse_mapper(&text) else {
                 continue;
             };
+            let lines = Lines::new(&text);
             for stmt in &xml.statements {
-                let Some(id) = stmt.attr_value("id") else {
+                let Some(id) = stmt.attr_value("id").filter(|id| matches(id)) else {
                     continue;
                 };
-                if !id.to_ascii_lowercase().contains(&needle) {
-                    continue;
-                }
                 items.push(SearchItem {
                     id: format!("{path}#{id}"),
                     title: id.to_owned(),
                     description: Some(format!("XML · {}", stmt.tag)),
                     target: SearchTarget::Location(Location {
                         path: path.clone(),
-                        range: crate::text::range(&text, stmt.start, stmt.start + 1),
+                        range: lines.range(stmt.start, stmt.start + 1),
                     }),
                 });
-                if items.len() >= limit as usize {
-                    return Ok(SearchPage {
-                        items,
-                        has_more: true,
-                    });
-                }
             }
         }
-        Ok(SearchPage {
-            items,
-            has_more: false,
-        })
+        let has_more = more_java || more_xml || items.len() > limit;
+        items.truncate(limit);
+        Ok(SearchPage { items, has_more })
     }
+}
+
+/// Mapper 接口可能在的文件，与 `JavaType::is_mapper` 认的名字和包一致；
+/// 不收窄的话，大型项目的普通 Java 文件会占满上限。
+const JAVA_FILES: &[&str] = &[
+    "**/*Mapper.java",
+    "**/*Dao.java",
+    "**/*DAO.java",
+    "**/mapper/**/*.java",
+    "**/mappers/**/*.java",
+    "**/dao/**/*.java",
+];
+
+/// 含有 `pattern` 的文件，以及是否还有没列出来的。
+fn files_with(
+    project: &Project,
+    pattern: &str,
+    include: &[&str],
+) -> Result<(Vec<String>, bool), Error> {
+    let query = TextQuery {
+        pattern: pattern.to_owned(),
+        regex: true,
+        case_sensitive: false,
+        whole_word: false,
+        include: include.iter().map(|&glob| glob.to_owned()).collect(),
+        exclude: vec![],
+    };
+    let found = project.search_text(&query, 1_000)?;
+    let mut paths: Vec<_> = found.matches.into_iter().map(|m| m.location.path).collect();
+    paths.sort();
+    paths.dedup();
+    Ok((paths, found.limit_hit))
+}
+
+fn regex_escape(text: &str) -> String {
+    text.chars()
+        .flat_map(|c| {
+            let special = !c.is_alphanumeric() && c != '_' && !c.is_whitespace();
+            special.then_some('\\').into_iter().chain([c])
+        })
+        .collect()
 }
 
 #[cfg(test)]

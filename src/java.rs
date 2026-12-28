@@ -19,15 +19,73 @@ impl Annotation {
 
     /// 按名字取一个参数；没写名字的那个就是 `value`。
     pub fn arg(&self, name: &str) -> Option<&str> {
+        self.raw_arg(name).map(trim_literal)
+    }
+
+    /// 参数的原文，字符串带着引号。
+    fn raw_arg(&self, name: &str) -> Option<&str> {
         split_arguments(&self.args).into_iter().find_map(|part| {
-            let part = part.trim();
             let (key, value) = match part.split_once('=') {
                 Some((key, value)) if is_identifier(key.trim()) => (key.trim(), value),
                 _ => ("value", part),
             };
-            (key == name).then(|| trim_literal(value))
+            (key == name).then_some(value)
         })
     }
+
+    /// `value` 里每个字符串的内容在文件里的位置；`{"a", "b"}`、`"a" + "b"` 和文本块都可以。
+    pub fn value_literals(&self) -> Vec<(usize, usize)> {
+        let Some(value) = self.raw_arg("value") else {
+            return Vec::new();
+        };
+        // 参数原文紧挨着注解末尾的右括号。
+        let args = self.end - 1 - self.args.len();
+        let base = args + (value.as_ptr() as usize - self.args.as_ptr() as usize);
+        string_literals(value)
+            .into_iter()
+            .map(|(start, end)| (base + start, base + end))
+            .collect()
+    }
+}
+
+/// 字符串字面量内容的位置；注释里的引号不算，没写完的字符串不要。
+fn string_literals(text: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(ch) = text[at..].chars().next() {
+        let rest = &text[at..];
+        let (open, close) = if rest.starts_with("//") {
+            ("//", "\n")
+        } else if rest.starts_with("/*") {
+            ("/*", "*/")
+        } else if rest.starts_with("\"\"\"") {
+            ("\"\"\"", "\"\"\"")
+        } else if ch == '"' {
+            ("\"", "\"")
+        } else if ch == '\'' {
+            ("'", "'")
+        } else {
+            at += ch.len_utf8();
+            continue;
+        };
+        let start = at + open.len();
+        let mut escaped = false;
+        let end = text[start..].char_indices().find(|&(i, c)| {
+            if escaped || c == '\\' {
+                escaped = !escaped;
+                return false;
+            }
+            text[start + i..].starts_with(close)
+        });
+        let Some(end) = end.map(|(i, _)| start + i) else {
+            break;
+        };
+        if ch == '"' {
+            out.push((start, end));
+        }
+        at = end + close.len();
+    }
+    out
 }
 
 fn is_identifier(text: &str) -> bool {
@@ -86,10 +144,27 @@ impl Param {
 
     /// `#{}` 里用的名字：`@Param` 的值优先于参数名。
     pub fn binding(&self) -> &str {
+        match self.annotation("Param").and_then(Annotation::value) {
+            // MyBatis-Plus 的常量，官方示例就这么写。
+            Some("Constants.WRAPPER" | "WRAPPER") => "ew",
+            Some("Constants.ENTITY" | "ENTITY") => "et",
+            Some(name) => name,
+            None => &self.name,
+        }
+    }
+
+    /// `@Param` 里写的是别的常量，不知道它的值。
+    pub fn has_unknown_binding(&self) -> bool {
         self.annotation("Param")
-            .and_then(Annotation::value)
-            .filter(|v| !v.is_empty())
-            .unwrap_or(&self.name)
+            .is_some_and(|a| !a.args.contains('"') && !matches!(self.binding(), "ew" | "et"))
+    }
+
+    /// 传给 MyBatis 用的参数，不会出现在 SQL 的参数里。
+    fn is_for_mybatis(&self) -> bool {
+        matches!(
+            crate::project::base_type(&self.ty),
+            "RowBounds" | "ResultHandler"
+        )
     }
 
     /// 分页、结果处理器之类由 MyBatis 自己处理，不能在 SQL 里引用。
@@ -125,6 +200,13 @@ impl Method {
 
     pub fn is_abstract(&self) -> bool {
         !self.has_body
+    }
+
+    /// 唯一的、没写 `@Param` 的参数：SQL 里直接写它的属性，简单类型则写什么名字都行。
+    pub fn only_param(&self) -> Option<&Param> {
+        let mut params = self.params.iter().filter(|p| !p.is_for_mybatis());
+        let only = params.next()?;
+        (params.next().is_none() && !only.has_annotation("Param")).then_some(only)
     }
 
     pub fn sql_annotation(&self) -> Option<(&'static str, &Annotation)> {
@@ -207,18 +289,19 @@ pub struct JavaType {
 
 impl JavaType {
     pub fn is_mapper(&self) -> bool {
+        // MapStruct 的注解也叫 `@Mapper`，接口也常放在 mapper 包里、继承项目自己的 `BaseMapper<D, E>`。
+        if self.imports.iter().any(|i| i.starts_with("org.mapstruct."))
+            || self
+                .annotations
+                .iter()
+                .any(|a| a.name == "org.mapstruct.Mapper")
+        {
+            return false;
+        }
         if self.base_mapper_entity.is_some()
             || self.supertypes.iter().any(|s| s.ends_with("BaseMapper"))
         {
             return true;
-        }
-        // MapStruct 的注解也叫 `@Mapper`，接口也常放在 mapper 包里。
-        if self
-            .imports
-            .iter()
-            .any(|i| i == "org.mapstruct.Mapper" || i == "org.mapstruct.*")
-        {
-            return false;
         }
         // Spring Data 的 `JpaRepository` 等也常叫 Dao、放在 dao 包里。
         self.annotations.iter().any(|a| a.name == "Mapper")
@@ -580,6 +663,11 @@ fn parse_members(
         let paren = find_top_level(&cleaned, '(');
         // 顶层 `=` 表示字段带初始值，字段初始化器里的 Lambda（`r -> {`）不能当成方法声明。
         let assign = find_top_level(&cleaned, '=');
+        // 带 `{`、没有参数也没有初始值的是 record 的紧凑构造器，不是字段。
+        if body_at.is_some() && paren.is_none() && assign.is_none() {
+            i = member_end;
+            continue;
+        }
         let is_field = match (assign, paren) {
             (Some(assign), Some(paren)) => assign < paren,
             (Some(_), None) => true,
@@ -1048,12 +1136,47 @@ public class Holder {
         let names: Vec<_> = java.fields.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, ["id", "name", "n"]);
         assert_eq!(java.supertypes, ["I"]);
+        let java =
+            parse_java("public record Dto(Long id) {\n  public Dto {\n    check(id);\n  }\n}")
+                .unwrap();
+        assert_eq!(java.fields.len(), 1, "紧凑构造器不是字段");
+    }
+
+    #[test]
+    fn the_strings_of_an_annotation_value_are_located() {
+        let text = "interface M {\n  @Select(value = {\"a \\\"b\\\"\" + \"c\", /* \"x\" */ \"\"\"\n  d \"e\"\n  \"\"\"}, databaseId = \"mysql\")\n  int a();\n  @Select(\"中\") int b();\n  @Select int c();\n}";
+        let java = parse_java(text).unwrap();
+        let literals = |method: usize| -> Vec<&str> {
+            java.methods[method].annotations[0]
+                .value_literals()
+                .into_iter()
+                .map(|(start, end)| &text[start..end])
+                .collect()
+        };
+        assert_eq!(literals(0), ["a \\\"b\\\"", "c", "\n  d \"e\"\n  "]);
+        assert_eq!(literals(1), ["中"]);
+        assert!(literals(2).is_empty());
+    }
+
+    #[test]
+    fn parameters_mybatis_keeps_for_itself_do_not_count() {
+        let java = parse_java("interface M {\n  int a(Query q, RowBounds r);\n  int b(Query q, Page<User> p);\n  int c(@Param(\"q\") Query q);\n  int d(@Param(Constants.WRAPPER) Wrapper<User> w, @Param(X.Y) Long y);\n}").unwrap();
+        let only: Vec<_> = java
+            .methods
+            .iter()
+            .map(|m| m.only_param().is_some())
+            .collect();
+        assert_eq!(only, [true, false, false, false]);
+        let last = &java.methods[3].params;
+        assert_eq!(last[0].binding(), "ew");
+        assert!(!last[0].has_unknown_binding() && last[1].has_unknown_binding());
     }
 
     #[test]
     fn mappers_of_other_frameworks_are_not_mybatis() {
         for source in [
             "package a.mapper;\nimport org.mapstruct.Mapper;\n@Mapper\npublic interface UserMapper {}",
+            "package a.mapper;\nimport org.mapstruct.Mapper;\n@Mapper\npublic interface UserMapper extends BaseMapper<UserDto, User> {}",
             "package a.dao;\npublic interface UserDao extends JpaRepository<User, Long> {}",
         ] {
             assert!(!parse_java(source).unwrap().is_mapper(), "{source}");
