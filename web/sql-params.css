@@ -15,7 +15,8 @@
   --warning: var(--openidea-warning, #d99b26);
   --danger: var(--openidea-danger, #e5534b);
   --font-ui: var(--openidea-font-ui, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif);
-  --font-mono: var(--openidea-font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  /* The usual fonts by name first: the IDE's list ends in "monospace", which is SimSun on a Chinese Windows. */
+  --font-mono: "JetBrains Mono", Menlo, "Cascadia Mono", Consolas, var(--openidea-font-mono, monospace);
 }
 
 *,
@@ -163,6 +164,10 @@ input {
 .sub-label {
   color: var(--muted);
   font-size: 11px;
+}
+
+.sub-label-error {
+  color: var(--danger);
 }
 
 /* 自定义输入框与下拉触发器 */
@@ -369,7 +374,7 @@ input {
 .params-head,
 .param-row {
   display: grid;
-  grid-template-columns: minmax(110px, 1fr) 92px minmax(150px, 1.6fr);
+  grid-template-columns: minmax(110px, 1fr) 106px minmax(150px, 1.6fr);
   gap: 8px;
   align-items: center;
   padding: 0 10px;
@@ -423,7 +428,6 @@ input {
 .sql-preview {
   flex: 1;
   min-height: 76px;
-  max-height: 170px;
   margin: 0;
   padding: 10px 12px;
   border: 1px solid var(--border);
@@ -598,4 +602,8 @@ input {
   .shortcut {
     display: none;
   }
+}
+
+.sql-preview.stale {
+  opacity: 0.5;
 }

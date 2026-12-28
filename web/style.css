@@ -14,7 +14,8 @@
   --mb-warning: var(--openidea-warning, #e0a84b);
   --mb-success: var(--openidea-success, #5fa134);
   --mb-font-ui: var(--openidea-font-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
-  --mb-font-mono: var(--openidea-font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  /* The usual fonts by name first: the IDE's list ends in "monospace", which is SimSun on a Chinese Windows. */
+  --mb-font-mono: "JetBrains Mono", Menlo, "Cascadia Mono", Consolas, var(--openidea-font-mono, monospace);
   --mb-font-size: var(--openidea-font-size, 12px);
 }
 

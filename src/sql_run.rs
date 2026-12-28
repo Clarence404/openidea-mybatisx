@@ -83,6 +83,12 @@ pub struct SqlExecution {
     pub payload: Value,
 }
 
+impl PendingSqlRun {
+    pub fn is_for(&self, path: &str, id: &str) -> bool {
+        self.path == path && self.statement.attr_value("id") == Some(id)
+    }
+}
+
 /// 从当前 XML 光标或行号槽参数中准备 Mapper 语句，统一交由运行配置弹窗确认后执行。
 pub fn start_at_caret(ctx: &Invocation, argument: Option<&str>) -> Result<PendingSqlRun, Error> {
     let editor = ctx
@@ -249,13 +255,20 @@ fn param_type_of(ty: &str) -> Option<SqlParamType> {
 
 /// 生成参数表单初始化数据，默认选中排序后的第一个配置。
 pub fn dialog_payload(pending: &PendingSqlRun) -> Value {
+    // 还什么都没填：有的语句（例如 `<foreach>` 的集合是空的）渲染不了，先显示 XML 原文。
+    let empty = (pending.params.iter())
+        .map(|param| (param.name.clone(), json!({"value": ""})))
+        .collect();
+    let rendered = preview_form(pending, "", &Value::Object(empty)).ok();
     json!({
         "op": "init",
         "locale": host::locale(),
         "path": pending.path,
         "statementId": pending.statement.attr_value("id").unwrap_or("SQL"),
         "statementTag": pending.statement.tag.to_ascii_lowercase(),
-        "sqlPreview": statement_sql_preview(&pending.source, &pending.statement),
+        "sqlRendered": rendered.is_some(),
+        "sqlPreview": rendered
+            .unwrap_or_else(|| statement_sql_preview(&pending.source, &pending.statement)),
         "params": pending.params.iter().map(|param| json!({
             "name": param.name,
             "type": param.default_type.as_str(),
@@ -328,17 +341,41 @@ pub fn execute_pending(
                 "Choose a valid connection configuration"
             ))
         })?;
-    let params = form_parameters(&pending.params, fields)?;
     let dialect = SqlDialect::from_driver(&config.source.driver);
-    let sql = render_with_mapper_for_dialect(
+    let sql = render_form(pending, dialect, fields)?;
+    ensure_readonly_query(&sql, dialect)?;
+    execute_rendered(ctx, &pending.statement, &sql, config)
+}
+
+/// 弹窗里的 SQL 预览：和执行时同样渲染，但不连接数据库。
+pub fn preview_form(
+    pending: &PendingSqlRun,
+    config_path: &str,
+    fields: &Value,
+) -> Result<String, Error> {
+    let configs = &pending.configs;
+    let config = configs.iter().find(|config| config.key() == config_path);
+    let driver = config.or(configs.first()).map(|c| c.source.driver.as_str());
+    render_form(
+        pending,
+        SqlDialect::from_driver(driver.unwrap_or("")),
+        fields,
+    )
+}
+
+/// 用表单的参数渲染语句。
+fn render_form(
+    pending: &PendingSqlRun,
+    dialect: SqlDialect,
+    fields: &Value,
+) -> Result<String, Error> {
+    render_with_mapper_for_dialect(
         &pending.source,
         &pending.mapper,
         &pending.statement,
-        &params,
+        &form_parameters(&pending.params, fields)?,
         dialect,
-    )?;
-    ensure_readonly_query(&sql, dialect)?;
-    execute_rendered(ctx, &pending.statement, &sql, config)
+    )
 }
 
 /// 校验语句标签为 `<select>` 且自身及 `<include>` 片段不包含 `${}` 文本直拼占位符。
@@ -5197,6 +5234,66 @@ mod tests {
             let once = runs(&host, &config, vec![other]);
             assert_eq!(once, (0, 1, false), "{message}");
         }
+    }
+
+    #[test]
+    fn the_preview_shows_the_sql_that_will_run() {
+        let mock = MockHost::install();
+        mock.add_file(
+            "/project/M.xml",
+            r#"<mapper namespace="a.M">
+    <sql id="Columns">
+        id, order_no, customer_id
+    </sql>
+    <select id="search">
+        select <include refid="Columns"/>
+        from orders
+        <where>
+            <if test="query.status != null">
+                and status = #{query.status}
+            </if>
+            <if test="query.customerIds != null and query.customerIds.size() > 0">
+                and customer_id in
+                <foreach collection="query.customerIds" item="id" open="(" separator="," close=")">#{id}</foreach>
+            </if>
+        </where>
+        order by created_at desc
+    </select>
+    <select id="byIds">
+        select id from orders where id in
+        <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+    </select>
+</mapper>"#,
+        );
+        mock.add_file(
+            &format!("/project/{DEV_YML}"),
+            "spring:\n  datasource:\n    url: jdbc:mysql://db:3306/app\n",
+        );
+        let ctx = mock.invocation();
+        let pending = super::prepare(&ctx, "/project/M.xml", "search").unwrap();
+        let preview = |status: &str, ids: &str| {
+            let fields = json!({"query.status": {"type": "string", "value": status}, "query.customerIds": {"type": "array", "value": ids}});
+            super::preview_form(&pending, "", &fields)
+        };
+        let words = |sql: &str| sql.split_whitespace().collect::<Vec<_>>().join(" ");
+        let bare = "select id, order_no, customer_id from orders order by created_at desc";
+        assert_eq!(words(&preview("", "").unwrap()), bare);
+        assert_eq!(
+            words(&preview("PAID", "[1, 2, 3]").unwrap()),
+            "select id, order_no, customer_id from orders WHERE status = 'PAID' and customer_id in (1,2,3) order by created_at desc"
+        );
+        // 填到一半不合法时说明原因。
+        let half = preview("PAID", "[1, 2").unwrap_err().to_string();
+        assert!(half.contains("query.customerIds"), "{half}");
+
+        let payload = super::dialog_payload(&pending);
+        assert_eq!(words(payload["sqlPreview"].as_str().unwrap()), bare);
+        assert_eq!(payload["sqlRendered"], json!(true));
+        // 集合没填时 MyBatis 会报错，先显示原文。
+        let pending = super::prepare(&ctx, "/project/M.xml", "byIds").unwrap();
+        let payload = super::dialog_payload(&pending);
+        assert_eq!(payload["sqlRendered"], json!(false));
+        assert!(payload["sqlPreview"].as_str().unwrap().contains("<foreach"));
     }
 
     #[test]

@@ -76,7 +76,7 @@ id = "sql-params"
 title = "Run MyBatis SQL"
 web = "web/sql-params.html"
 width = 560
-height = 460
+height = 600
 
 [[contributes.dialogs]]
 id = "sql-results"

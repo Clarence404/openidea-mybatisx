@@ -188,6 +188,13 @@ impl MybatisX {
                     );
                 }
             }
+            "preview" => {
+                let reply = match self.preview_sql(ctx, &message) {
+                    Ok(sql) => json!({"op": "preview", "sql": sql}),
+                    Err(error) => json!({"op": "preview", "message": error.to_string()}),
+                };
+                let _ = host::post_view_message("sql-params", &reply.to_string());
+            }
             "submit" => {
                 let config = message["config"].as_str().unwrap_or("");
                 let fields = message.get("params").cloned().unwrap_or(Value::Null);
@@ -224,6 +231,19 @@ impl MybatisX {
             _ => {}
         }
         Ok(())
+    }
+
+    /// 表单当前的参数对应的 SQL。插件闲置后会被回收，内存里的请求没了就重新准备。
+    fn preview_sql(&mut self, ctx: &Invocation, message: &Value) -> Result<String, Error> {
+        let field = |name: &str| message[name].as_str().unwrap_or("");
+        let (path, id) = (field("path"), field("statementId"));
+        let pending = match self.pending_sql.take() {
+            Some(pending) if pending.is_for(path, id) => pending,
+            _ => sql_run::prepare(ctx, path, id)?,
+        };
+        let sql = sql_run::preview_form(&pending, field("config"), &message["params"]);
+        self.pending_sql = Some(pending);
+        sql
     }
 
     /// 处理结果对话框消息，并支持重新发送结果或复制 SQL。
@@ -793,6 +813,22 @@ mod counterpart_tests {
         assert_eq!(op, "error");
         assert!(message.contains("找不到 SQL 语句：nope"));
         assert!(submit("q").1.contains("数据源配置"));
+
+        // 边填边看的预览也一样。
+        mock.add_file(
+            "/project/src/main/resources/application-dev.yml",
+            "spring:\n  datasource:\n    url: jdbc:mysql://db:3306/app\n",
+        );
+        let message = json!({"op": "preview", "path": "/project/M.xml", "statementId": "q", "config": "", "params": {}});
+        MybatisX::default()
+            .handle(
+                "sql-params",
+                ViewEvent::Message(message.to_string()),
+                &mock.invocation(),
+            )
+            .unwrap();
+        let last: Value = serde_json::from_str(&mock.view_messages().last().unwrap().1).unwrap();
+        assert_eq!(last, json!({"op": "preview", "sql": "select 1"}));
     }
 
     #[test]

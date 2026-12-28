@@ -5,7 +5,7 @@ import { test } from "node:test";
 globalThis.document = { documentElement: {} };
 const { setLocale } = await import("../../web/i18n.js");
 const { filterItems } = await import("../../web/combo.js");
-const { CHOOSE_AGAIN, currentSourceId, deniedCapability, errorMessage, hasSource, sourceOptionsHtml, whileSame } = await import(
+const { CHOOSE_AGAIN, currentSourceId, deniedCapability, errorMessage, hasSource, sourceOptionsHtml, tidySql, whileSame } = await import(
   "../../web/util.js"
 );
 
@@ -79,4 +79,14 @@ test("the search box matches every word and puts names first", () => {
   assert.deepEqual(filterItems(items, "ORDER").map((item) => item.value), ["order_item", "t_user_order"]);
   assert.deepEqual(filterItems(items, "订单 用户").map((item) => item.value), ["t_user_order"]);
   assert.equal(filterItems(items, " ").length, 2);
+});
+
+test("rendered SQL is shown without the blank lines and indentation its tags leave behind", () => {
+  const rendered = "\n        select id\n        from orders\n        WHERE status = 'PAID'\n            \n            \n                and customer_id in (1,2)\r\n        order by id\n    ";
+  assert.equal(
+    tidySql(rendered),
+    "select id\nfrom orders\nWHERE status = 'PAID'\n        and customer_id in (1,2)\norder by id",
+  );
+  assert.equal(tidySql("select 1"), "select 1");
+  assert.equal(tidySql(undefined), "");
 });

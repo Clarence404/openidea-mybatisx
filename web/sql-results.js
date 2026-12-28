@@ -1,19 +1,11 @@
 import { currentZh, setLocale, text } from "./i18n.js";
-import { errorMessage, escapeHtml } from "./util.js";
+import { errorMessage, escapeHtml, tidySql } from "./util.js";
 
 const host = window.openidea || null;
 const app = document.querySelector("#app");
 
 function send(message) {
   host?.postMessage?.(JSON.stringify(message));
-}
-
-// 语句开头的空白已去掉，其余各行还带着 XML 里的缩进，显示前对齐。
-function dedent(sql) {
-  const [first, ...rest] = sql.split("\n");
-  const indents = rest.filter((line) => line.trim()).map((line) => line.search(/\S/));
-  const cut = indents.length ? Math.min(...indents) : 0;
-  return [first, ...rest.map((line) => line.slice(cut))].join("\n");
 }
 
 function shortPath(value) {
@@ -59,7 +51,7 @@ function render(payload) {
       </header>
       <details class="sql">
         <summary>${text(zh, "查看执行 SQL", "Show the SQL")}</summary>
-        <pre>${escapeHtml(dedent(payload.sql || ""))}</pre>
+        <pre>${escapeHtml(tidySql(payload.sql))}</pre>
       </details>
       ${payload.hasMore ? `<div class="notice">${text(zh, "结果超过 100 行，当前仅显示前 100 行。", "More than 100 rows. Only the first 100 are shown.")}</div>` : ""}
       ${columns.length ? `

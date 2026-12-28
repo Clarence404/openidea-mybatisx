@@ -44,6 +44,13 @@ export function escapeHtml(value) {
     .replaceAll("'", "&#39;");
 }
 
+// 渲染后的 SQL 里，动态标签原来的位置是空行，其余各行还带着 XML 的缩进：显示前收拾一下。复制和执行用的是原文。
+export function tidySql(sql) {
+  const [first = "", ...rest] = String(sql ?? "").split("\n").map((line) => line.trimEnd()).filter(Boolean);
+  const cut = rest.reduce((least, line) => Math.min(least, line.search(/\S/)), Infinity);
+  return [first.trimStart(), ...rest.map((line) => line.slice(cut))].join("\n");
+}
+
 // 每点一下、每输一个字都要重画列表，几千行会卡：只画前面这些，继续输入就能缩小范围。
 export const MAX_ROWS = 200;
 

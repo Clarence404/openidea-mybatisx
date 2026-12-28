@@ -1,5 +1,5 @@
 import { currentZh, setLocale, text } from "./i18n.js";
-import { errorMessage, escapeHtml } from "./util.js";
+import { errorMessage, escapeHtml, tidySql } from "./util.js";
 
 const host = window.openidea || null;
 const app = document.querySelector("#app");
@@ -43,6 +43,8 @@ const CHECK_ICON = `
 
 let activeDropdown = null;
 let submitForm = null;
+let previewSoon = null;
+let showPreview = null;
 // 宿主最多给 60 秒；插件被中断时不会有回复，稍等久一点就放开按钮，不能一直转。
 const TIMEOUT_MS = 65000;
 let answerTimer = 0;
@@ -270,7 +272,8 @@ function render(payload) {
   const params = payload.params || [];
   const hasParams = params.length > 0;
   const tag = String(payload.statementTag || "sql").toLowerCase();
-  const sqlPreview = String(payload.sqlPreview || "").trim();
+  const sqlPreview = payload.sqlRendered ? tidySql(payload.sqlPreview) : String(payload.sqlPreview || "").trim();
+  const renderedLabel = text(zh, "按参数渲染", "Rendered with the parameters");
   const isMac = /mac/i.test(navigator.platform || navigator.userAgent || "");
 
   const paramsSection = hasParams
@@ -315,9 +318,9 @@ function render(payload) {
       <section class="section sql-section">
         <div class="section-header">
           <span class="label">${text(zh, "SQL 预览", "SQL preview")}</span>
-          <span class="sub-label">${hasParams ? text(zh, "执行时按参数渲染", "Rendered with the parameters") : text(zh, "直接执行", "Runs as it is")}</span>
+          <span class="sub-label" id="preview-label">${!hasParams ? text(zh, "直接执行", "Runs as it is") : payload.sqlRendered ? renderedLabel : text(zh, "填好参数后显示最终 SQL", "Fill in the parameters to see the SQL")}</span>
         </div>
-        <pre class="sql-preview">${escapeHtml(sqlPreview)}</pre>
+        <pre class="sql-preview" id="preview">${escapeHtml(sqlPreview)}</pre>
       </section>
     `
     : "";
@@ -401,7 +404,10 @@ function render(payload) {
     configTrigger,
     configOptions,
     defaultConfig?.path || "",
-    updateSummary,
+    (path) => {
+      updateSummary(path);
+      previewSoon?.();
+    },
   );
   updateSummary(configDropdown.value);
 
@@ -430,11 +436,49 @@ function render(payload) {
       typeTrigger,
       typeOptions,
       initialType,
-      syncType,
+      (kind) => {
+        syncType(kind);
+        previewSoon?.();
+      },
     );
     syncType(typeDropdown.value);
     paramControls.push({ name: row.dataset.name, typeDropdown, valueInput });
+    valueInput.addEventListener("input", () => previewSoon?.());
   });
+
+  const formValues = () =>
+    Object.fromEntries(
+      paramControls.map((control) => [
+        control.name,
+        { type: control.typeDropdown.value, value: control.valueInput.value },
+      ]),
+    );
+  const request = (op) => ({
+    op,
+    path: payload.path,
+    statementId: payload.statementId,
+    config: configDropdown.value,
+    params: formValues(),
+  });
+
+  // 边填边看最终的 SQL：停一下再发，不必每个字都渲染一次。
+  let previewTimer;
+  previewSoon = () => {
+    if (!hasParams) return;
+    clearTimeout(previewTimer);
+    previewTimer = setTimeout(() => send(request("preview")), 150);
+  };
+  showPreview = ({ sql, message }) => {
+    const label = document.querySelector("#preview-label");
+    const pre = document.querySelector("#preview");
+    if (!label || !pre) return;
+    // 填到一半不合法：说明原因，上一次的 SQL 变淡。
+    const ok = sql !== undefined;
+    label.textContent = ok ? renderedLabel : errorMessage(message);
+    label.classList.toggle("sub-label-error", !ok);
+    pre.classList.toggle("stale", !ok);
+    if (ok) pre.textContent = tidySql(sql);
+  };
 
   body.addEventListener("scroll", () => closeActiveDropdown(false), { passive: true });
   document.querySelector(".params-list")?.addEventListener("scroll", () => closeActiveDropdown(false), { passive: true });
@@ -452,20 +496,7 @@ function render(payload) {
     closeActiveDropdown(false);
     error.hidden = true;
     setSubmitting(true);
-    const values = {};
-    for (const control of paramControls) {
-      values[control.name] = {
-        type: control.typeDropdown.value,
-        value: control.valueInput.value,
-      };
-    }
-    send({
-      op: "submit",
-      path: payload.path,
-      statementId: payload.statementId,
-      config: configDropdown.value,
-      params: values,
-    });
+    send(request("submit"));
   };
   document.querySelector("#submit").onclick = () => submitForm();
   // 单行输入框里按回车也会触发表单提交，同样被沙盒拦下。
@@ -515,6 +546,7 @@ host?.onMessage?.((raw) => {
   let message;
   try { message = JSON.parse(raw); } catch { return; }
   if (message.op === "init") render(message);
+  if (message.op === "preview") showPreview?.(message);
   if (message.op === "error") {
     showError(message.message ? errorMessage(message.message) : text(currentZh(), "执行失败", "Failed"));
   }
