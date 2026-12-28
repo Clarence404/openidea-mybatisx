@@ -10,9 +10,16 @@ use openidea_plugin::{
 };
 
 use crate::java::{JavaType, Method, parse_java};
-use crate::project::{base_type, find_java_by_namespace, find_xml, is_scalar, resolve_property};
-use crate::text::{byte_at, line_of, range, word_span};
-use crate::xml::{column_to_property, param_refs, parse_mapper, test_identifiers};
+use crate::project::{
+    JavaFile, MapperMethods, base_type, cached_search, find_java_by_namespace, find_java_from,
+    find_property, find_xml, find_xmls, is_scalar, missing_statements, object_at, resolve_property,
+    same_named_xmls, type_name,
+};
+use crate::text::{Lines, byte_at, range, word_span};
+use crate::xml::{
+    MapperXml, RefKind, Reference, XmlNode, column_to_property, object_scopes, param_refs,
+    parse_mapper, sql_ranges, tags, test_identifiers,
+};
 
 #[derive(Default)]
 pub struct FeatureProvider;
@@ -189,148 +196,161 @@ impl FeatureProvider {
         let Some(namespace) = xml.namespace.as_deref() else {
             return Vec::new();
         };
-        let Some((java_path, java_text)) = find_java_by_namespace(&project, namespace) else {
-            return Vec::new();
-        };
-        let Some(java) = parse_java(&java_text) else {
+        // `refid`、`resultMap`、`extends`、`select` 跳到被引用的标签。
+        let mut references = xml.references().into_iter();
+        if let Some(reference) = references.find(|r| (r.start..=r.end).contains(&byte)) {
+            return reference_targets(&project, doc, &xml, &reference);
+        }
+        let mapper = JavaFile::of_namespace(&project, namespace);
+        // resultMap 里的列名、属性名跳到那一层对象的字段或 getter。
+        let scopes = object_scopes(&doc.text, byte);
+        if let Some(object) = object_at(&project, &scopes, mapper.as_ref().map(|m| &m.java))
+            && let Some(property) = result_property(&project, &doc.text, byte, &object.java)
+            && let Some(found) = find_property(&project, object, &property)
+        {
+            return vec![found.owner.location(found.start, found.end)];
+        }
+        let Some(mapper) = mapper else {
             return Vec::new();
         };
         if byte >= xml.namespace_start && byte <= xml.namespace_end {
-            return vec![Location {
-                path: java_path,
-                range: range(&java_text, java.name_start, java.name_end),
-            }];
+            return vec![mapper.location(mapper.java.name_start, mapper.java.name_end)];
         }
-        // `<result column="X">` 里的列名跳转到实体字段。
-        if let Some(column) = crate::xml::column_at(&doc.text, byte)
-            && let Some(target) = resolve_xml_column(&project, &java, column)
-        {
-            return vec![target];
+        let statement = xml
+            .statements
+            .iter()
+            .find(|s| byte >= s.start && byte <= s.end);
+        let Some(id) = statement.and_then(|s| s.attr("id")) else {
+            return Vec::new();
+        };
+        let methods = MapperMethods::of(&project, mapper);
+        let Some((file, method)) = methods.find(&id.value) else {
+            return Vec::new();
+        };
+        if byte >= id.value_start && byte <= id.value_end {
+            return vec![file.location(method.name_start, method.name_end)];
         }
-        // `property="..."` 跳转到 resultMap 对应实体的字段或 getter。
-        if let Some(property) = crate::xml::property_at(&doc.text, byte)
-            && let Some(target) = resolve_xml_property_field(&project, &doc.text, byte, property)
-        {
-            return vec![target];
-        }
-        // `<association select="...">` / `<collection select="...">` 跳到同命名空间的语句 id。
-        if let Some(select) = crate::xml::select_ref_at(&doc.text, byte) {
-            let (target_ns, id) = match select.rsplit_once('.') {
-                Some((ns, id)) => (Some(ns), id),
-                None => (None, select),
-            };
-            let same_namespace = target_ns.is_none_or(|ns| Some(ns) == xml.namespace.as_deref());
-            if same_namespace
-                && let Some(stmt) = xml.statement(id)
-                && let Some(id_attr) = stmt.attr("id")
-            {
-                return vec![Location {
-                    path: doc.path.clone(),
-                    range: range(&doc.text, id_attr.value_start, id_attr.value_end),
-                }];
-            }
-        }
-        for stmt in &xml.statements {
-            let Some(id_attr) = stmt.attr("id") else {
-                continue;
-            };
-            if byte >= stmt.start && byte <= stmt.end {
-                let id = &id_attr.value;
-                if byte >= id_attr.value_start
-                    && byte <= id_attr.value_end
-                    && let Some(method) = java.methods.iter().find(|m| &m.name == id)
-                {
-                    return vec![Location {
-                        path: java_path,
-                        range: range(&java_text, method.name_start, method.name_end),
-                    }];
-                }
-                if let Some(method) = java.methods.iter().find(|m| &m.name == id)
-                    && let Some(target) = resolve_xml_property(
-                        &project, &java_path, &java_text, method, &doc.text, byte,
-                    )
-                {
-                    return target;
-                }
-            }
-        }
-        Vec::new()
+        resolve_xml_property(&project, file, method, &doc.text, byte)
+            .into_iter()
+            .collect()
     }
 
     fn java_definition(&mut self, doc: &Document, byte: usize) -> Vec<Location> {
         let Some(project) = host::project_of(&doc.path) else {
             return Vec::new();
         };
-        if let Some(targets) = typed_call_targets(&project, doc, byte)
-            && !targets.is_empty()
-        {
+        let java = parse_java(&doc.text);
+        let targets = typed_call_targets(&project, doc, java.as_ref(), byte).unwrap_or_default();
+        if !targets.is_empty() {
             return targets;
         }
-        let Some(java) = parse_java(&doc.text) else {
+        let Some(java) = java.filter(JavaType::is_mapper) else {
             return Vec::new();
         };
-        if !java.is_mapper() {
-            return Vec::new();
-        }
         let Some((word_start, word_end)) = word_span(&doc.text, byte) else {
             return Vec::new();
         };
         let word = &doc.text[word_start..word_end];
-        if let Some(method) = java.methods.iter().find(|m| m.name == word)
-            && let Some((path, xml_text)) = find_xml_text(&project, &java)
-            && let Some(xml) = parse_mapper(&xml_text)
-            && let Some(stmt) = xml.statement(&method.name)
-            && let Some(id) = stmt.attr("id")
-        {
-            return vec![Location {
-                path,
-                range: range(&xml_text, id.value_start, id.value_end),
-            }];
+        if java.methods.iter().any(|m| m.name == word) {
+            return xml_targets(&project, &java.fqn, RefKind::Statement, word);
         }
         Vec::new()
     }
 }
 
-/// `<result property="x">` 跳转到 resultMap 实体的字段或 getter。
-fn resolve_xml_property_field(
+/// 一个 namespace 的 XML 里带这个 id 的标签。
+fn xml_targets(
+    project: &openidea_plugin::Project,
+    namespace: &str,
+    kind: RefKind,
+    id: &str,
+) -> Vec<Location> {
+    let locations = |files: crate::project::XmlFiles| -> Vec<Location> {
+        files
+            .with_id(kind, id)
+            .filter_map(|(file, node)| {
+                let id = node.attr("id")?;
+                Some(file.location(id.value_start, id.value_end))
+            })
+            .collect()
+    };
+    let named = locations(same_named_xmls(project, namespace));
+    if !named.is_empty() {
+        return named;
+    }
+    locations(find_xmls(project, namespace))
+}
+
+fn reference_targets(
+    project: &openidea_plugin::Project,
+    doc: &Document,
+    xml: &MapperXml,
+    reference: &Reference,
+) -> Vec<Location> {
+    let own = xml.namespace.as_deref().unwrap_or("");
+    let namespace = reference.namespace.unwrap_or(own);
+    let (kind, id) = (reference.kind, reference.id);
+    if namespace == own {
+        // 没保存的修改以编辑器里的为准。
+        let here: Vec<_> = xml
+            .targets(kind)
+            .iter()
+            .filter_map(|node| node.attr("id").filter(|attr| attr.value == id))
+            .map(|attr| Location {
+                path: doc.path.clone(),
+                range: range(&doc.text, attr.value_start, attr.value_end),
+            })
+            .collect();
+        if !here.is_empty() {
+            return here;
+        }
+    }
+    let found = xml_targets(project, namespace, kind, id);
+    if !found.is_empty() || kind != RefKind::Statement {
+        return found;
+    }
+    // 被引用的查询也可以写在接口的注解里。
+    JavaFile::of_namespace(project, namespace)
+        .map(|mapper| MapperMethods::of(project, mapper))
+        .and_then(|methods| {
+            let (file, method) = methods.find(id)?;
+            Some(file.location(method.name_start, method.name_end))
+        })
+        .into_iter()
+        .collect()
+}
+
+/// 光标所在的 `<result>` 对应的属性：在 `property` 上，或在 `column` 上。
+fn result_property(
     project: &openidea_plugin::Project,
     text: &str,
     byte: usize,
-    property: &str,
-) -> Option<Location> {
-    let ty = crate::xml::enclosing_result_map_type(text, byte)?;
-    let simple = ty.rsplit('.').next().unwrap_or(&ty);
-    let (path, java) = crate::project::find_java_by_name(project, simple)?;
-    let source = project.read_file(&path).ok()?;
-    if let Some(field) = java.fields.iter().find(|field| field.name == property) {
-        return Some(Location {
-            path,
-            range: range(&source, field.name_start, field.name_end),
-        });
+    object: &JavaType,
+) -> Option<String> {
+    if let Some(property) = crate::xml::property_at(text, byte) {
+        return Some(property.to_owned());
     }
-    // 属性名首字母大写后拼 `get` / `is`，与 JavaBean 命名一致。
-    let mut capitalized = String::new();
-    let mut chars = property.chars();
-    if let Some(first) = chars.next() {
-        capitalized.extend(first.to_uppercase());
-        capitalized.push_str(chars.as_str());
+    let column = crate::xml::column_at(text, byte)?;
+    let open = text[..byte].rfind('<')?;
+    let name = text[open + 1..]
+        .split(char::is_whitespace)
+        .next()
+        .unwrap_or("");
+    let (tag, _) = tags(&text[open..], name).next()?;
+    // 同一个标签里写了属性名就用它，否则按列名找字段。
+    if let Some(property) = crate::xml::attribute(tag, "property") {
+        return Some(property.to_owned());
     }
-    let getter = format!("get{capitalized}");
-    let is_getter = format!("is{capitalized}");
-    let method = java
-        .methods
-        .iter()
-        .find(|method| method.name == getter || method.name == is_getter)?;
-    Some(Location {
-        path,
-        range: range(&source, method.name_start, method.name_end),
-    })
+    let mapped = crate::smartjpa::entity_mapping(project, &object.fqn)
+        .and_then(|m| m.columns.into_iter().find(|c| c.column == column));
+    Some(mapped.map_or_else(|| column_to_property(column), |c| c.property))
 }
 
 /// 普通类里 `userMapper.findById(...)` 形式的方法调用直接跳转到 XML 语句 id。
 fn typed_call_targets(
     project: &openidea_plugin::Project,
     doc: &Document,
+    java: Option<&JavaType>,
     byte: usize,
 ) -> Option<Vec<Location>> {
     let (word_start, word_end) = ident_span(&doc.text, byte)?;
@@ -344,28 +364,15 @@ fn typed_call_targets(
         .rsplit(|ch: char| !(ch.is_alphanumeric() || ch == '_' || ch == '$'))
         .find(|part| !part.is_empty())?;
     let declared = declared_type_of(&doc.text, receiver)?;
-    let simple = declared.rsplit('.').next().unwrap_or(&declared);
-    // 只按接口名找那一个 Mapper，避免为一次跳转扫描项目里所有 Mapper。
-    let (mapper_path, mapper) = crate::project::find_java_by_name(project, simple)?;
-    if !mapper.is_mapper() {
-        return None;
-    }
-    let (xml_path, xml) = crate::project::find_xml(project, &mapper);
-    let (Some(xml_path), Some(xml)) = (xml_path, xml) else {
-        return None;
-    };
-    let _ = mapper_path;
-    let statement = xml.statement(method_name)?;
-    let id = statement.attr("id")?;
-    let xml_text = project.read_file(&xml_path).ok()?;
-    Some(vec![Location {
-        path: xml_path,
-        range: range(&xml_text, id.value_start, id.value_end),
-    }])
+    // 别的模块里可能有同名的 Mapper，要按这个类的 import 来找。
+    let (_, mapper) = find_java_from(project, &declared, java)?;
+    mapper
+        .is_mapper()
+        .then(|| xml_targets(project, &mapper.fqn, RefKind::Statement, method_name))
 }
 
 /// 取光标所在的 Java 标识符区间（`text::word_span` 会把 `.` 当作单词字符，不适用于成员调用）。
-fn ident_span(text: &str, byte: usize) -> Option<(usize, usize)> {
+pub(crate) fn ident_span(text: &str, byte: usize) -> Option<(usize, usize)> {
     if byte > text.len() || !text.is_char_boundary(byte) {
         return None;
     }
@@ -391,7 +398,7 @@ fn ident_span(text: &str, byte: usize) -> Option<(usize, usize)> {
     (start < end).then_some((start, end))
 }
 
-/// 在当前 Java 文本中查找变量声明对应的类型名（字段、参数、局部变量）。
+/// 在当前 Java 文本中查找变量声明对应的类型名（字段、参数、局部变量），写了包名时保留。
 fn declared_type_of(text: &str, var: &str) -> Option<String> {
     let masked = crate::text::mask_java(text);
     let mut search = 0;
@@ -427,38 +434,13 @@ fn declared_type_of(text: &str, var: &str) -> Option<String> {
                 index + ch.len_utf8()
             });
         let candidate = &prefix[type_start..end];
-        let candidate = candidate.rsplit('.').next().unwrap_or(candidate);
-        if candidate.is_empty() || !candidate.chars().next().is_some_and(char::is_uppercase) {
+        let simple = candidate.rsplit('.').next().unwrap_or(candidate);
+        if !simple.chars().next().is_some_and(char::is_uppercase) {
             continue;
         }
         return Some(candidate.to_owned());
     }
     None
-}
-
-/// XML 列名跳转到实体字段：列名先按驼峰还原成属性名，找不到再按原名匹配。
-fn resolve_xml_column(
-    project: &openidea_plugin::Project,
-    java: &JavaType,
-    column: &str,
-) -> Option<Location> {
-    let entity = crate::project::entity_for_mapper(project, java).or_else(|| {
-        java.base_mapper_entity
-            .as_deref()
-            .and_then(|name| crate::project::find_java_by_name(project, name).map(|(_, t)| t))
-    })?;
-    let property = column_to_property(column);
-    let field = entity
-        .fields
-        .iter()
-        .find(|f| f.name == property)
-        .or_else(|| entity.fields.iter().find(|f| f.name == column))?;
-    let (path, _) = crate::project::find_java_by_name(project, &entity.name)?;
-    let source = project.read_file(&path).ok()?;
-    Some(Location {
-        path,
-        range: range(&source, field.name_start, field.name_end),
-    })
 }
 
 pub(crate) fn find_xml_text(
@@ -473,42 +455,33 @@ pub(crate) fn find_xml_text(
 
 fn resolve_xml_property(
     project: &openidea_plugin::Project,
-    java_path: &str,
-    java_text: &str,
+    mapper: &JavaFile,
     method: &Method,
     text: &str,
     byte: usize,
-) -> Option<Vec<Location>> {
-    for r in param_refs(text) {
-        if byte < r.start || byte > r.end {
-            continue;
-        }
-        let (path, start, end) = resolve_property(project, method, &r.expr)?;
-        if path.is_empty() {
-            return Some(vec![Location {
-                path: java_path.to_owned(),
-                range: range(java_text, start, end),
-            }]);
-        }
-        let entity_text = project.read_file(&path).ok()?;
-        return Some(vec![Location {
-            path,
-            range: range(&entity_text, start, end),
-        }]);
+) -> Option<Location> {
+    let mut refs = param_refs(text).into_iter();
+    if let Some(r) = refs.find(|r| byte >= r.start && byte <= r.end) {
+        return resolve_property(project, mapper, method, &r.expr);
     }
-    let test = test_identifiers(text);
-    for (name, start, end) in test {
-        if byte >= start
-            && byte <= end
-            && let Some(param) = method.params.iter().find(|p| p.name == name)
-        {
-            return Some(vec![Location {
-                path: java_path.to_owned(),
-                range: range(java_text, param.name_start, param.name_end),
-            }]);
-        }
+    // `test="user.name != null"`：光标停在哪一段就解析到哪一段。
+    if let Some((_, "test" | "collection", from)) = attribute_at(text, byte) {
+        let (word, end) = ident_span(text, byte)?;
+        // `null`、`and` 和数字不是名字。
+        test_identifiers(&text[word..end]).first()?;
+        let start = crate::text::after_last(&text[from..byte], |c| {
+            !(c.is_alphanumeric() || matches!(c, '_' | '$' | '.'))
+        });
+        return resolve_property(project, mapper, method, &text[from + start..end]);
     }
-    None
+    let (name, ..) = test_identifiers(text)
+        .into_iter()
+        .find(|(_, start, end)| byte >= *start && byte <= *end)?;
+    let param = method
+        .params
+        .iter()
+        .find(|p| p.binding() == name || p.name == name)?;
+    Some(mapper.location(param.name_start, param.name_end))
 }
 
 /// 光标所在的属性：标签名、属性名、值的起点。
@@ -544,13 +517,24 @@ pub(crate) fn statement_names(
     method: &Method,
     body: &str,
 ) -> Vec<(String, String)> {
+    statement_names_from(project, None, method, body)
+}
+
+/// 同上，`mapper` 是声明 `method` 的接口：参数类型同名时按它的 import 区分。
+pub(crate) fn statement_names_from(
+    project: &openidea_plugin::Project,
+    mapper: Option<&JavaType>,
+    method: &Method,
+    body: &str,
+) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     let fields = |ty: &str| -> Vec<(String, String)> {
-        let ty = base_type(ty);
-        if is_scalar(ty) || matches!(ty, "Object" | "Map" | "List" | "Collection" | "Set") {
+        let base = base_type(ty);
+        if is_scalar(base) || matches!(base, "Object" | "Map" | "List" | "Collection" | "Set") {
             return Vec::new();
         }
-        crate::smartjpa::entity_mapping(project, ty)
+        find_java_from(project, type_name(ty), mapper)
+            .and_then(|(_, java)| crate::smartjpa::entity_mapping(project, &java.fqn))
             .map(|m| m.columns.into_iter().map(|c| (c.property, c.ty)).collect())
             .unwrap_or_default()
     };
@@ -559,10 +543,10 @@ pub(crate) fn statement_names(
             .map(|(_, inner)| inner.trim_end_matches('>').trim().to_owned())
             .or_else(|| ty.strip_suffix("[]").map(str::to_owned))
     };
-    let single = matches!(method.params.as_slice(), [p] if !p.has_annotation("Param"));
+    let only = method.only_param();
     for param in method.params.iter().filter(|p| !p.is_special()) {
         let own = fields(&param.ty);
-        if single && !own.is_empty() {
+        if only.is_some() && !own.is_empty() {
             out.extend(own);
             continue;
         }
@@ -572,13 +556,12 @@ pub(crate) fn statement_names(
                 .map(|(name, ty)| (format!("{}.{name}", param.binding()), ty)),
         );
     }
-    for (tag, _) in crate::xml::tags(body, "foreach") {
+    for (tag, _) in tags(body, "foreach") {
         let collection = crate::xml::attribute(tag, "collection").unwrap_or("");
-        let ty = method
-            .params
-            .iter()
-            .find(|p| p.binding() == collection || single)
-            .and_then(|p| element(&p.ty))
+        let named = out.iter().find(|(name, _)| name == collection);
+        let ty = named
+            .and_then(|(_, ty)| element(ty))
+            .or_else(|| only.and_then(|p| element(&p.ty)))
             .unwrap_or_default();
         if let Some(item) = crate::xml::attribute(tag, "item") {
             out.push((item.to_owned(), ty.clone()));
@@ -599,10 +582,11 @@ pub(crate) fn statement_names(
 
 fn xml_completion(doc: &Document, byte: usize) -> Vec<CompletionItem> {
     let text = &doc.text;
+    let lines = Lines::new(text);
     let item = |label: &str, kind: CompletionKind, detail: &str, from: usize| {
         let mut item = CompletionItem::new(label, kind);
         item.detail = (!detail.is_empty()).then(|| detail.to_owned());
-        item.replace = Some(range(text, from, byte));
+        item.replace = Some(lines.range(from, byte));
         // 排在编辑器自带的模板前面。
         item.sort_text = Some(format!("0{label}"));
         item
@@ -619,22 +603,23 @@ fn xml_completion(doc: &Document, byte: usize) -> Vec<CompletionItem> {
     };
     let java =
         || find_java_by_namespace(&project, namespace).and_then(|(_, text)| parse_java(&text));
-    let names = || -> Vec<(String, String)> {
-        let start = ["<select", "<insert", "<update", "<delete"]
-            .iter()
-            .filter_map(|tag| text[..byte].rfind(tag))
-            .max();
-        let Some(start) = start else {
-            return Vec::new();
-        };
-        let id = crate::xml::tags(&text[start..], &text[start + 1..start + 7])
-            .next()
-            .and_then(|(tag, _)| crate::xml::attribute(tag, "id"));
-        let method = java().and_then(|j| j.methods.into_iter().find(|m| Some(&*m.name) == id));
-        method
-            .map(|m| statement_names(&project, &m, &text[start..byte]))
-            .unwrap_or_default()
+    let names = || -> Option<Vec<(String, String)>> {
+        const STATEMENTS: &[&str] = &["select", "insert", "update", "delete"];
+        let start = crate::xml::last_open_tag(text, byte, STATEMENTS)?;
+        // 四个标签名一样长。
+        let (tag, _) = tags(&text[start..], &text[start + 1..start + 7]).next()?;
+        let id = crate::xml::attribute(tag, "id")?;
+        let methods = MapperMethods::of(&project, JavaFile::of_namespace(&project, namespace)?);
+        let (file, method) = methods.find(id)?;
+        let body = &text[start..byte];
+        Some(statement_names_from(
+            &project,
+            Some(&file.java),
+            method,
+            body,
+        ))
     };
+    let names = || names().unwrap_or_default();
     if let Some(open) = placeholder_at(text, byte) {
         return names()
             .into_iter()
@@ -696,8 +681,9 @@ fn xml_completion(doc: &Document, byte: usize) -> Vec<CompletionItem> {
             .map(|(name, ty)| item(&name, CompletionKind::Variable, &ty, from))
             .collect(),
         ("id" | "result" | "association" | "collection", "property" | "column") => {
-            let entity = crate::xml::enclosing_result_map_type(text, byte)
-                .and_then(|ty| crate::smartjpa::entity_mapping(&project, &ty));
+            let mapper = java();
+            let entity = object_at(&project, &object_scopes(text, byte), mapper.as_ref())
+                .and_then(|object| crate::smartjpa::entity_mapping(&project, &object.java.fqn));
             entity
                 .map(|m| m.columns)
                 .unwrap_or_default()
@@ -823,11 +809,8 @@ fn java_code_actions(doc: &Document, selection: Range) -> Vec<CodeAction> {
             && !method.has_annotation_sql()
             && let Some(project) = host::project_of(&doc.path)
         {
-            let (_, xml) = find_xml(&project, &java);
-            let missing = xml
-                .as_ref()
-                .is_none_or(|xml| xml.statement(&method.name).is_none());
-            if missing {
+            let ids = std::iter::once(method.name.as_str());
+            if !missing_statements(&project, &java.fqn, ids).is_empty() {
                 if crate::smartjpa::looks_generable(&method.name) {
                     out.push(smart(&method.name));
                 }
@@ -869,6 +852,7 @@ pub fn xml_gutter_actions(doc: &LanguageDocument) -> Vec<GutterAction> {
     let Some(mapper) = parse_mapper(&doc.text) else {
         return Vec::new();
     };
+    let lines = Lines::new(&doc.text);
     mapper
         .statements
         .iter()
@@ -876,7 +860,7 @@ pub fn xml_gutter_actions(doc: &LanguageDocument) -> Vec<GutterAction> {
         .filter_map(|statement| {
             let id = statement.attr_value("id")?;
             Some(GutterAction {
-                line: line_of(&doc.text, statement.start),
+                line: lines.range(statement.start, statement.start).start.line,
                 icon: Some("run".into()),
                 tooltip: tr!("运行 SQL：{id}", "Run SQL: {id}"),
                 command: "run-sql-statement".into(),
@@ -894,6 +878,7 @@ pub fn xml_diagnostics(doc: &Document) -> Vec<Diagnostic> {
     let Some(project) = host::project_of(&doc.path) else {
         return Vec::new();
     };
+    let lines = Lines::new(&doc.text);
     let mut out = Vec::new();
     let Some(ns) = xml.namespace.as_deref() else {
         out.push(
@@ -909,10 +894,10 @@ pub fn xml_diagnostics(doc: &Document) -> Vec<Diagnostic> {
         );
         return out;
     };
-    let Some((java_path, java_text)) = find_java_by_namespace(&project, ns) else {
+    let Some(mapper) = JavaFile::of_namespace(&project, ns) else {
         out.push(
             Diagnostic::new(
-                range(&doc.text, xml.namespace_start, xml.namespace_end),
+                lines.range(xml.namespace_start, xml.namespace_end),
                 Severity::Warning,
                 tr!(
                     "找不到 namespace 对应的 Mapper 接口：{ns}",
@@ -923,14 +908,29 @@ pub fn xml_diagnostics(doc: &Document) -> Vec<Diagnostic> {
         );
         return out;
     };
-    let Some(java) = parse_java(&java_text) else {
-        return out;
-    };
+    let methods = MapperMethods::of(&project, mapper);
+    for stmt in orphan_statements(&project, &methods, &xml, ns) {
+        if let Some(attr) = stmt.attr("id") {
+            out.push(
+                Diagnostic::new(
+                    lines.range(attr.value_start, attr.value_end),
+                    Severity::Warning,
+                    tr!(
+                        "接口 {} 中没有方法 {}",
+                        "{} has no method {}",
+                        methods.files[0].java.name,
+                        attr.value
+                    ),
+                )
+                .code("mybatisx.statement-method"),
+            );
+        }
+    }
     for stmt in &xml.statements {
         let Some(id) = stmt.attr_value("id") else {
             out.push(
                 Diagnostic::new(
-                    range(&doc.text, stmt.start, stmt.name_end),
+                    lines.range(stmt.start, stmt.name_end),
                     Severity::Error,
                     tr!("<{}> 缺少 id", "<{}> has no id", stmt.tag),
                 )
@@ -938,21 +938,7 @@ pub fn xml_diagnostics(doc: &Document) -> Vec<Diagnostic> {
             );
             continue;
         };
-        let Some(method) = java.methods.iter().find(|m| m.name == id) else {
-            if let Some(attr) = stmt.attr("id") {
-                out.push(
-                    Diagnostic::new(
-                        range(&doc.text, attr.value_start, attr.value_end),
-                        Severity::Warning,
-                        tr!(
-                            "接口 {} 中没有方法 {id}",
-                            "{} has no method {id}",
-                            java.name
-                        ),
-                    )
-                    .code("mybatisx.statement-method"),
-                );
-            }
+        let Some((file, method)) = methods.find(id) else {
             continue;
         };
         let body = &doc.text[stmt.start..stmt.end];
@@ -972,23 +958,24 @@ pub fn xml_diagnostics(doc: &Document) -> Vec<Diagnostic> {
             .map(|p| p.binding().to_owned())
             .chain(crate::xml::local_vars(body))
             .collect();
+        // 唯一的参数没写 @Param 时：对象直接引用属性，简单类型用什么名字都行。
+        let any_name =
+            method.only_param().is_some() || method.params.iter().any(|p| p.has_unknown_binding());
         for r in param_refs(body) {
-            let head = r.expr.split('.').next().unwrap_or("");
+            // `ids[0]` 是 ids 的一个元素。
+            let head = r.expr.split(['.', '[']).next().unwrap_or("").trim();
             // `${@cn.hutool.StrUtil@f(x)}` 是静态方法调用，不是参数。
-            if head.is_empty() || r.expr.starts_with('@') || builtin(head) || known.contains(head) {
-                continue;
-            }
-            // 唯一的参数没写 @Param 时：对象直接引用属性，简单类型用什么名字都行。
-            if let [param] = method.params.as_slice()
-                && !param.has_annotation("Param")
+            if any_name
+                || head.is_empty()
+                || r.expr.starts_with('@')
+                || builtin(head)
+                || known.contains(head)
             {
                 continue;
             }
-            let start = stmt.start + r.expr_start;
-            let end = stmt.start + r.expr_end;
             out.push(
                 Diagnostic::new(
-                    range(&doc.text, start, end),
+                    lines.range(stmt.start + r.expr_start, stmt.start + r.expr_end),
                     Severity::Warning,
                     tr!(
                         "无法解析参数 {head}；可用参数：{}",
@@ -999,26 +986,10 @@ pub fn xml_diagnostics(doc: &Document) -> Vec<Diagnostic> {
                 .code("mybatisx.param"),
             );
         }
-        xml_statement_inspections(doc, &project, stmt, body, method, &mut out);
-    }
-    let _ = java_path;
-    out
-}
-
-/// Mapper XML 静态检查：`${}` 注入点、裸 UPDATE/DELETE、数值类型与空串比较。
-fn xml_statement_inspections(
-    doc: &Document,
-    project: &openidea_plugin::Project,
-    stmt: &crate::xml::XmlNode,
-    body: &str,
-    method: &Method,
-    out: &mut Vec<Diagnostic>,
-) {
-    for r in param_refs(body) {
-        if r.kind == '$' {
+        for r in param_refs(body).iter().filter(|r| is_raw_text(r)) {
             out.push(
                 Diagnostic::new(
-                    range(&doc.text, stmt.start + r.start, stmt.start + r.end),
+                    lines.range(stmt.start + r.start, stmt.start + r.end),
                     Severity::Info,
                     tr!(
                         "${{{}}} 是文本直拼，存在 SQL 注入风险；建议改用 #{{}} 参数占位符",
@@ -1029,14 +1000,10 @@ fn xml_statement_inspections(
                 .code("mybatisx.raw-interpolation"),
             );
         }
-    }
-    if matches!(stmt.tag.as_str(), "update" | "delete") {
-        let lower = body.to_ascii_lowercase();
-        let has_where = lower.contains("where");
-        if !has_where {
+        if writes_whole_table(&doc.text, &xml, stmt) {
             out.push(
                 Diagnostic::new(
-                    range(&doc.text, stmt.name_start, stmt.name_end),
+                    lines.range(stmt.name_start, stmt.name_end),
                     Severity::Warning,
                     tr!(
                         "<{}> 没有 WHERE 条件，会作用到整张表",
@@ -1047,81 +1014,184 @@ fn xml_statement_inspections(
                 .code("mybatisx.missing-where"),
             );
         }
+        let comparisons = empty_string_comparisons(stmt);
+        if comparisons.is_empty() {
+            continue;
+        }
+        // 要读参数类型的源文件，有这种比较时才读。
+        let names = statement_names_from(&project, Some(&file.java), method, body);
+        for (name, start, end) in comparisons {
+            if !names.iter().any(|(n, ty)| *n == name && is_numeric(ty)) {
+                continue;
+            }
+            let compared = &doc.text[start..end];
+            out.push(
+                Diagnostic::new(
+                    lines.range(start, end),
+                    Severity::Warning,
+                    tr!(
+                        "{name} 是数值类型，`{compared}` 会把 0 当成空值；建议只和 null 比较",
+                        "{name} is a number and `{compared}` treats 0 as empty. Compare with null only"
+                    ),
+                )
+                .code("mybatisx.numeric-empty-string"),
+            );
+        }
     }
-    check_numeric_empty_tests(doc, project, stmt, method, out);
+    out
 }
 
-fn check_numeric_empty_tests(
-    doc: &Document,
+/// 接口里没有对应方法、也没有别的地方用到的语句。
+pub(crate) fn orphan_statements<'a>(
     project: &openidea_plugin::Project,
-    stmt: &crate::xml::XmlNode,
-    method: &Method,
-    out: &mut Vec<Diagnostic>,
-) {
+    methods: &MapperMethods,
+    xml: &'a MapperXml,
+    namespace: &str,
+) -> Vec<&'a XmlNode> {
+    fn calls(xml: &MapperXml, namespace: &str, id: &str) -> bool {
+        xml.references().iter().any(|r| {
+            r.kind == RefKind::Statement
+                && r.id == id
+                && r.namespace.is_none_or(|ns| ns == namespace)
+        })
+    }
+    let mut out: Vec<_> = xml
+        .statements
+        .iter()
+        .filter(|stmt| {
+            let Some(id) = stmt.attr_value("id") else {
+                return false;
+            };
+            // PageHelper 用 `查询id_COUNT` 代替自动生成的 count 语句。
+            let counts = id
+                .strip_suffix("_COUNT")
+                .is_some_and(|query| !methods.lacks(query) || xml.statement(query).is_some());
+            methods.lacks(id) && !counts && !calls(xml, namespace, id)
+        })
+        .collect();
+    if out.is_empty() {
+        return out;
+    }
+    // 其他文件也可能用到：同 namespace 的 XML、别的 Mapper，或 `sqlSession.selectList("a.M.x")`。
+    let others = find_xmls(project, namespace);
+    let Ok(uses) = cached_search(project, &format!("{namespace}."), &["*.xml", "*.java"]) else {
+        return Vec::new();
+    };
+    out.retain(|stmt| {
+        let id = stmt.attr_value("id").unwrap_or("");
+        let full = format!("{namespace}.{id}");
+        let used = uses.iter().any(|hit| {
+            hit.line.match_indices(&full).any(|(at, _)| {
+                let next = hit.line[at + full.len()..].chars().next();
+                !next.is_some_and(|c| c.is_alphanumeric() || c == '_')
+            })
+        });
+        !used && !others.files.iter().any(|f| calls(&f.xml, namespace, id))
+    });
+    out
+}
+
+/// `${}` 把文本拼进 SQL。MyBatis-Plus 条件构造器生成的片段里用的是 `#{}`，不算。
+pub(crate) fn is_raw_text(r: &crate::xml::ParamRef) -> bool {
+    r.kind == '$'
+        && !matches!(
+            r.expr.rsplit('.').next(),
+            Some(
+                "customSqlSegment"
+                    | "sqlSegment"
+                    | "sqlSet"
+                    | "sqlSelect"
+                    | "sqlFirst"
+                    | "sqlComment"
+            )
+        )
+}
+
+/// 没有 WHERE 的 UPDATE / DELETE。看不出来时（引用了别处的片段、拼了一段文本）不算。
+pub(crate) fn writes_whole_table(text: &str, xml: &MapperXml, stmt: &XmlNode) -> bool {
+    if !matches!(stmt.tag.as_str(), "update" | "delete") {
+        return false;
+    }
+    let body = crate::xml::body_without_comments(text, stmt);
+    // `<update>` 里也常写 TRUNCATE、DDL 和存储过程。
+    let first = sql_ranges(&body)
+        .first()
+        .and_then(|&(start, end)| body[start..end].split_whitespace().next())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(first.as_str(), "update" | "delete") && !may_filter(text, xml, &body, 0)
+}
+
+fn may_filter(text: &str, xml: &MapperXml, body: &str, depth: usize) -> bool {
+    if body.to_ascii_lowercase().contains("where") || depth > 8 {
+        return true;
+    }
+    let pasted = param_refs(body).iter().any(|r| {
+        // 表名、字段名和值的位置上不会是条件。
+        let before = body[..r.start].trim_end().to_ascii_lowercase();
+        let word = before.rsplit(char::is_whitespace).next().unwrap_or("");
+        r.kind == '$'
+            && !before.ends_with(['=', ',', '.', '(', '\'', '"', '`'])
+            && !matches!(word, "update" | "from" | "set")
+    });
+    pasted
+        || tags(body, "include").any(|(tag, _)| {
+            let id = crate::xml::attribute(tag, "refid").unwrap_or("");
+            let mut fragments = xml.fragments.iter();
+            fragments
+                .find(|f| f.attr_value("id") == Some(id))
+                .is_none_or(|f| {
+                    let body = crate::xml::body_without_comments(text, f);
+                    may_filter(text, xml, &body, depth + 1)
+                })
+        })
+}
+
+/// `test` 里和空字符串的比较：名字、比较表达式的位置。
+fn empty_string_comparisons(stmt: &XmlNode) -> Vec<(String, usize, usize)> {
+    let mut out = Vec::new();
     for node in &stmt.children {
-        if node.tag == "if"
-            && let Some(attr) = node.attr("test")
-        {
+        if let ("if" | "when", Some(attr)) = (node.tag.as_str(), node.attr("test")) {
             let test = attr.value.as_str();
-            for pattern in ["!= ''", "!= \"\"", "!= ''", "!=''", "!=\"\""] {
-                if let Some(pos) = test.find(pattern) {
-                    let name = test[..pos]
-                        .trim_end()
-                        .rsplit(|ch: char| !(ch.is_alphanumeric() || ch == '_' || ch == '.'))
-                        .find(|part| !part.is_empty())
-                        .unwrap_or("");
-                    if !name.is_empty() && is_numeric_test_target(project, method, name) {
-                        out.push(
-                            Diagnostic::new(
-                                range(&doc.text, attr.value_start, attr.value_end),
-                                Severity::Warning,
-                                tr!("{name} 是数值类型，`{pattern}` 会把 0 当成空值；建议改用 != null", "{name} is a number and `{pattern}` treats 0 as empty. Compare with != null instead"
-                                ),
-                            )
-                            .code("mybatisx.numeric-empty-string"),
-                        );
-                    }
-                    break;
+            for (at, _) in test.match_indices("!=") {
+                let right = test[at + 2..].trim_start();
+                if !right.starts_with("''") && !right.starts_with("\"\"") {
+                    continue;
+                }
+                let left = test[..at].trim_end();
+                let start = crate::text::after_last(left, |c| {
+                    !(c.is_alphanumeric() || matches!(c, '_' | '.'))
+                });
+                let end = test.len() - right.len() + 2;
+                if start < left.len() {
+                    let name = left[start..].to_owned();
+                    out.push((name, attr.value_start + start, attr.value_start + end));
                 }
             }
         }
-        check_numeric_empty_tests(doc, project, node, method, out);
+        out.extend(empty_string_comparisons(node));
     }
+    out
 }
 
-fn is_numeric_test_target(project: &openidea_plugin::Project, method: &Method, name: &str) -> bool {
-    let numeric = |ty: &str| {
-        matches!(
-            crate::project::base_type(ty),
-            "Integer"
-                | "int"
-                | "Long"
-                | "long"
-                | "Short"
-                | "short"
-                | "Byte"
-                | "byte"
-                | "Double"
-                | "double"
-                | "Float"
-                | "float"
-                | "BigDecimal"
-                | "BigInteger"
-        )
-    };
-    let (head, property) = match name.split_once('.') {
-        Some((head, rest)) => (head, Some(rest.split('.').next().unwrap_or(""))),
-        None => (name, None),
-    };
-    let Some(param) = method.params.iter().find(|param| param.name == head) else {
-        return false;
-    };
-    match property {
-        None => numeric(&param.ty),
-        Some(property) => crate::project::resolve_param_type(project, param)
-            .and_then(|ty| ty.fields.into_iter().find(|field| field.name == property))
-            .is_some_and(|field| numeric(&field.ty)),
-    }
+fn is_numeric(ty: &str) -> bool {
+    matches!(
+        ty.trim().rsplit('.').next().unwrap_or(ty),
+        "Integer"
+            | "int"
+            | "Long"
+            | "long"
+            | "Short"
+            | "short"
+            | "Byte"
+            | "byte"
+            | "Double"
+            | "double"
+            | "Float"
+            | "float"
+            | "BigDecimal"
+            | "BigInteger"
+    )
 }
 
 /// Java 诊断：Mapper 抽象方法是否已有 XML 或注解语句。
@@ -1129,12 +1199,13 @@ pub fn java_diagnostics(doc: &Document) -> Vec<Diagnostic> {
     let Some(java) = parse_java(&doc.text) else {
         return Vec::new();
     };
+    let lines = Lines::new(&doc.text);
     let mut wrapper_out = Vec::new();
     for (start, label) in crate::wrapper::null_condition_calls(&doc.text) {
         let method_len = label.split('(').next().map_or(0, str::len);
         wrapper_out.push(
             Diagnostic::new(
-                range(&doc.text, start, start + method_len),
+                lines.range(start, start + method_len),
                 Severity::Warning,
                 tr!(
                     "条件恒假/恒真：{label} 使用 null 比较，应改用 isNull/isNotNull",
@@ -1150,19 +1221,19 @@ pub fn java_diagnostics(doc: &Document) -> Vec<Diagnostic> {
     let Some(project) = host::project_of(&doc.path) else {
         return wrapper_out;
     };
-    let (_, xml) = find_xml(&project, &java);
     let mut out = wrapper_out;
-    for method in &java.methods {
-        if !method.is_abstract() || method.has_annotation_sql() {
-            continue;
-        }
-        let exists = xml
-            .as_ref()
-            .is_some_and(|x| x.statement(&method.name).is_some());
-        if !exists {
+    let expected: Vec<&Method> = java
+        .methods
+        .iter()
+        .filter(|m| m.is_abstract() && !m.has_annotation_sql())
+        .collect();
+    let ids = expected.iter().map(|m| m.name.as_str());
+    let missing = missing_statements(&project, &java.fqn, ids);
+    for method in expected {
+        if missing.contains(&method.name.as_str()) {
             out.push(
                 Diagnostic::new(
-                    range(&doc.text, method.name_start, method.name_end),
+                    lines.range(method.name_start, method.name_end),
                     Severity::Warning,
                     tr!(
                         "方法 {} 没有对应的 XML 语句或 SQL 注解",
@@ -1182,6 +1253,7 @@ pub fn xml_symbols(doc: &Document) -> Vec<openidea_plugin::language_features::Do
     let Some(xml) = parse_mapper(&doc.text) else {
         return Vec::new();
     };
+    let lines = Lines::new(&doc.text);
     xml.statements
         .iter()
         .filter_map(|s| {
@@ -1190,8 +1262,8 @@ pub fn xml_symbols(doc: &Document) -> Vec<openidea_plugin::language_features::Do
                 name: id.value.clone(),
                 detail: s.tag.clone(),
                 kind: "method".into(),
-                range: range(&doc.text, s.start, s.end),
-                selection_range: range(&doc.text, id.value_start, id.value_end),
+                range: lines.range(s.start, s.end),
+                selection_range: lines.range(id.value_start, id.value_end),
                 parent: None,
             })
         })
@@ -1203,14 +1275,15 @@ pub fn java_symbols(doc: &Document) -> Vec<openidea_plugin::language_features::D
     let Some(java) = parse_java(&doc.text) else {
         return Vec::new();
     };
+    let lines = Lines::new(&doc.text);
     java.methods
         .iter()
         .map(|m| DocumentSymbol {
             name: m.name.clone(),
             detail: m.return_type.clone(),
             kind: "method".into(),
-            range: range(&doc.text, m.start, m.end),
-            selection_range: range(&doc.text, m.name_start, m.name_end),
+            range: lines.range(m.start, m.end),
+            selection_range: lines.range(m.name_start, m.name_end),
             parent: None,
         })
         .collect()

@@ -2,8 +2,8 @@
 use openidea_plugin::language_features::{Document, Injection, Injections};
 
 use crate::java::parse_java;
-use crate::text::range;
-use crate::xml::parse_mapper;
+use crate::text::Lines;
+use crate::xml::{parse_mapper, sql_ranges};
 
 #[derive(Default)]
 pub struct MybatisInjections;
@@ -22,85 +22,49 @@ fn xml_injections(text: &str) -> Vec<Injection> {
     let Some(xml) = parse_mapper(text) else {
         return Vec::new();
     };
+    let lines = Lines::new(text);
     let mut out = Vec::new();
     for stmt in &xml.statements {
-        let Some(open_end) = text[stmt.start..stmt.end]
-            .find('>')
-            .map(|i| stmt.start + i + 1)
-        else {
-            continue;
-        };
-        let Some(close) = text[stmt.start..stmt.end]
-            .rfind("</")
-            .map(|i| stmt.start + i)
-        else {
-            continue;
-        };
-        if open_end >= close {
-            continue;
-        }
         // 动态标签之间的纯文本才是 SQL，标签本身留给 XML。
-        for (start, end) in sql_blocks(&text[open_end..close]) {
-            if end > start {
-                out.push(Injection {
-                    range: range(text, open_end + start, open_end + end),
-                    language: "sql".into(),
-                });
-            }
-        }
+        push_sql(text, stmt.start, stmt.end, &lines, &mut out);
     }
     out
 }
 
 /// 注入按“标签之间的文本”切分：动态标签内的 SQL 同样需要高亮。
-fn sql_blocks(body: &str) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    let mut start = 0;
-    let mut i = 0;
-    while i < body.len() {
-        // 按字节下标扫描时必须先判断当前字节是不是 ASCII '<'，否则中文等
-        // 多字节字符的中间位置会被当成切片起点，触发 UTF-8 边界 panic。
-        if body.as_bytes()[i] == b'<' {
-            if start < i {
-                out.push((start, i));
-            }
-            if let Some(end) = body[i..].find('>') {
-                i += end + 1;
-                start = i;
-                continue;
-            }
+fn push_sql(text: &str, from: usize, to: usize, lines: &Lines, out: &mut Vec<Injection>) {
+    for (start, end) in sql_ranges(&text[from..to]) {
+        // 逗号、括号之类的零碎不用高亮。
+        if text[from + start..from + end].trim().len() > 4 {
+            out.push(Injection {
+                range: lines.range(from + start, from + end),
+                language: "sql".into(),
+            });
         }
-        i += 1;
     }
-    if start < body.len() {
-        out.push((start, body.len()));
-    }
-    out.retain(|(start, end)| body[*start..*end].trim().len() > 4);
-    out
 }
 
 fn java_injections(text: &str) -> Vec<Injection> {
     let Some(java) = parse_java(text) else {
         return Vec::new();
     };
+    let lines = Lines::new(text);
     let mut out = Vec::new();
     for method in &java.methods {
         let Some((_, ann)) = method.sql_annotation() else {
             continue;
         };
-        // 只注入第一个字符串字面量，`<script>` 等拼接交给后续扩展。
-        let body = &text[ann.start..ann.end];
-        let Some(open) = body.find('"') else { continue };
-        let Some(close) = body[open + 1..].find('"') else {
-            continue;
-        };
-        let start = ann.start + open + 1;
-        let end = start + close;
-        if end > start {
-            out.push(Injection {
-                range: range(text, start, end),
-                language: "sql".into(),
-            });
+        let dynamic = ann.args.contains("<script>");
+        for (start, end) in ann.value_literals() {
+            if dynamic {
+                push_sql(text, start, end, &lines, &mut out);
+            } else if !text[start..end].trim().is_empty() {
+                // 普通 SQL 里的 `<` 是小于号，不能当成标签。
+                out.push(Injection {
+                    range: lines.range(start, end),
+                    language: "sql".into(),
+                });
+            }
         }
     }
     out

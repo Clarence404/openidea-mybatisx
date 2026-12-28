@@ -3,19 +3,50 @@ use openidea_plugin::text::{offset, position};
 use openidea_plugin::{Position, Range};
 
 /// 字节区间转编辑器 Range。
+///
+/// 每次都从文件头数行号；一次调用里要换算很多位置时用 [`Lines`]。
 pub fn range(text: &str, start: usize, end: usize) -> Range {
-    // 算错的偏移可能落在中文字符中间；退到字符边界，宁可偏一点也不能让插件崩溃。
-    let boundary = |mut at: usize| {
-        at = at.min(text.len());
-        while !text.is_char_boundary(at) {
-            at -= 1;
-        }
-        at
-    };
     Range::new(
-        position(text, boundary(start)),
-        position(text, boundary(end)),
+        position(text, boundary(text, start)),
+        position(text, boundary(text, end)),
     )
+}
+
+/// 算错的偏移可能落在中文字符中间；退到字符边界，宁可偏一点也不能让插件崩溃。
+fn boundary(text: &str, mut at: usize) -> usize {
+    at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+/// 每行的起点。大文件里有几千个位置要换算，逐个从头数会超过编辑器 50 毫秒的限制。
+pub struct Lines<'a> {
+    text: &'a str,
+    starts: Vec<usize>,
+}
+
+impl<'a> Lines<'a> {
+    pub fn new(text: &'a str) -> Self {
+        let next = text.match_indices('\n').map(|(at, _)| at + 1);
+        Self {
+            text,
+            starts: std::iter::once(0).chain(next).collect(),
+        }
+    }
+
+    /// 与 [`range`] 结果相同。
+    pub fn range(&self, start: usize, end: usize) -> Range {
+        Range::new(self.position(start), self.position(end))
+    }
+
+    fn position(&self, at: usize) -> Position {
+        let at = boundary(self.text, at);
+        let line = self.starts.partition_point(|&start| start <= at) - 1;
+        let character = self.text[self.starts[line]..at].encode_utf16().count();
+        Position::new(line as u32, character as u32)
+    }
 }
 
 /// 光标位置转字节偏移。
@@ -238,7 +269,11 @@ pub fn mask_java(text: &str) -> String {
                 }
             }
             State::TextBlock => {
-                if ch == '"' && text[index..].starts_with("\"\"\"") {
+                if ch == '\\' && chars.peek().is_some_and(|(_, c)| *c == '"') {
+                    // `\"""` 是内容，不是结尾。
+                    out.push_str("  ");
+                    chars.next();
+                } else if ch == '"' && text[index..].starts_with("\"\"\"") {
                     out.push_str("   ");
                     chars.next();
                     chars.next();
@@ -331,6 +366,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_line_table_gives_the_same_ranges() {
+        let text = "a\r\n中文😀b\n\n  x = '，';\n";
+        let lines = Lines::new(text);
+        for start in 0..=text.len() + 2 {
+            for end in start..=text.len() + 2 {
+                assert_eq!(lines.range(start, end), range(text, start, end));
+            }
+        }
+        assert_eq!(Lines::new("").range(0, 0), range("", 0, 0));
+    }
+
+    #[test]
     fn masks_comments_and_strings_without_moving_offsets() {
         let src = "class A { // x\n String s = \"hi\"; }";
         let masked = mask_java(src);
@@ -359,6 +406,9 @@ mod tests {
     fn mask_handles_text_block() {
         let src = "String a = \"\"\"\n  内容\n  \"\"\";";
         assert_eq!(mask_java(src).len(), src.len());
+        let src = "String a = \"\"\"\n  x \\\"\"\" y\n  \"\"\"; int b;";
+        assert!(mask_java(src).ends_with("; int b;"));
+        assert!(!mask_java(src).contains('y'));
     }
 
     #[test]
