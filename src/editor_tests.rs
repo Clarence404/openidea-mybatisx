@@ -565,7 +565,7 @@ fn an_id_goes_back_to_where_it_is_used() {
         ),
         (
             "/p/r/dept.xml",
-            "<mapper namespace=\"a.DeptMapper\">\n<sql id=\"cols\">x</sql>\n<select id=\"d\">SELECT <include refid=\"cols\"/>,\n<include refid=\"a.UserMapper.cols\"/></select></mapper>",
+            "<mapper namespace=\"a.DeptMapper\">\n<sql id=\"cols\">x</sql>\n<select id=\"dept\">SELECT <include refid=\"cols\"/>,\n<include refid=\"a.UserMapper.cols\"/></select></mapper>",
         ),
     ]);
     let at = |mark: &str, word: &str| {
@@ -579,7 +579,7 @@ fn an_id_goes_back_to_where_it_is_used() {
         [
             here(5),
             here(6),
-            ("/p/r/dept.xml".to_owned(), 3),
+            ("/p/r/dept.xml".to_owned(), 2),
             ("/p/r/more.xml".to_owned(), 1),
         ]
     );
@@ -620,6 +620,73 @@ fn sql_files_get_no_keywords_from_the_plugin() {
     };
     let end = Position::new(0, 15);
     assert!(FeatureProvider.completion(&sql, end, None).is_empty());
+}
+
+/// 在 `|` 处提示的类，按编辑器显示的顺序：`filter_text` 就是已经写的，都算一样像，只看 `sort_text`。
+fn shown_classes(xml: &str) -> Vec<String> {
+    let at = xml.find('|').unwrap();
+    let text = xml.replacen('|', "", 1);
+    let position = crate::text::range(&text, at, at).start;
+    let doc = doc("/p/shop/src/main/resources/UserMapper.xml", &text);
+    let mut items = FeatureProvider.completion(&doc, position, None);
+    let typed = text[..at].rsplit('"').next();
+    assert!(items.iter().all(|i| i.filter_text.as_deref() == typed));
+    items.sort_by(|a, b| a.sort_text.cmp(&b.sort_text));
+    items.into_iter().map(|i| i.insert_text).collect()
+}
+
+#[test]
+fn the_class_that_is_meant_comes_first() {
+    let mut paths: Vec<String> = [
+        "common/src/main/java/common/User",
+        "common/src/main/java/common/UserMapper",
+        "common/src/main/java/common/AuthUserContext",
+        "shop/src/main/java/shop/User",
+        "shop/src/main/java/shop/UserAddress",
+        "shop/src/main/java/shop/UserMapper",
+        "shop/src/main/java/shop/OrderMapper",
+        "copy/src/main/java/shop/User",
+    ]
+    .iter()
+    .map(|name| format!("/p/{name}.java"))
+    .collect();
+    // 名字里都有 `us`，按字母排在 `User` 前面，比一次提示的 200 个还多。
+    paths.extend((0..250).map(|i| format!("/p/shop/src/main/java/shop/Status{i}.java")));
+    let files: Vec<_> = paths.iter().map(|path| (path.as_str(), "")).collect();
+    let _host = host(&files);
+    let result_type = |typed: &str| {
+        let select = format!("<select id=\"a\" resultType=\"{typed}|\"/>");
+        shown_classes(&format!(
+            "<mapper namespace=\"shop.UserMapper\">{select}</mapper>"
+        ))
+    };
+    assert_eq!(
+        result_type("User"),
+        [
+            "shop.User",
+            "common.User",
+            "shop.UserMapper",
+            "common.UserMapper",
+            "shop.UserAddress",
+            "common.AuthUserContext",
+        ]
+    );
+    // 什么都没写、只写了一点、小写、写了包名，都先给这个 Mapper 自己的实体。
+    for typed in ["", "us", "user", "shop.Us"] {
+        assert_eq!(result_type(typed)[0], "shop.User", "{typed}");
+    }
+    assert_eq!(result_type("us").len(), 200);
+    // 写明了包名就听他的，不管哪个更近。
+    assert_eq!(result_type("common.User")[0], "common.User");
+
+    // namespace 是接口：先给像 Mapper 的，和文件同名的最前。
+    let namespace =
+        |typed: &str| shown_classes(&format!("<mapper namespace=\"{typed}|\"></mapper>"));
+    let mappers = ["shop.UserMapper", "common.UserMapper", "shop.OrderMapper"];
+    assert_eq!(namespace("")[..3], mappers);
+    let user = [mappers[0], mappers[1], "shop.User"];
+    assert_eq!(namespace("User")[..3], user);
+    assert_eq!(namespace("Auth"), ["common.AuthUserContext"]);
 }
 
 #[test]
@@ -846,13 +913,253 @@ fn indexed_references_cover_the_id_only() {
         found,
         [
             ("a.UserMapper#map:m", "m"),
-            ("a.UserMapper#method:s", "s"),
             ("a.UserMapper#sql:cols", "cols"),
             ("b.N#map:base", "base"),
+            ("mb-java#a.UserMapper:s", "s"),
+            ("use:/p/r/UserMapper.xml#map:m", "m"),
+            ("use:/p/r/UserMapper.xml#sql:cols", "cols"),
+            ("use:a.UserMapper#map:m", "m"),
+            ("use:a.UserMapper#sql:cols", "cols"),
         ]
     );
     let defined = |key: &str| edges.definitions.iter().any(|d| d.key == key);
     assert!(defined("a.UserMapper#map:m") && defined("a.UserMapper#sql:cols"));
+}
+
+fn indexed(path: &str, text: &str) -> openidea_plugin::indexing::Edges {
+    crate::index::MybatisIndexer.index(&openidea_plugin::indexing::Document {
+        path: path.into(),
+        text: text.into(),
+        symbols: vec![],
+    })
+}
+
+/// 光标是否在区间里；空区间只是一个位置，宿主跳得过去，但不当成能改的名字。
+fn covers(range: Range, at: Position) -> bool {
+    let key = |p: Position| (p.line, p.character);
+    key(range.start) <= key(at) && key(at) < key(range.end)
+}
+
+/// 在 XML 里改 namespace 改不到 Java 文件，只改一边会让 Mapper 找不到自己的 SQL。
+#[test]
+fn the_namespace_is_not_offered_for_renaming() {
+    let _host = host(&[]);
+    let xml = mapper_xml("<select id=\"one\">SELECT 1</select>");
+    let edges = indexed(XML, &xml);
+    for word in ["a.UserMapper", "UserMapper", "Mapper\""] {
+        let at = caret(&xml, "namespace=", word);
+        let mut names = edges.definitions.iter().chain(&edges.references);
+        assert!(names.all(|name| !covers(name.range, at)), "{word}");
+    }
+    // 接口上的图标仍然跳到这里。
+    let start = xml.find("a.UserMapper").unwrap();
+    let mut targets = edges.definitions.iter();
+    let target = targets.find(|d| d.key == "mb-xml#a.UserMapper").unwrap();
+    assert_eq!(target.range, crate::text::range(&xml, start, start));
+}
+
+/// 宿主的索引（`navigation.rs`）：只看各文件登记的关联，不调用插件，也就没有搜索。
+struct HostIndex(Vec<(String, String, openidea_plugin::indexing::Edges)>);
+
+impl HostIndex {
+    fn of(files: &[(&str, &str)]) -> Self {
+        let edges = |&(path, text): &(&str, &str)| (path.into(), text.into(), indexed(path, text));
+        Self(files.iter().map(edges).collect())
+    }
+
+    /// 键相同的定义；同一模块里有的话，不给别的模块的。
+    fn targets(&self, from: &str, key: &str) -> Vec<(&str, Range)> {
+        let module = |path: &str| path.split("/src/").next().map(str::to_owned);
+        let mut found = Vec::new();
+        for (path, _, edges) in &self.0 {
+            let same = edges.definitions.iter().filter(|d| d.key == key);
+            found.extend(same.map(|d| (path.as_str(), d.range)));
+        }
+        if found.iter().any(|(path, _)| module(path) == module(from)) {
+            found.retain(|(path, _)| module(path) == module(from));
+        }
+        found
+    }
+
+    /// 在光标处跳转到的文件和那里的单词，选择列表显示的就是这个单词。
+    fn jump(&self, from: &str, mark: &str, word: &str) -> Vec<(&str, &str)> {
+        let (_, text, edges) = self.0.iter().find(|(path, ..)| path == from).unwrap();
+        let at = caret(text, mark, word);
+        let references = edges.references.iter().filter(|r| covers(r.range, at));
+        let mut out: Vec<_> = references
+            .flat_map(|r| self.targets(from, &r.key))
+            .map(|(path, range)| {
+                let (_, text, _) = self.0.iter().find(|(p, ..)| p == path).unwrap();
+                let at = crate::text::byte_at(text, range.start).unwrap();
+                let (start, end) = crate::text::word_span(text, at).unwrap();
+                (path, &text[start..end])
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// 在光标处改名时改掉的地方：光标处全部的键指向的定义，和指向其中任何一个的引用。空区间不改。
+    fn renames(&self, from: &str, mark: &str, word: &str) -> Vec<(&str, u32, &str)> {
+        let (_, text, edges) = self.0.iter().find(|(path, ..)| path == from).unwrap();
+        let at = caret(text, mark, word);
+        let names = edges.definitions.iter().chain(&edges.references);
+        let targets: Vec<_> = names
+            .filter(|name| covers(name.range, at))
+            .flat_map(|name| self.targets(from, &name.key))
+            .collect();
+        let mut out = std::collections::BTreeSet::new();
+        for (path, text, edges) in &self.0 {
+            let defined = edges.definitions.iter().map(|d| d.range);
+            let defined = defined.filter(|&range| targets.contains(&(path, range)));
+            let named = edges.references.iter().filter(|r| {
+                let mut found = self.targets(path, &r.key).into_iter();
+                found.any(|target| targets.contains(&target))
+            });
+            for range in defined.chain(named.map(|r| r.range)) {
+                let at = |position| crate::text::byte_at(text, position).unwrap();
+                if range.start != range.end {
+                    let word = &text[at(range.start)..at(range.end)];
+                    out.insert((path.as_str(), range.start.line, word));
+                }
+            }
+        }
+        out.into_iter().collect()
+    }
+}
+
+const COMMON_XML: &str = "/p/common/src/CommonMapper.xml";
+const SHOP_XML: &str = "/p/shop/src/OrderMapper.xml";
+const MORE_XML: &str = "/p/shop/src/CommonMapper.xml";
+const COPY_XML: &str = "/p/copy/src/CommonMapper.xml";
+
+/// `CommonMapper` 的片段给自己、给别的模块的 Mapper、给它自己的另一个文件用；`copy` 模块里还有一份拷贝。
+const FRAGMENTS: [(&str, &str); 4] = [
+    (
+        COMMON_XML,
+        "<mapper namespace=\"a.CommonMapper\">\n<sql id=\"cols\">id</sql>\n<sql id=\"page\">limit 1</sql>\n<sql id=\"idle\">x</sql>\n<resultMap id=\"base\" type=\"X\"/>\n<resultMap id=\"full\" extends=\"base\" type=\"X\"><association property=\"o\" resultMap=\"base\"/></resultMap>\n<select id=\"list\" resultMap=\"base\">SELECT <include refid=\"cols\"/>, <include refid=\"cols\"/> <include refid=\"page\"/></select>\n<select id=\"a\" resultMap=\"full\">SELECT <include refid=\"cols\"/> <include refid=\"page\"/></select></mapper>",
+    ),
+    (
+        SHOP_XML,
+        "<mapper namespace=\"a.OrderMapper\">\n<sql id=\"cols\">x</sql>\n<select id=\"orders\" resultMap=\"a.CommonMapper.base\">SELECT <include refid=\"cols\"/> <include refid=\"a.CommonMapper.cols\"/></select></mapper>",
+    ),
+    (
+        MORE_XML,
+        "<mapper namespace=\"a.CommonMapper\">\n<select id=\"more\">SELECT <include refid=\"cols\"/></select></mapper>",
+    ),
+    (
+        COPY_XML,
+        "<mapper namespace=\"a.CommonMapper\">\n<sql id=\"cols\">id</sql>\n<select id=\"copied\">SELECT <include refid=\"cols\"/></select></mapper>",
+    ),
+];
+
+/// 大项目里搜索会超过宿主的 50 毫秒，第一次点没有反应，所以由索引记着谁用了它。
+#[test]
+fn the_index_leads_from_an_id_to_the_statements_using_it() {
+    let _host = host(&FRAGMENTS);
+    let index = HostIndex::of(&FRAGMENTS);
+    // 显示用到它的语句，一条语句用两次只算一处。
+    assert_eq!(
+        index.jump(COMMON_XML, "<resultMap id=\"base", "base"),
+        [
+            (COMMON_XML, "full"),
+            (COMMON_XML, "list"),
+            (SHOP_XML, "orders")
+        ]
+    );
+    assert_eq!(
+        index.jump(COMMON_XML, "<resultMap id=\"full", "full"),
+        [(COMMON_XML, "a")]
+    );
+    assert!(index.jump(COMMON_XML, "<sql id=\"idle", "idle").is_empty());
+    // 语句 `a` 的 id 只有一个字符，放不下它用到的第二个，就指着引用本身。拷贝用的是它自己那份。
+    assert_eq!(
+        index.jump(COMMON_XML, "<sql id=\"cols", "cols"),
+        [
+            (COMMON_XML, "cols"),
+            (COMMON_XML, "list"),
+            (MORE_XML, "more"),
+            (SHOP_XML, "orders"),
+        ]
+    );
+    // 同名的片段各是各的。
+    assert_eq!(
+        index.jump(SHOP_XML, "<sql id=\"cols", "cols"),
+        [(SHOP_XML, "orders")]
+    );
+    // 引用那边照旧跳到定义。
+    assert_eq!(
+        index.jump(COMMON_XML, "refid=\"page", "page"),
+        [(COMMON_XML, "page")]
+    );
+}
+
+/// 片段在别的文件里用到时，宿主按索引改名会连带改到拷贝里的 `<sql id>`，但改不到拷贝里的引用；插件要把它补全。
+#[test]
+fn a_renamed_fragment_changes_in_every_copy() {
+    let _host = host(&FRAGMENTS);
+    let (path, text) = FRAGMENTS[0];
+    let edits = renamed(path, text, caret(text, "<sql id=\"cols", "cols"), "columns");
+    for (path, text) in FRAGMENTS {
+        // `OrderMapper` 自己也有一个 `cols`，那是另一个片段。
+        let expected = if path == SHOP_XML {
+            text.replace("CommonMapper.cols", "CommonMapper.columns")
+        } else {
+            text.replace("\"cols\"", "\"columns\"")
+        };
+        let (_, edits) = edits.iter().find(|(p, _)| p == path).unwrap();
+        assert_eq!(apply(text, edits), expected);
+    }
+    // 在引用上、在 resultMap 上改名也一样。
+    let at = caret(text, "refid=\"cols", "cols");
+    assert_eq!(renamed(path, text, at, "columns").len(), 4);
+    let at = caret(text, "<resultMap id=\"base", "base");
+    let paths: Vec<_> = renamed(path, text, at, "row")
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect();
+    assert_eq!(paths, [COMMON_XML, SHOP_XML]);
+}
+
+/// 往回跳的位置在语句的 id 里，但语句和它用到的片段、resultMap 仍然各改各的名：
+/// 宿主把指向同一个位置的当成同一个名字，会一起改掉。
+#[test]
+fn a_statement_and_what_it_uses_are_renamed_apart() {
+    let java = "package a;\npublic interface CommonMapper {\n  X list();\n  X a();\n}";
+    let java_path = "/p/common/src/CommonMapper.java";
+    let mut files = vec![(java_path, java)];
+    files.extend(FRAGMENTS.iter().filter(|(path, _)| *path != COPY_XML));
+    let _host = host(&files);
+    let index = HostIndex::of(&files);
+    let renames = |mark: &str, word: &str| index.renames(COMMON_XML, mark, word);
+    // `list` 用到了 `base`、`cols` 和 `page`。
+    let list = [(java_path, 2, "list"), (COMMON_XML, 6, "list")];
+    assert_eq!(renames("<select id=\"list", "list"), list);
+    let from_java = index.renames(java_path, "X list", "list");
+    assert_eq!(from_java, list);
+    let a = [(java_path, 3, "a"), (COMMON_XML, 7, "a")];
+    assert_eq!(renames("<select id=\"a", "\"a"), a);
+    // 在标签上改和在引用上改一样。
+    let page = [2, 6, 7].map(|line| (COMMON_XML, line, "page"));
+    assert_eq!(renames("<sql id=\"page", "page"), page);
+    assert_eq!(renames("refid=\"page", "page"), page);
+    let cols = [
+        (COMMON_XML, 1, "cols"),
+        (COMMON_XML, 6, "cols"),
+        (COMMON_XML, 7, "cols"),
+        (MORE_XML, 1, "cols"),
+        (SHOP_XML, 2, "cols"),
+    ];
+    assert_eq!(renames("<sql id=\"cols", "cols"), cols);
+    assert_eq!(renames("refid=\"cols", "cols"), cols);
+    let base = [
+        (COMMON_XML, 4, "base"),
+        (COMMON_XML, 5, "base"),
+        (COMMON_XML, 6, "base"),
+        (SHOP_XML, 2, "base"),
+    ];
+    assert_eq!(renames("<resultMap id=\"base", "base"), base);
+    assert_eq!(renames("extends=\"base", "base"), base);
 }
 
 // ---------------------------------------------------------------- 搜索与速度
@@ -923,17 +1230,19 @@ fn a_mapper_with_its_xml_next_to_it_needs_no_project_search() {
 #[test]
 fn a_big_mapper_stays_within_the_index_limit() {
     let _host = host(&[]);
-    let mut body = String::new();
-    for i in 0..500 {
-        let columns = "#{a}, ".repeat(40);
-        body.push_str(&format!("<insert id=\"s{i}\">insert into t values ({columns}1) <include refid=\"c\"/></insert>\n"));
+    for statements in [500, 1200] {
+        let mut body = String::from("<sql id=\"c\">x</sql>\n");
+        for i in 0..statements {
+            let columns = "#{a}, ".repeat(40);
+            body.push_str(&format!("<insert id=\"s{i}\">insert into t values ({columns}1) <include refid=\"c\"/></insert>\n"));
+        }
+        let edges = indexed(XML, &mapper_xml(&body));
+        assert!(edges.definitions.len() + edges.references.len() <= 4096);
+        assert_eq!(edges.markers.len(), statements + 1);
+        // 放不下时整个不记，由插件现找，不给一份不全的。
+        let back = edges.references.iter().any(|r| r.key.starts_with("use:"));
+        assert_eq!(back, statements == 500);
     }
-    let edges = crate::index::MybatisIndexer.index(&openidea_plugin::indexing::Document {
-        path: XML.into(),
-        text: mapper_xml(&body),
-        symbols: vec![],
-    });
-    assert!(edges.definitions.len() + edges.references.len() < 4096);
 }
 
 /// 大文件上各项功能的耗时：`cargo test --release timings -- --ignored --nocapture`。

@@ -256,20 +256,9 @@ impl JavaType {
         }
         // Spring Data 的 `JpaRepository` 等也常叫 Dao、放在 dao 包里。
         self.annotations.iter().any(|a| a.name == "Mapper")
-            || (self.looks_like_mapper()
+            || (self.kind == "interface"
+                && named_like_mapper(&self.fqn)
                 && !self.supertypes.iter().any(|s| s.ends_with("Repository")))
-    }
-
-    /// 用 `@MapperScan` 注册的接口自己没有任何标记，只能看名字和包名。
-    fn looks_like_mapper(&self) -> bool {
-        self.kind == "interface"
-            && (["Mapper", "Dao", "DAO"]
-                .iter()
-                .any(|s| self.name.ends_with(s))
-                || self
-                    .package
-                    .split('.')
-                    .any(|p| matches!(p, "mapper" | "mappers" | "dao")))
     }
 
     pub fn table_name(&self) -> Option<String> {
@@ -279,6 +268,14 @@ impl JavaType {
             .and_then(|a| a.value())
             .map(str::to_owned)
     }
+}
+
+/// 用 `@MapperScan` 注册的接口自己没有任何标记，只能看名字和包名。
+pub fn named_like_mapper(fqn: &str) -> bool {
+    ["Mapper", "Dao", "DAO"].iter().any(|s| fqn.ends_with(s))
+        || fqn
+            .split('.')
+            .any(|p| matches!(p, "mapper" | "mappers" | "dao"))
 }
 
 pub fn parse_java(text: &str) -> Option<JavaType> {

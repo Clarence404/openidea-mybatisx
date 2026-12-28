@@ -62,21 +62,48 @@ impl MapperXml {
         }
     }
 
+    /// 文件里有没有带这个 id 的标签。
+    pub fn defines(&self, kind: RefKind, id: &str) -> bool {
+        let mut nodes = self.targets(kind).iter();
+        nodes.any(|node| node.attr_value("id") == Some(id))
+    }
+
+    fn top_level(&self) -> impl Iterator<Item = &XmlNode> {
+        let nodes = [&self.statements, &self.fragments, &self.result_maps];
+        nodes.into_iter().flatten()
+    }
+
     /// 按 id 引用语句、resultMap 和 `<sql>` 的全部属性。
     pub fn references(&self) -> Vec<Reference<'_>> {
-        fn walk<'a>(nodes: &'a [XmlNode], out: &mut Vec<Reference<'a>>) {
-            for node in nodes {
-                for attr in &node.attrs {
-                    if let Some(kind) = reference_kind(&node.tag, &attr.name) {
-                        Reference::read(kind, attr, out);
-                    }
-                }
-                walk(&node.children, out);
-            }
-        }
         let mut out = Vec::new();
-        for nodes in [&self.statements, &self.fragments, &self.result_maps] {
-            walk(nodes, &mut out);
+        for node in self.top_level() {
+            Reference::collect(node, &mut out);
+        }
+        out
+    }
+
+    /// 每条语句（片段、resultMap）用到的标签和「在这里用到」的位置，从被用到的标签往回跳时用。
+    /// 同一条语句几次用到同一个只算一处。
+    ///
+    /// 位置在语句自己的 id 里：选择列表显示那里的单词，列出来的就是各条语句，而不是一排相同的片段名。
+    /// 用到的几个标签各占一个字符，因为宿主改名时把指向同一位置的当成同一个名字，会一起改掉。
+    pub fn uses(&self) -> Vec<(Reference<'_>, usize)> {
+        let mut out = Vec::new();
+        for node in self.top_level() {
+            let mut references = Vec::new();
+            Reference::collect(node, &mut references);
+            let mut places = node.attr("id").into_iter().flat_map(|id| {
+                let chars = id.value.char_indices();
+                chars.map(move |(at, _)| id.value_start + at)
+            });
+            let first = out.len();
+            for reference in references {
+                let same = |(r, _): &(Reference, usize)| r.names_same(&reference);
+                if !out[first..].iter().any(same) {
+                    let at = places.next().unwrap_or(reference.id_start);
+                    out.push((reference, at));
+                }
+            }
         }
         out
     }
@@ -87,6 +114,10 @@ pub enum RefKind {
     Statement,
     ResultMap,
     Fragment,
+}
+
+impl RefKind {
+    pub const ALL: [Self; 3] = [Self::Statement, Self::ResultMap, Self::Fragment];
 }
 
 fn reference_kind(tag: &str, attr: &str) -> Option<RefKind> {
@@ -112,6 +143,21 @@ pub struct Reference<'a> {
 }
 
 impl<'a> Reference<'a> {
+    fn collect(node: &'a XmlNode, out: &mut Vec<Self>) {
+        for attr in &node.attrs {
+            if let Some(kind) = reference_kind(&node.tag, &attr.name) {
+                Self::read(kind, attr, out);
+            }
+        }
+        for child in &node.children {
+            Self::collect(child, out);
+        }
+    }
+
+    fn names_same(&self, other: &Self) -> bool {
+        (self.kind, self.namespace, self.id) == (other.kind, other.namespace, other.id)
+    }
+
     fn read(kind: RefKind, attr: &'a XmlAttribute, out: &mut Vec<Self>) {
         let mut at = attr.value_start;
         // 多个结果集时是 `resultMap="a,b"`。

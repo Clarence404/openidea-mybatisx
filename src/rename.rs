@@ -1,4 +1,5 @@
 //! 重命名联动：Java Mapper 方法、XML 语句 id 和引用它的 `select="…"` 一起改名，接口改名时改 namespace。
+//! `<sql>`、`<resultMap>` 的 id 和引用它们的地方也一起改。
 use std::collections::{BTreeMap, BTreeSet};
 
 use openidea_plugin::providers::{Document, PrepareRename, RenameProvider};
@@ -14,8 +15,9 @@ pub struct MybatisRename;
 
 /// 光标所在的、和 XML 有关的名字。
 enum Target {
-    /// Mapper 方法名、语句 id，或引用语句的 `select="…"`。
-    Statement {
+    /// Mapper 方法名、XML 里的 id，或引用它的 `select="…"`、`refid="…"`、`resultMap="…"`。
+    Id {
+        kind: RefKind,
         namespace: String,
         id: String,
         start: usize,
@@ -35,7 +37,7 @@ impl RenameProvider for MybatisRename {
             return None;
         }
         let byte = byte_at(&doc.text, at)?;
-        let Target::Statement { id, start, end, .. } = target_at(doc, byte)? else {
+        let Target::Id { id, start, end, .. } = target_at(doc, byte)? else {
             return None;
         };
         Some(PrepareRename {
@@ -69,10 +71,15 @@ impl RenameProvider for MybatisRename {
         };
         let mut edits = Edits::new();
         match target {
-            Target::Statement { namespace, id, .. } => {
-                rename_statement(&project, &namespace, &id, new_name, &mut edits)?;
+            Target::Id {
+                kind,
+                namespace,
+                id,
+                ..
+            } => {
+                rename_id(&project, kind, &namespace, &id, new_name, &mut edits)?;
                 // Java 侧改名由语言服务器负责；从 XML 改名时没有它，这里只能改接口里的声明。
-                if doc.language == "xml" {
+                if kind == RefKind::Statement && doc.language == "xml" {
                     rename_declaration(&project, &namespace, &id, new_name, &mut edits);
                 }
             }
@@ -82,9 +89,10 @@ impl RenameProvider for MybatisRename {
     }
 }
 
-/// 语句 id（可以按 `databaseId` 写几份、分在几个文件里）和引用它的 `select="…"`。
-fn rename_statement(
+/// XML 里的 id（语句可以按 `databaseId` 写几份、分在几个文件里）和引用它的地方。
+fn rename_id(
     project: &Project,
+    kind: RefKind,
     namespace: &str,
     id: &str,
     new_name: &str,
@@ -102,13 +110,13 @@ fn rename_statement(
             continue;
         };
         let own = xml.namespace.as_deref().unwrap_or("");
-        let ids = xml.statements.iter().filter_map(|node| node.attr("id"));
+        let ids = xml.targets(kind).iter().filter_map(|node| node.attr("id"));
         let ids = ids
             .filter(|attr| own == namespace && attr.value == id)
             .map(|attr| (attr.value_start, attr.value_end));
         let references = xml.references().into_iter();
         let references = references
-            .filter(|r| r.kind == RefKind::Statement && r.id == id)
+            .filter(|r| r.kind == kind && r.id == id)
             .filter(|r| r.namespace.unwrap_or(own) == namespace)
             .map(|r| (r.id_start, r.end));
         let lines = Lines::new(&text);
@@ -273,16 +281,22 @@ fn target_at(doc: &Document, byte: usize) -> Option<Target> {
         "xml" => {
             let xml = parse_mapper(&doc.text)?;
             let namespace = xml.namespace.as_deref()?;
-            let ids = xml.statements.iter().filter_map(|stmt| stmt.attr("id"));
-            let ids = ids.map(|id| (namespace, id.value.as_str(), id.value_start, id.value_end));
-            let references = xml.references().into_iter();
-            let references = references
-                .filter(|r| r.kind == RefKind::Statement)
-                .map(|r| (r.namespace.unwrap_or(namespace), r.id, r.id_start, r.end));
-            let (namespace, id, start, end) = ids
+            let ids = RefKind::ALL.into_iter().flat_map(|kind| {
+                let ids = xml.targets(kind).iter().filter_map(|node| node.attr("id"));
+                ids.map(move |id| {
+                    let name = id.value.as_str();
+                    (kind, namespace, name, id.value_start, id.value_end)
+                })
+            });
+            let references = xml.references().into_iter().map(|r| {
+                let namespace = r.namespace.unwrap_or(namespace);
+                (r.kind, namespace, r.id, r.id_start, r.end)
+            });
+            let (kind, namespace, id, start, end) = ids
                 .chain(references)
-                .find(|&(_, _, start, end)| byte >= start && byte < end)?;
-            Some(Target::Statement {
+                .find(|&(.., start, end)| byte >= start && byte < end)?;
+            Some(Target::Id {
+                kind,
                 namespace: namespace.to_owned(),
                 id: id.to_owned(),
                 start,
@@ -302,7 +316,8 @@ fn java_target(doc: &Document, byte: usize) -> Option<Target> {
         let mut methods = java.methods.iter();
         if let Some(method) = methods.find(|m| byte >= m.name_start && byte < m.name_end) {
             // 改 default 重载的名字，不影响抽象方法对应的语句。
-            return method.is_abstract().then(|| Target::Statement {
+            return method.is_abstract().then(|| Target::Id {
+                kind: RefKind::Statement,
                 namespace: java.fqn.clone(),
                 id: method.name.clone(),
                 start: method.name_start,

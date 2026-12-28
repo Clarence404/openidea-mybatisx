@@ -5,7 +5,10 @@ use openidea_plugin::indexing::{Anchor, Document, DocumentIndexer, Edges};
 
 use crate::java::parse_java;
 use crate::text::Lines;
-use crate::xml::{RefKind, parse_mapper};
+use crate::xml::{MapperXml, RefKind, parse_mapper};
+
+/// 宿主每个文件最多收这么多定义和引用，超过时整个文件都不要。
+const MAX_EDGES: usize = 4096;
 
 #[derive(Default)]
 pub struct MybatisIndexer;
@@ -44,21 +47,16 @@ fn java_edges(doc: &Document) -> Edges {
     // default 方法有自己的实现，没有对应的 XML 语句。
     for method in java.methods.iter().filter(|m| m.is_abstract()) {
         let name = lines.range(method.name_start, method.name_end);
-        // 宿主优先使用索引跳转：Java 定义与 XML 语句使用不同的键，避免跳回自身。
-        for key in [
-            method_key(&java.fqn, &method.name),
-            marker_key("mb-java", &java.fqn, &method.name),
-        ] {
-            edges.definitions.push(Anchor { key, range: name });
-        }
+        edges.definitions.push(Anchor {
+            key: method_key(&java.fqn, &method.name),
+            range: name,
+        });
+        let key = target_key(RefKind::Statement, &java.fqn, &method.name);
         edges.references.push(Anchor {
-            key: target_key(RefKind::Statement, &java.fqn, &method.name),
+            key: key.clone(),
             range: name,
         });
-        edges.markers.push(Anchor {
-            key: marker_key("mb-xml", &java.fqn, &method.name),
-            range: name,
-        });
+        edges.markers.push(Anchor { key, range: name });
     }
     edges.aliases.push(openidea_plugin::indexing::Alias {
         prefix: format!("{}#", java.name),
@@ -76,9 +74,10 @@ fn xml_edges(doc: &Document) -> Edges {
     };
     let lines = Lines::new(&doc.text);
     let mut edges = Edges::default();
+    // 只给一个位置：图标跳得到，但不能在这里改名——接口的文件名和 Java 代码改不到，只改 XML 会断开。
     edges.definitions.push(Anchor {
         key: type_key("mb-xml", ns),
-        range: lines.range(xml.namespace_start, xml.namespace_end),
+        range: lines.range(xml.namespace_start, xml.namespace_start),
     });
     if let Some(tag) = doc.text[..xml.namespace_start].rfind("<mapper") {
         edges.markers.push(Anchor {
@@ -86,7 +85,7 @@ fn xml_edges(doc: &Document) -> Edges {
             range: lines.range(tag, tag + "<mapper".len()),
         });
     }
-    for kind in [RefKind::Statement, RefKind::ResultMap, RefKind::Fragment] {
+    for kind in RefKind::ALL {
         for id in xml.targets(kind).iter().filter_map(|node| node.attr("id")) {
             edges.definitions.push(Anchor {
                 key: target_key(kind, ns, &id.value),
@@ -105,20 +104,56 @@ fn xml_edges(doc: &Document) -> Edges {
     }
     for stmt in &xml.statements {
         let Some(id) = stmt.attr("id") else { continue };
-        let range = lines.range(id.value_start, id.value_end);
-        edges.definitions.push(Anchor {
-            key: marker_key("mb-xml", ns, &id.value),
-            range,
-        });
+        let key = method_key(ns, &id.value);
         edges.references.push(Anchor {
-            key: method_key(ns, &id.value),
-            range,
+            key: key.clone(),
+            range: lines.range(id.value_start, id.value_end),
         });
         edges.markers.push(Anchor {
-            key: marker_key("mb-java", ns, &id.value),
+            key,
             // 图标放在标签那一行：id 可能写在下一行。
             range: lines.range(stmt.start, stmt.start + 1),
         });
+    }
+    let uses = use_edges(doc, xml, ns, &lines);
+    let count = |edges: &Edges| edges.definitions.len() + edges.references.len();
+    if count(&edges) + count(&uses) <= MAX_EDGES {
+        edges.definitions.extend(uses.definitions);
+        edges.references.extend(uses.references);
+    }
+    edges
+}
+
+/// 从 `<sql id>`、`<resultMap id>` 跳回用到它的地方。
+///
+/// 现找要搜索整个项目，大项目里第一次会超过宿主的 50 毫秒，点了没有反应，所以也由索引记着。
+/// 语句的 id 跳到 Java 方法，不在此列。
+fn use_edges(doc: &Document, xml: &MapperXml, ns: &str, lines: &Lines) -> Edges {
+    let mut edges = Edges::default();
+    for (reference, at) in xml.uses() {
+        let (kind, id) = (reference.kind, reference.id);
+        if kind == RefKind::Statement {
+            continue;
+        }
+        // 文件里自己有的单独记：别的模块里可能有同一个 Mapper 的拷贝，两份各用各的。
+        let mut owner = reference.namespace.unwrap_or(ns);
+        if owner == ns && xml.defines(kind, id) {
+            owner = &doc.path;
+        }
+        edges.definitions.push(Anchor {
+            key: use_key(kind, owner, id),
+            range: lines.range(at, at),
+        });
+    }
+    for kind in [RefKind::ResultMap, RefKind::Fragment] {
+        for id in xml.targets(kind).iter().filter_map(|node| node.attr("id")) {
+            for owner in [doc.path.as_str(), ns] {
+                edges.references.push(Anchor {
+                    key: use_key(kind, owner, &id.value),
+                    range: lines.range(id.value_start, id.value_end),
+                });
+            }
+        }
     }
     edges
 }
@@ -172,22 +207,23 @@ fn type_key(direction: &str, fqn: &str) -> String {
     format!("{direction}#{fqn}")
 }
 
-/// Java 与 XML 分别占用独立的定义键，使双方的引用只指向对端。
+/// Java 与 XML 分别占用独立的定义键，使双方的引用只指向对端，不会跳回自身。
+///
+/// 图标和跳转共用一个键：宿主一个项目只收 20 万条关联，大项目里每个方法、每条语句登记两次就放不下了。
 fn method_key(namespace: &str, name: &str) -> String {
-    format!("{namespace}#method:{name}")
+    format!("mb-java#{namespace}:{name}")
 }
 
 fn target_key(kind: RefKind, namespace: &str, id: &str) -> String {
-    let kind = match kind {
-        RefKind::Statement => "stmt",
-        RefKind::ResultMap => "map",
-        RefKind::Fragment => "sql",
-    };
-    format!("{namespace}#{kind}:{id}")
+    match kind {
+        RefKind::Statement => format!("mb-xml#{namespace}:{id}"),
+        RefKind::ResultMap => format!("{namespace}#map:{id}"),
+        RefKind::Fragment => format!("{namespace}#sql:{id}"),
+    }
 }
 
-fn marker_key(direction: &str, namespace: &str, name: &str) -> String {
-    format!("{direction}#{namespace}:{name}")
+fn use_key(kind: RefKind, owner: &str, id: &str) -> String {
+    format!("use:{}", target_key(kind, owner, id))
 }
 
 #[cfg(test)]
@@ -207,10 +243,7 @@ mod tests {
         assert_eq!(edges.references.len(), 1);
         assert_eq!(edges.references[0].key, key);
         assert_eq!(edges.markers[0].key, type_key("mb-xml", "AreaMapper"));
-        assert_eq!(
-            edges.markers[1].key,
-            marker_key("mb-xml", "AreaMapper", "selectProvince")
-        );
+        assert_eq!(edges.markers[1].key, key);
         // 同一键若在 Java 侧也有定义，宿主导航会优先返回 Java 自身而非 XML。
         assert!(edges.definitions.iter().all(|a| a.key != key));
     }
@@ -229,15 +262,10 @@ mod tests {
         assert_eq!(edges.definitions[0].key, type_key("mb-xml", "AreaMapper"));
         assert_eq!(edges.definitions[1].key, key);
         assert_eq!(edges.markers[0].key, type_key("mb-java", "AreaMapper"));
-        assert_eq!(
-            edges.references[0].key,
-            method_key("AreaMapper", "selectProvince")
-        );
-        assert_eq!(
-            edges.markers[1].key,
-            marker_key("mb-java", "AreaMapper", "selectProvince")
-        );
-        assert!(edges.references[0].key != edges.definitions[1].key);
+        let method = method_key("AreaMapper", "selectProvince");
+        assert_eq!(edges.references[0].key, method);
+        assert_eq!(edges.markers[1].key, method);
+        assert!(edges.definitions.iter().all(|a| a.key != method));
     }
 
     fn keys(path: &str, text: &str) -> Vec<(String, u32)> {

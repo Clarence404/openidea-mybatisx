@@ -15,7 +15,7 @@ use crate::project::{
     find_property, find_xml, find_xmls, is_scalar, methods_to_write, missing_statements, object_at,
     resolve_property, same_named_xmls, type_name,
 };
-use crate::text::{Lines, byte_at, range, word_span};
+use crate::text::{Lines, after_last, byte_at, range, word_span};
 use crate::xml::{
     MapperXml, RefKind, Reference, XmlNode, column_to_property, object_scopes, param_refs,
     parse_mapper, sql_ranges, tags, test_identifiers,
@@ -307,6 +307,7 @@ fn xml_targets(
 }
 
 /// 引用这个 id 的地方：同一个 namespace 里直接写 id，别的 Mapper 里带着 namespace。
+/// `<sql>` 和 `<resultMap>` 平时由索引直接回答（见 `index.rs`），索引还没建好才问这里，两边要一致。
 fn usages(
     project: &openidea_plugin::Project,
     doc: &Document,
@@ -317,12 +318,14 @@ fn usages(
 ) -> Vec<Location> {
     let in_file = |path: &str, text: &str, xml: &MapperXml| -> Vec<Location> {
         let own = xml.namespace.as_deref().unwrap_or("");
-        xml.references()
-            .iter()
-            .filter(|r| r.kind == kind && r.id == id && r.namespace.unwrap_or(own) == namespace)
-            .map(|r| Location {
+        xml.uses()
+            .into_iter()
+            .filter(|(r, _)| {
+                r.kind == kind && r.id == id && r.namespace.unwrap_or(own) == namespace
+            })
+            .map(|(_, at)| Location {
                 path: path.to_owned(),
-                range: range(text, r.id_start, r.end),
+                range: range(text, at, at),
             })
             .collect()
     };
@@ -345,6 +348,8 @@ fn usages(
     for path in paths {
         if let Ok(text) = project.read_file(&path)
             && let Some(xml) = parse_mapper(&text)
+            // 同一个 Mapper 的另一份自己也有，用的就是它自己那个。
+            && !(xml.namespace.as_deref() == Some(namespace) && xml.defines(kind, id))
         {
             out.extend(in_file(&path, &text, &xml));
         }
@@ -695,19 +700,17 @@ fn xml_completion(doc: &Document, byte: usize) -> Vec<CompletionItem> {
     };
     match (tag, attribute) {
         (_, "resultType" | "parameterType" | "type" | "ofType" | "javaType" | "namespace") => {
-            let typed = text[from..byte]
-                .rsplit('.')
-                .next()
-                .unwrap_or("")
-                .to_lowercase();
-            crate::project::project_class_names(&project)
+            let name = from + after_last(&text[from..byte], |c| c == '.');
+            let (package, typed) = (&text[from..name], &text[name..byte]);
+            let mapper = attribute == "namespace";
+            crate::project::classes_like(&project, &doc.path, package, typed, mapper)
                 .into_iter()
-                .filter(|(name, _)| name.to_lowercase().contains(&typed))
-                .take(200)
-                .map(|(name, fqn)| {
-                    let mut item = item(&name, CompletionKind::Class, &fqn, from);
-                    item.insert_text = fqn;
+                .enumerate()
+                .map(|(i, class)| {
+                    let mut item = item(&class.name, CompletionKind::Class, &class.fqn, from);
+                    item.insert_text = class.fqn;
                     item.filter_text = Some(text[from..byte].to_owned());
+                    item.sort_text = Some(format!("0{i:04}"));
                     item
                 })
                 .collect()

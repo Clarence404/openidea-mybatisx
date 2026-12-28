@@ -1,11 +1,11 @@
 //! 项目级 MyBatis 关联：Mapper 接口与 XML 的互相查找、实体属性解析。
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Mutex, OnceLock};
+use std::rc::Rc;
 
 use openidea_plugin::{ConnectedDataSource, Error, Location, Project, TextMatch, TextQuery};
 
-use crate::java::{JavaType, Method, parse_java};
+use crate::java::{JavaType, Method, named_like_mapper, parse_java};
 use crate::xml::{MapperXml, ObjectScope, XmlNode, parse_mapper};
 
 #[derive(Clone, Debug)]
@@ -873,24 +873,31 @@ pub fn scan_mappers(project: &Project, all: &MapperXmls, limit: u32) -> Vec<Mapp
     out
 }
 
-/// 项目里的 Java 类名（按文件名的简单类名去重），用于 `resultType` 等补全。
+/// 项目里的一个类；名字和包名直接取自路径，不逐个读文件。
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ClassFile {
+    pub name: String,
+    pub fqn: String,
+    path: String,
+}
+
+/// 项目里的全部 Java 类。
 ///
 /// 结果按项目 generation 缓存：补全在编辑路径上，不能每次都遍历全部 Java 文件。
-pub fn project_class_names(project: &Project) -> Vec<(String, String)> {
-    /// 项目根路径 + generation + 类名列表；路径必须参与键，不同项目的 generation 会重复。
-    type ClassNameCache = Mutex<Option<(String, u64, Vec<(String, String)>)>>;
-    static CACHE: OnceLock<ClassNameCache> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(None));
+fn class_files(project: &Project) -> Rc<Vec<ClassFile>> {
+    /// 项目根路径 + generation + 类；路径必须参与键，不同项目的 generation 会重复。
+    type Cache = Option<(String, u64, Rc<Vec<ClassFile>>)>;
+    thread_local!(static CACHE: RefCell<Cache> = const { RefCell::new(None) });
     let generation = project.generation().unwrap_or(0);
     let root = project.root().unwrap_or_default();
-    if let Ok(guard) = cache.lock()
-        && let Some((cached_root, cached_generation, names)) = guard.as_ref()
-        && cached_root == &root
-        && *cached_generation == generation
-    {
-        return names.clone();
+    let cached = CACHE.with_borrow(|cache| {
+        let (cached_root, cached_generation, classes) = cache.as_ref()?;
+        (*cached_root == root && *cached_generation == generation).then(|| classes.clone())
+    });
+    if let Some(cached) = cached {
+        return cached;
     }
-    let mut names = BTreeSet::new();
+    let mut classes = BTreeSet::new();
     for path in project.find_files("**/*.java", 20_000).unwrap_or_default() {
         let path = path.replace('\\', "/");
         let Some(file) = path.strip_suffix(".java") else {
@@ -900,17 +907,61 @@ pub fn project_class_names(project: &Project) -> Vec<(String, String)> {
             continue;
         }
         let name = file.rsplit('/').next().unwrap_or(file).to_owned();
-        // 包名直接取自目录，不逐个读文件。
         let fqn = file
             .split_once("src/main/java/")
             .map_or_else(|| name.clone(), |(_, rest)| rest.replace('/', "."));
-        names.insert((name, fqn));
+        classes.insert(ClassFile { name, fqn, path });
     }
-    let names: Vec<_> = names.into_iter().collect();
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some((root, generation, names.clone()));
-    }
-    names
+    let classes = Rc::new(classes.into_iter().collect::<Vec<_>>());
+    CACHE.set(Some((root, generation, classes.clone())));
+    classes
+}
+
+/// 名字里有 `typed` 的类，最可能的在前，最多 200 个。
+///
+/// `package` 是已经写了的包名，`mapper` 表示要的是 Mapper 接口。名字先全名、再开头、再中间；
+/// 一样像时先给和 XML 同名的（`UserMapper.xml` 的 `User`），重名的类先给离 XML 最近的。
+pub fn classes_like(
+    project: &Project,
+    xml_path: &str,
+    package: &str,
+    typed: &str,
+    mapper: bool,
+) -> Vec<ClassFile> {
+    let classes = class_files(project);
+    let typed = typed.to_lowercase();
+    let xml_name = xml_path.rsplit('/').next().unwrap_or(xml_path);
+    let mut found: Vec<_> = classes
+        .iter()
+        .filter_map(|class| {
+            let at = class.name.to_lowercase().find(&typed)?;
+            let rank = (
+                !class.fqn.starts_with(package),
+                mapper && !named_like_mapper(&class.fqn),
+                at > 0,
+                class.name.len() > typed.len(),
+                !xml_name.starts_with(&class.name),
+            );
+            Some((rank, class))
+        })
+        .collect();
+    let near = |class: &ClassFile| {
+        let dirs = class.path.split('/').zip(xml_path.split('/'));
+        dirs.take_while(|(a, b)| a == b).count()
+    };
+    found.sort_by(|(rank_a, a), (rank_b, b)| {
+        (rank_a, &a.name)
+            .cmp(&(rank_b, &b.name))
+            .then_with(|| near(b).cmp(&near(a)))
+    });
+    // 几个模块里可以有全名也一样的类。
+    let mut seen = BTreeSet::new();
+    found
+        .into_iter()
+        .filter(|(_, class)| seen.insert(&class.fqn))
+        .take(200)
+        .map(|(_, class)| class.clone())
+        .collect()
 }
 
 /// `#{}` 里的表达式指向的参数或属性；`mapper` 是声明 `method` 的文件。
