@@ -1,5 +1,60 @@
 # Changelog
 
+## 0.3.13
+
+Faster
+
+- Ctrl+click inside the SQL of a mapper no longer waits for seconds. A file of 300 lines took 2.5 to 4.6 s, and one
+  with well over a thousand lines ran into the timeout.
+- In big projects, going from a `<sql>` or `<resultMap>` id back to its uses works on the first click. With several
+  uses, the list names the statement each one is in.
+- The panel no longer stays on "Reading mappers" in projects with many long mappers. Lists of statements and wrappers
+  show at most 200 rows and say how many more there are.
+- Formatting a very long line of SQL takes time in proportion to its length.
+
+Code generation
+
+- For methods with annotations such as `@MapKey` or `@DS`, the generated `resultType` no longer contains the
+  annotation, which kept the application from starting.
+- Methods MyBatis-Plus provides get no empty statement when they are declared again to add an annotation. Such a
+  statement made updates do nothing, without an error.
+- Generate SQL Statement can write to an existing XML again (0.3.12 failed with a path error) and only acts on the method
+  at the caret: a statement in another XML is opened, and for an SQL annotation or a MyBatis-Plus method it says why none
+  is needed.
+- Without MyBatis-Plus, fields that are no columns, such as related objects, collections and query conditions, stay
+  out of the SQL.
+- Method parameters are matched by name and type, not only by position.
+- Whether a key is auto-increment comes from the database, otherwise from what the project already does, instead of
+  always writing `IdType.AUTO`.
+
+Editor
+
+- In `.sql` files and annotation SQL, tables and columns are no longer pushed down by fixed keywords such as
+  `DELETE FROM`.
+- Completing a class in `resultType`, `type` and the like puts the right class first; `namespace` lists mappers first.
+- Inspections only report methods that really lack SQL. Methods MyBatis-Plus provides, generic parent interfaces, an
+  XML of the same name in another module, `${@Class@CONST}` and `${ew.getCustomSqlSegment}` are no longer reported.
+- The namespace of an XML offers no rename any more: it could only change the XML and cut the mapper off. Renaming the
+  interface still changes the XML.
+- Format SQL no longer indents scripts deeper and deeper after a multi-row `INSERT` or a `CREATE TABLE`.
+
+Running SQL and data sources
+
+- Running again reuses the connection: the Database window does not open each time, and a password you typed is kept.
+- The windows for parameters and results stay open while you switch to another program.
+- More production configurations are left out: production activated in another base file or in `config/`, a file that
+  starts with a byte order mark, folders such as `resources-online` or `deploy/online`, and parts for a cloud platform.
+  Names such as `formal`, `shengchan` and `zhengshi` are recognized too.
+- A password only goes to its own server: each source in a list uses its own, and an empty `password:` in the
+  development file means no password.
+- Run in Dynamic SQL always uses the parameters now in the form.
+
+Commands
+
+- Previewing a statement and restoring a copied log show their result in the panel, including what could not be
+  restored and why. The clipboard is no longer overwritten; use Copy.
+- A command that lacks a permission names it and opens the permission page, instead of doing nothing.
+
 ## 0.3.12
 
 Code generation
