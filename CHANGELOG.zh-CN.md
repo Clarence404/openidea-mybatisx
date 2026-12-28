@@ -1,5 +1,17 @@
 # 更新日志
 
+## 0.3.15
+
+生成的代码跟着项目走
+
+- 新实体放进项目现在用的包，例如 `domain`、`bean.model`，从已有的 Mapper 看出来，不再固定是 `entity`。面板上多了「实体子包」，可以自己改。实体都在单独的模块里时（例如 `xx-api`），新实体也放到那里。
+- 表已经有实体时，不管它在哪个包、哪个模块，都不再生成第二个，只补缺的字段。是哪个实体，看 Mapper 的 `BaseMapper<...>` 和 `@TableName`。
+- 模块里已有的 Mapper、Service、Controller，在别的包里（例如 `controller.admin`）也直接用。原来会再生成一个同名的，Spring 启动时报 bean 重名。
+- 为已有实体生成的 Mapper XML 用它自己的属性名。原来属性改过名的，MyBatis 启动会报错。
+- 只有一个模块的项目，基础包名按已有的 Mapper 填好。
+- 模板多了变量 `{{entityPackage}}`，以前保存过的模板也跟着走。
+- 在插件市场里搜 `mybatis-x`、`mybatis x` 也能找到本插件。
+
 ## 0.3.14
 
 - 插件页有了带截图的介绍，中英文跟着 OpenIDEA 的界面语言走。

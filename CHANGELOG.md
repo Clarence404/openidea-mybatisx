@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.15
+
+Code generation follows the project
+
+- New entities go into the package the project already uses, such as `domain` or `bean.model`, read from its mappers. Before, it was always `entity`. A new **Entity package** field shows it and can be changed. When all entities are in a module of their own, such as `xx-api`, new ones go there too.
+- A table that already has an entity gets no second one, whatever package or module the entity is in: it only gets the fields it lacks. The mapper's `BaseMapper<...>` and `@TableName` tell which one it is.
+- A mapper, service or controller the module already has in another package, such as `controller.admin`, is used where it is. A second one of the same name kept Spring from starting.
+- The mapper XML for an existing entity uses the names of its properties. With a renamed property, MyBatis did not start.
+- In a project with a single module, the base package is filled in from its mappers.
+- Templates have a new variable, `{{entityPackage}}`. Templates you saved before follow it as well.
+- Searching the marketplace for `mybatis-x` or `mybatis x` finds the plugin too.
+
 ## 0.3.14
 
 - The plugin's page has an introduction with screenshots, in English or Chinese to match the language of the IDE.
