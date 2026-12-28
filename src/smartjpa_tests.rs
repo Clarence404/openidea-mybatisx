@@ -10,6 +10,7 @@ fn blog() -> Mapping {
         property: property.into(),
         column: column.into(),
         ty: ty.into(),
+        ..Column::default()
     };
     Mapping {
         entity: "Blog".into(),
@@ -23,10 +24,10 @@ fn blog() -> Mapping {
             column("age", "age", "Integer"),
             column("createTime", "create_time", "Date"),
         ],
-        key: None,
         result_map: Some("BaseResultMap".into()),
         column_list: Some("Base_Column_List".into()),
         entity_imports: vec!["java.math.BigDecimal".into(), "java.util.Date".into()],
+        ..Mapping::default()
     }
 }
 
@@ -133,6 +134,7 @@ fn a_longer_field_name_wins_and_falls_back() {
         property: "idIn".into(),
         column: "id_in".into(),
         ty: "Long".into(),
+        ..Column::default()
     });
     assert!(
         generate("selectByIdIn", &mapping)

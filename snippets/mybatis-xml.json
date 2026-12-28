@@ -63,7 +63,7 @@
     "prefix": ["if", "mybatis-if"],
     "body": [
       "<if test=\"${1:condition} != null\">",
-      "    ${2:AND column = #{value}}",
+      "    AND ${2:column} = #{${3:value}}",
       "</if>"
     ],
     "description": "MyBatis if block"

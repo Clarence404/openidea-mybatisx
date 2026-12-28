@@ -310,14 +310,9 @@ fn codegen_preview(params: &Value, ctx: &Invocation, write: bool) -> Result<Valu
         .as_str()
         .filter(|value| !value.is_empty())
         .ok_or_else(|| Error::Invalid(tr!("请选择数据表", "Choose a table")))?;
-    let info = project.database_table_schema(&openidea_plugin::DatabaseTableRef {
-        source_id: source_id.to_owned(),
-        catalog: None,
-        schema: schema.to_owned(),
-        table: table.to_owned(),
-    })?;
+    let table = codegen::Table::read(&project, source_id, schema, table)?;
     let settings = GenSettings::from_json(params.get("settings").unwrap_or(&json!({})));
-    let files = codegen::render_bundle(&project, table, &info.columns, &settings)?;
+    let files = codegen::render_bundle(&project, &table, &settings)?;
     let results = if write {
         let merge_entity = params
             .get("mergeEntity")
