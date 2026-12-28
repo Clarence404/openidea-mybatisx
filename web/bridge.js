@@ -1,3 +1,5 @@
+import { currentZh, text } from "./i18n.js";
+
 // 宿主给耗时请求 60 秒，页面稍等久一点，才能拿到它的报错。
 const TIMEOUT_MS = 65000;
 
@@ -30,7 +32,7 @@ export class BridgeClient {
       if (message.ok) {
         pending.resolve(message.data);
       } else {
-        pending.reject(new Error(message.error || "RPC failed"));
+        pending.reject(new Error(message.error || text(currentZh(), "操作失败", "The action failed")));
       }
       return;
     }
@@ -44,13 +46,13 @@ export class BridgeClient {
 
   rpc(method, params = {}, timeoutMs = TIMEOUT_MS) {
     if (!this.hosted) {
-      return Promise.reject(new Error("MyBatisX host unavailable"));
+      return Promise.reject(new Error(text(currentZh(), "只能在 OpenIDEA 里使用", "This works inside OpenIDEA only")));
     }
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`RPC timeout: ${method}`));
+        reject(new Error(text(currentZh(), "插件没有及时回复，请重试", "The plugin did not answer in time. Try again")));
       }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
       try {

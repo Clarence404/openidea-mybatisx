@@ -213,7 +213,12 @@ impl MybatisX {
             }
             "copy-sql" => {
                 if let Some(sql) = message["sql"].as_str() {
-                    let _ = host::copy_to_clipboard(sql);
+                    // 剪贴板权限是可选的：没给时要告诉用户没复制成。
+                    let reply = match host::copy_to_clipboard(sql) {
+                        Ok(()) => json!({"op": "copied"}),
+                        Err(error) => json!({"op": "error", "message": error.to_string()}),
+                    };
+                    let _ = host::post_view_message("sql-results", &reply.to_string());
                 }
             }
             _ => {}

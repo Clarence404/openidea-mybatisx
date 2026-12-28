@@ -1,4 +1,5 @@
 import { currentZh, setLocale, text } from "./i18n.js";
+import { errorMessage, escapeHtml } from "./util.js";
 
 const host = window.openidea || null;
 const app = document.querySelector("#app");
@@ -42,18 +43,12 @@ const CHECK_ICON = `
 
 let activeDropdown = null;
 let submitForm = null;
+// 宿主最多给 60 秒；插件被中断时不会有回复，稍等久一点就放开按钮，不能一直转。
+const TIMEOUT_MS = 65000;
+let answerTimer = 0;
 
 function send(message) {
   host?.postMessage?.(JSON.stringify(message));
-}
-
-function escapeHtml(value) {
-  return String(value ?? "")
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#39;");
 }
 
 function configName(path) {
@@ -240,8 +235,25 @@ function attachDropdown(trigger, options, initialValue, onChange) {
   };
 }
 
+function showError(message) {
+  const error = document.querySelector("#error");
+  if (error) {
+    error.textContent = message;
+    error.hidden = false;
+    error.scrollIntoView({ block: "nearest" });
+  }
+  setSubmitting(false);
+}
+
 function setSubmitting(submitting) {
   const zh = currentZh();
+  clearTimeout(answerTimer);
+  if (submitting) {
+    answerTimer = setTimeout(
+      () => showError(text(zh, "没有等到结果，请重试；一直这样就先检查数据库能不能连上。", "No answer came. Try again; if it keeps happening, check that the database can be reached.")),
+      TIMEOUT_MS,
+    );
+  }
   const submit = document.querySelector("#submit");
   if (!submit) return;
   submit.disabled = submitting;
@@ -458,7 +470,8 @@ function render(payload) {
   document.querySelector("#submit").onclick = () => submitForm();
   // 单行输入框里按回车也会触发表单提交，同样被沙盒拦下。
   form.onkeydown = (event) => {
-    if (event.key !== "Enter" || event.ctrlKey || event.metaKey) return;
+    // 输入法选词时的回车不是提交。
+    if (event.key !== "Enter" || event.ctrlKey || event.metaKey || event.isComposing || event.keyCode === 229) return;
     if (!event.target.classList?.contains("param-value")) return;
     event.preventDefault();
     submitForm();
@@ -503,13 +516,7 @@ host?.onMessage?.((raw) => {
   try { message = JSON.parse(raw); } catch { return; }
   if (message.op === "init") render(message);
   if (message.op === "error") {
-    const error = document.querySelector("#error");
-    if (error) {
-      error.textContent = message.message || text(currentZh(), "执行失败", "Failed");
-      error.hidden = false;
-      error.scrollIntoView({ block: "nearest" });
-    }
-    setSubmitting(false);
+    showError(message.message ? errorMessage(message.message) : text(currentZh(), "执行失败", "Failed"));
   }
   if (message.op === "success") {
     window.openidea?.dialog?.close?.();

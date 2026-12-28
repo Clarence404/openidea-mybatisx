@@ -3,6 +3,8 @@ import { escapeHtml } from "./util.js";
 
 // 上千张表时只画前面这些，继续输入就能缩小范围。
 const MAX_SHOWN = 200;
+// 输入到一半的内容，按输入框 id 记：等到别的回复时页面会重画，重画后接着输。
+const typing = new Map();
 
 // 每个词都要出现在名称或说明里，不分大小写；名称以输入开头的排前面。
 export function filterItems(items, query) {
@@ -61,6 +63,7 @@ export function bindCombo(input, items, value, zh, onPick) {
     list.querySelector(".mb-combo-option.active")?.scrollIntoView({ block: "nearest" });
   };
   const close = () => {
+    typing.delete(input.id);
     list.hidden = true;
     input.setAttribute("aria-expanded", "false");
     input.value = value;
@@ -79,9 +82,14 @@ export function bindCombo(input, items, value, zh, onPick) {
   };
   input.onfocus = open;
   input.onclick = open;
-  input.oninput = () => draw(input.value);
+  input.oninput = () => {
+    typing.set(input.id, input.value);
+    draw(input.value);
+  };
   input.onblur = close;
   input.onkeydown = (event) => {
+    // 输入法选词时的回车和方向键不是给列表的。
+    if (event.isComposing || event.keyCode === 229) return;
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
       if (list.hidden) open();
@@ -101,4 +109,12 @@ export function bindCombo(input, items, value, zh, onPick) {
     const row = event.target.closest(".mb-combo-option");
     if (row) pick(shown[Number(row.dataset.index)]);
   };
+  if (typing.has(input.id)) {
+    if (document.activeElement !== input) {
+      typing.delete(input.id);
+      return;
+    }
+    input.value = typing.get(input.id);
+    draw(input.value);
+  }
 }

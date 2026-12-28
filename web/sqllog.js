@@ -1,13 +1,15 @@
 import { bridge } from "./bridge.js";
 import { text } from "./i18n.js";
-import { CHOOSE_AGAIN, currentSourceId, errorMessage, escapeHtml, sourceOptionsHtml } from "./util.js";
+import { currentSourceId, errorMessage, escapeHtml, hasSource, redraw, resultHtml, sourceOptionsHtml } from "./util.js";
 
 export function renderSqlLog(root, state) {
   const zh = state.isZh;
   const log = state.log;
   const snapshot = state.snapshot;
   log.sourceId = currentSourceId(snapshot.connectedSources, log.sourceId);
-  root.innerHTML = `
+  redraw(
+    root,
+    `
     <div class="mb-card">
       <div class="mb-row">
         <input id="sql-ignored" class="mb-input" style="flex:1" value="${escapeHtml(log.ignored)}"
@@ -17,18 +19,19 @@ export function renderSqlLog(root, state) {
         <button class="mb-btn" data-action="refresh-sources">${text(zh, "刷新数据源", "Refresh Sources")}</button>
         ${sourceOptions(snapshot, log.sourceId, zh)}
         <button class="mb-btn" data-action="copy-all">${text(zh, "复制全部", "Copy All")}</button>
-        <button class="mb-btn" data-action="output">${text(zh, "输出到 Output", "Output Tab")}</button>
+        <button class="mb-btn" data-action="output">${text(zh, "输出到 Output", "Send to Output")}</button>
       </div>
       <div id="sql-summary"></div>
       <textarea id="sql-log-input" class="mb-textarea"
-        placeholder="${escapeHtml(text(zh, "粘贴 MyBatis Preparing / Parameters 日志...", "Paste MyBatis Preparing / Parameters log here..."))}"></textarea>
+        placeholder="${escapeHtml(text(zh, "粘贴 MyBatis Preparing / Parameters 日志...", "Paste MyBatis Preparing / Parameters log here..."))}">
+${escapeHtml(log.raw)}</textarea>
       <div id="sql-results"></div>
     </div>
-  `;
+  `,
+  );
 
   const input = root.querySelector("#sql-log-input");
   const ignored = root.querySelector("#sql-ignored");
-  input.value = log.raw;
   input.oninput = () => {
     log.raw = input.value;
   };
@@ -38,7 +41,7 @@ export function renderSqlLog(root, state) {
 
   const draw = () => {
     root.querySelector("#sql-summary").innerHTML = summaryHtml(log.summary, zh) + parseErrorsHtml(log.parseErrors, zh);
-    root.querySelector("#sql-results").innerHTML = entriesHtml(log, zh);
+    redraw(root.querySelector("#sql-results"), entriesHtml(log, zh));
   };
 
   root.onclick = async (event) => {
@@ -50,28 +53,18 @@ export function renderSqlLog(root, state) {
             log: input.value,
             ignoredTables: ignored.value,
           });
-          log.entries = response.entries || [];
-          log.summary = response.summary || null;
-          log.parseErrors = response.errors || [];
-          log.results = {};
-          log.errors = {};
+          showEntries(log, response);
           draw();
         } else if (action === "clipboard") {
           const response = await bridge.rpc("readClipboardLog", {
             ignoredTables: ignored.value,
           });
           log.raw = response.raw || "";
-          log.entries = response.entries || [];
-          log.summary = response.summary || null;
-          log.parseErrors = response.errors || [];
-          log.results = {};
-          log.errors = {};
-          input.value = log.raw;
+          showEntries(log, response);
+          root.querySelector("#sql-log-input").value = log.raw;
           draw();
         } else if (action === "refresh-sources") {
-          state.snapshot = await bridge.rpc("refreshIndex");
-          state.toast(text(zh, "数据源已刷新", "Sources refreshed"));
-          renderSqlLog(root, state);
+          await state.refresh(text(zh, "数据源已刷新", "Sources refreshed"));
         } else if (action === "copy-all") {
           await copyAll(log, state);
         } else if (action === "output") {
@@ -87,22 +80,25 @@ export function renderSqlLog(root, state) {
     const index = Number(button.dataset.index);
     const entry = log.entries[index];
     if (!entry) return;
+    // 等待期间可能还原了别的日志：结果和报错都记在这一批语句自己名下。
+    const { results, errors, running } = log;
     try {
       if (button.dataset.entryAction === "copy") {
         await bridge.rpc("copyText", { text: `${entry.executableSql};` });
         state.toast(text(zh, "已复制 SQL", "SQL copied"));
       } else if (button.dataset.entryAction === "run") {
-        if (!log.sourceId || log.sourceId === CHOOSE_AGAIN) throw new Error(text(zh, "请选择数据源", "Choose a data source"));
-        button.disabled = true;
-        delete log.errors[index];
-        log.results[index] = await bridge.rpc("executeSql", {
+        if (!hasSource(log.sourceId)) throw new Error(text(zh, "请选择数据源", "Choose a data source"));
+        running[index] = true;
+        delete results[index];
+        delete errors[index];
+        draw();
+        results[index] = await bridge.rpc("executeSql", {
           sourceId: log.sourceId,
           sql: entry.executableSql,
           maxRows: 100,
         });
-        draw();
       } else if (button.dataset.entryAction === "console") {
-        if (!log.sourceId || log.sourceId === CHOOSE_AGAIN) throw new Error(text(zh, "请选择数据源", "Choose a data source"));
+        if (!hasSource(log.sourceId)) throw new Error(text(zh, "请选择数据源", "Choose a data source"));
         await bridge.rpc("openInDbConsole", {
           sourceId: log.sourceId,
           sql: entry.executableSql,
@@ -117,9 +113,11 @@ export function renderSqlLog(root, state) {
         state.toast(text(zh, "已输出到 Output", "Sent to Output"));
       }
     } catch (error) {
-      log.errors[index] = errorMessage(error);
-      draw();
+      errors[index] = errorMessage(error);
     }
+    if (button.dataset.entryAction === "run") delete running[index];
+    else if (!errors[index]) return;
+    draw();
   };
 
   const sourceSelect = root.querySelector("#sql-source");
@@ -129,6 +127,15 @@ export function renderSqlLog(root, state) {
     };
   }
   draw();
+}
+
+function showEntries(log, response) {
+  log.entries = response.entries || [];
+  log.summary = response.summary || null;
+  log.parseErrors = response.errors || [];
+  log.results = {};
+  log.errors = {};
+  log.running = {};
 }
 
 function sourceOptions(snapshot, current, zh) {
@@ -146,7 +153,7 @@ function parseErrorsHtml(errors, zh) {
 
 function summaryHtml(summary, zh) {
   if (!summary?.total) return "";
-  return `<span class="mb-pill">Total ${summary.total} · SEL ${summary.selectCount} · INS ${summary.insertCount} · UPD ${summary.updateCount} · DEL ${summary.deleteCount}</span>`;
+  return `<span class="mb-pill">${text(zh, "共", "Total")} ${summary.total} · SEL ${summary.selectCount} · INS ${summary.insertCount} · UPD ${summary.updateCount} · DEL ${summary.deleteCount}</span>`;
 }
 
 function entriesHtml(log, zh) {
@@ -157,6 +164,7 @@ function entriesHtml(log, zh) {
     .map((entry, index) => {
       const result = log.results[index];
       const error = log.errors[index];
+      const writes = ["insert", "update", "delete"].includes(entry.kind);
       return `
         <div class="mb-sql-entry">
           <div class="mb-row mb-between">
@@ -166,9 +174,10 @@ function entriesHtml(log, zh) {
             </div>
             <div class="mb-row">
               <button class="mb-btn" data-entry-action="copy" data-index="${index}">${text(zh, "复制 SQL", "Copy SQL")}</button>
-              <button class="mb-btn primary" data-entry-action="run" data-index="${index}" ${!["insert", "update", "delete"].includes(entry.kind) ? "" : `disabled title="${escapeHtml(text(zh, "写语句请在查询控制台里执行", "Run statements that write from the Console"))}"`}>${text(zh, "执行 SQL", "Run on DB")}</button>
+              <button class="mb-btn primary" data-entry-action="run" data-index="${index}" ${writes || log.running[index] ? "disabled" : ""}
+                title="${writes ? escapeHtml(text(zh, "写语句请在查询控制台里执行", "Run statements that write from the Console")) : ""}">${log.running[index] ? text(zh, "执行中...", "Running...") : text(zh, "执行 SQL", "Run on DB")}</button>
               <button class="mb-btn" data-entry-action="console" data-index="${index}">${text(zh, "查询控制台", "Console")}</button>
-              <button class="mb-btn" data-entry-action="output" data-index="${index}">Output</button>
+              <button class="mb-btn" data-entry-action="output" data-index="${index}">${text(zh, "输出到 Output", "Send to Output")}</button>
             </div>
           </div>
           <pre class="mb-code">${escapeHtml(entry.executableSql)}</pre>
@@ -178,36 +187,10 @@ function entriesHtml(log, zh) {
               : ""
           }
           ${error ? `<div class="mb-error-box">${escapeHtml(error)}</div>` : ""}
-          ${result ? queryResultHtml(result, zh) : ""}
+          ${result ? resultHtml(result, zh) : ""}
         </div>`;
     })
     .join("");
-}
-
-function queryResultHtml(result, zh) {
-  const rows = result.rows || [];
-  if (!result.columns?.length) {
-    return `<div class="mb-pill">${text(zh, "受影响行数", "Affected")}: ${result.affected ?? 0} · ${result.elapsedMs ?? 0} ms</div>`;
-  }
-  return `
-    <div class="mb-row">
-      <span class="mb-pill">${rows.length} ${text(zh, "行", "rows")}</span>
-      <span class="mb-pill">${result.elapsedMs ?? 0} ms</span>
-      ${result.hasMore ? `<span class="mb-pill">${text(zh, "已截断", "truncated")}</span>` : ""}
-    </div>
-    <div class="mb-query-wrap">
-      <table class="mb-query">
-        <thead><tr>${result.columns.map((column) => `<th>${escapeHtml(column.name)}<br><small>${escapeHtml(column.typeName)}</small></th>`).join("")}</tr></thead>
-        <tbody>
-          ${rows
-            .map(
-              (row) =>
-                `<tr>${row.map((cell) => `<td>${cell === null ? "<span class=mb-empty>NULL</span>" : escapeHtml(cell)}</td>`).join("")}</tr>`,
-            )
-            .join("")}
-        </tbody>
-      </table>
-    </div>`;
 }
 
 async function copyAll(log, state) {
