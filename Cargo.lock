@@ -166,7 +166,7 @@ dependencies = [
 
 [[package]]
 name = "openidea-plugin-mybatisx"
-version = "0.3.13"
+version = "0.3.14"
 dependencies = [
  "openidea-plugin",
  "serde_json",

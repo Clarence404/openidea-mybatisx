@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build and sign a release package: scripts/release.sh <key-file> [output-dir]
-# The key file stays outside this repository. Needs `openidea-plugin` on PATH, or its path in OPENIDEA_PLUGIN.
+# The key file stays outside this repository. Needs `openidea-plugin` of OpenIDEA 0.1.63 or later (older ones refuse the
+# screenshots in plugin.toml) on PATH, or its path in OPENIDEA_PLUGIN.
 set -euo pipefail
 key=${1:?usage: scripts/release.sh <key-file> [output-dir]}
 out=${2:-dist}
