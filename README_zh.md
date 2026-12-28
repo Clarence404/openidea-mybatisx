@@ -66,6 +66,9 @@
 
 在面板的「代码生成」里选表，先预览再写入，已有的文件不覆盖。
 
+包名跟着项目走：从已有的 Mapper 看出基础包、实体子包（`domain`、`entity`、`bean.model`）和 Mapper 子包，填好后可以改。表已经有实体时，
+不管它在哪个包、哪个模块，都只补缺的字段。模块里已有同名的 Mapper、Service、Controller 时，用已有的。
+
 ![「代码生成」页：选好表，右边是实体的预览](screenshots/code-generation.webp)
 
 ## 日志还原

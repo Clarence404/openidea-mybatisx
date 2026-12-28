@@ -70,6 +70,7 @@ export function renderTemplates(root, appState) {
           <div class="mb-variable-list">
             ${[
               ["basePackage", "com.example"],
+              ["entityPackage", "entity"],
               ["mapperPackage", "mapper"],
               ["class", "Demo"],
               ["entity", "Demo"],

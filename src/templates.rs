@@ -13,7 +13,7 @@ pub const KINDS: [&str; 6] = [
     "controller",
 ];
 
-const ENTITY: &str = r#"package {{basePackage}}.entity;
+const ENTITY: &str = r#"package {{basePackage}}.{{entityPackage}};
 
 {{imports}}
 {{annotations}}public class {{class}} {
@@ -23,7 +23,7 @@ const ENTITY: &str = r#"package {{basePackage}}.entity;
 const MAPPER: &str = r#"package {{basePackage}}.{{mapperPackage}};
 
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
-import {{basePackage}}.entity.{{entity}};
+import {{basePackage}}.{{entityPackage}}.{{entity}};
 import org.apache.ibatis.annotations.Mapper;
 
 /**
@@ -44,7 +44,7 @@ const XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 const SERVICE: &str = r#"package {{basePackage}}.service;
 
 import com.baomidou.mybatisplus.extension.service.IService;
-import {{basePackage}}.entity.{{entity}};
+import {{basePackage}}.{{entityPackage}}.{{entity}};
 
 /**
  * {{entity}} 业务接口。
@@ -56,7 +56,7 @@ public interface {{class}}Service extends IService<{{entity}}> {
 const SERVICE_IMPL: &str = r#"package {{basePackage}}.service.impl;
 
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
-import {{basePackage}}.entity.{{entity}};
+import {{basePackage}}.{{entityPackage}}.{{entity}};
 import {{basePackage}}.{{mapperPackage}}.{{class}}Mapper;
 import {{basePackage}}.service.{{class}}Service;
 import org.springframework.stereotype.Service;
@@ -71,7 +71,7 @@ public class {{class}}ServiceImpl extends ServiceImpl<{{class}}Mapper, {{entity}
 
 const CONTROLLER: &str = r#"package {{basePackage}}.controller;
 
-import {{basePackage}}.entity.{{entity}};
+import {{basePackage}}.{{entityPackage}}.{{entity}};
 import {{basePackage}}.service.{{class}}Service;
 import org.springframework.web.bind.annotation.*;
 
@@ -151,7 +151,17 @@ pub fn load(kind: &str) -> String {
         .ok()
         .flatten()
         .filter(|value| !value.trim().is_empty())
+        .map(|value| with_entity_package(&value))
         .unwrap_or_else(|| default_template(kind))
+}
+
+/// 0.3.14 及以前实体的包固定叫 `entity`，那时保存的模板里也这么写。
+fn with_entity_package(template: &str) -> String {
+    const OLD: &str = "{{basePackage}}.entity";
+    const NEW: &str = "{{basePackage}}.{{entityPackage}}";
+    [".", ";"].iter().fold(template.to_owned(), |text, end| {
+        text.replace(&format!("{OLD}{end}"), &format!("{NEW}{end}"))
+    })
 }
 
 pub fn all() -> Vec<serde_json::Value> {
@@ -255,6 +265,7 @@ pub fn resolve_clashes(text: &str, entity: &str) -> String {
 pub fn sample_values(kind: &str) -> BTreeMap<String, String> {
     let mut values = BTreeMap::new();
     values.insert("basePackage".into(), "com.example".into());
+    values.insert("entityPackage".into(), "entity".into());
     values.insert("mapperPackage".into(), "mapper".into());
     values.insert("class".into(), "Demo".into());
     values.insert("entity".into(), "Demo".into());

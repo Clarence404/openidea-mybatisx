@@ -8,7 +8,7 @@ use openidea_plugin::{Error, Invocation, host};
 use serde_json::{Value, json};
 
 use crate::codegen::{self, GenSettings};
-use crate::project::{MapperFile, load_mapper, mapper_xmls, scan_mappers};
+use crate::project::{MapperFile, load_mapper, mapper_entity_package, mapper_xmls, scan_mappers};
 use crate::sql_log;
 use crate::sql_preview;
 use crate::templates;
@@ -678,6 +678,7 @@ pub(crate) fn build_snapshot(ctx: &Invocation, refresh: bool) -> Value {
             "language": "java",
             "framework": framework,
             "entityType": mapper.java.base_mapper_entity.as_deref(),
+            "entityPackage": mapper_entity_package(&mapper.java),
             "range": range_json(&mapper.java_text, mapper.java.name_start, mapper.java.name_end),
             "methods": method_values,
         }));

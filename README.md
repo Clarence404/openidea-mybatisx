@@ -46,7 +46,9 @@ Run a query from the XML. The preview shows the final SQL while you fill in the 
 
 ![The Run MyBatis SQL dialog with two parameters and the resulting SQL](screenshots/run-sql.webp)
 
-Code from a table, with a preview before anything is written:
+Code from a table, with a preview before anything is written. The packages come from the project's own mappers. A
+table that already has an entity, in whatever package or module, only gets the fields it lacks, and a mapper, service or
+controller that exists is used where it is:
 
 ![The CodeGen tab with a table chosen and the preview of the entity](screenshots/code-generation.webp)
 

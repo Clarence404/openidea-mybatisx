@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use crate::dialect::Dialect;
 use crate::java::{Annotation, JavaType, Method, parse_java};
 use crate::project::{JavaFile, MapperMethods, cached_search, find_java_from, find_xml, find_xmls};
-use crate::smartjpa::{Mapping, Target, looks_generable, target};
+use crate::smartjpa::{Column, Mapping, Target, looks_generable, target};
 use crate::templates;
 use crate::text::{camel_to_snake, snake_to_camel};
 use crate::xml::{RefKind, parse_mapper};
@@ -18,6 +18,8 @@ pub struct GenSettings {
     pub module_dir: String,
     pub mapper_dir: String,
     pub base_package: String,
+    /// 新实体所在的子包，常见 `entity`、`domain`、`model`。
+    pub entity_package: String,
     /// Mapper 接口所在的子包，常见 `mapper` 或 `dao`。
     pub mapper_package: String,
     pub author: String,
@@ -42,6 +44,7 @@ impl GenSettings {
                 mapper_dir
             },
             base_package,
+            entity_package: "entity".into(),
             mapper_package: "mapper".into(),
             author: host::setting_string("author").unwrap_or_default(),
             lombok: host::setting_bool("useLombok").unwrap_or(true),
@@ -70,10 +73,15 @@ impl GenSettings {
         {
             settings.base_package = text.trim().to_owned();
         }
-        if let Some(text) = value.get("mapperPackage").and_then(Value::as_str)
-            && !text.trim().is_empty()
-        {
-            settings.mapper_package = text.trim().trim_matches('.').to_owned();
+        for (key, package) in [
+            ("entityPackage", &mut settings.entity_package),
+            ("mapperPackage", &mut settings.mapper_package),
+        ] {
+            let text = value.get(key).and_then(Value::as_str).unwrap_or("");
+            let text = text.trim().trim_matches('.');
+            if !text.is_empty() {
+                *package = text.to_owned();
+            }
         }
         if let Some(text) = value.get("author").and_then(Value::as_str) {
             settings.author = text.trim().to_owned();
@@ -96,11 +104,25 @@ impl GenSettings {
         settings
     }
 
+    /// 模块目录，以 `/` 结尾；根目录是空的。
+    fn module(&self) -> String {
+        let module = self.module_dir.replace('\\', "/");
+        match module.trim_matches('/') {
+            "" => String::new(),
+            dir => format!("{dir}/"),
+        }
+    }
+
+    fn sources(&self) -> String {
+        format!("{}src/main/java/", self.module())
+    }
+
     pub fn to_json(&self) -> Value {
         json!({
             "moduleDir": self.module_dir,
             "mapperDir": self.mapper_dir,
             "basePackage": self.base_package,
+            "entityPackage": self.entity_package,
             "mapperPackage": self.mapper_package,
             "author": self.author,
             "useLombok": self.lombok,
@@ -239,7 +261,7 @@ fn result_map_block(mapping: &Mapping, keys: &[String]) -> String {
         "\n    <resultMap id=\"BaseResultMap\" type=\"{}\">\n",
         mapping.entity_fqn
     );
-    let is_key = |c: &&crate::smartjpa::Column| keys.contains(&c.property);
+    let is_key = |c: &&Column| keys.contains(&c.property);
     // DTD 要求 `<id>` 都在 `<result>` 前面，顺序不对 MyBatis 启动时就报错。
     let ids = mapping.columns.iter().filter(is_key);
     let results = mapping.columns.iter().filter(|c| !is_key(c));
@@ -1021,16 +1043,19 @@ fn accessors(property: &str, ty: &str, getter: bool, setter: bool) -> String {
     out
 }
 
+/// `entity` 是实体的类名；用的是项目里已有的实体时，可以和由表名得来的 `class_name` 不同。
 fn base_values(
     class_name: &str,
+    entity: &str,
     table: &Table,
     settings: &GenSettings,
 ) -> BTreeMap<String, String> {
     let mut values = BTreeMap::new();
     values.insert("basePackage".into(), settings.base_package.clone());
+    values.insert("entityPackage".into(), settings.entity_package.clone());
     values.insert("mapperPackage".into(), settings.mapper_package.clone());
     values.insert("class".into(), class_name.to_owned());
-    values.insert("entity".into(), class_name.to_owned());
+    values.insert("entity".into(), entity.to_owned());
     values.insert("author".into(), settings.author.clone());
     values.insert("route".into(), camel_to_snake(class_name));
     values.insert("table".into(), table.name.clone());
@@ -1047,14 +1072,14 @@ fn base_values(
         let ty = table.dialect.java_type(&key.data_type);
         // 表 `long` 的实体也叫 Long，这时要写全限定名。
         ty.strip_prefix("java.lang.")
-            .filter(|simple| *simple != class_name)
+            .filter(|simple| *simple != entity)
             .unwrap_or(ty)
     });
     values.insert("idType".into(), id_type.unwrap_or("Long").into());
     values.insert(
         "getById".into(),
         id_type
-            .map(|ty| templates::get_by_id(class_name, ty))
+            .map(|ty| templates::get_by_id(entity, ty))
             .unwrap_or_default(),
     );
     values
@@ -1106,6 +1131,160 @@ impl GeneratedFile {
     }
 }
 
+/// 要生成的一个 Java 类型：按包名推出来的位置，或项目里已有的那个。
+struct Place {
+    path: String,
+    /// 按包名推出来的全名，模板渲染后写的就是它。
+    expected: String,
+    /// 实际的全名。和 `expected` 不同时，别的文件里的引用要跟着改。
+    fqn: String,
+    /// 已有的源码。
+    file: Option<JavaFile>,
+}
+
+impl Place {
+    /// `package` 里的 `name`；那里已经有文件就读出来。
+    fn at(
+        project: &Project,
+        settings: &GenSettings,
+        package: &str,
+        name: &str,
+    ) -> Result<Self, Error> {
+        let package = format!("{}.{package}", settings.base_package);
+        let dir = package.replace('.', "/");
+        let path = format!("{}{dir}/{name}.java", settings.sources());
+        // 路径在项目外时这里就会报错，这时一个文件都还没写。
+        let file = if project.exists(&path)? {
+            let text = project.read_file(&path)?;
+            let java = parse_java(&text).unwrap_or_default();
+            Some(JavaFile {
+                path: path.clone(),
+                text,
+                java,
+            })
+        } else {
+            None
+        };
+        let fqn = format!("{package}.{name}");
+        Ok(Self {
+            path,
+            expected: fqn.clone(),
+            fqn,
+            file,
+        })
+    }
+
+    fn moved_to(self, file: JavaFile) -> Self {
+        Self {
+            path: file.path.clone(),
+            fqn: file.java.fqn.clone(),
+            file: Some(file),
+            ..self
+        }
+    }
+
+    /// 同 [`Self::at`]。那里没有、但模块的其他包里有同名的（`controller.system`），就用已有的：
+    /// 再生成一个，Spring 会因为 bean 重名启动不了。
+    fn of(
+        project: &Project,
+        settings: &GenSettings,
+        package: &str,
+        name: &str,
+    ) -> Result<Self, Error> {
+        let place = Self::at(project, settings, package, name)?;
+        if place.file.is_some() {
+            return Ok(place);
+        }
+        let mut found = same_named(project, settings, name)?.into_iter();
+        Ok(match found.next() {
+            Some(file) => place.moved_to(file),
+            None => place,
+        })
+    }
+}
+
+/// 模块的源码里叫这个名字的类型，基础包下面的在前。
+fn same_named(
+    project: &Project,
+    settings: &GenSettings,
+    name: &str,
+) -> Result<Vec<JavaFile>, Error> {
+    let root = project.root()?;
+    let pattern = format!("{}**/{name}.java", settings.sources());
+    let mut found: Vec<_> = project
+        .find_files(&pattern, 20)?
+        .iter()
+        .filter_map(|path| {
+            let text = project.read_file(path).ok()?;
+            let java = parse_java(&text).filter(|java| java.name == name)?;
+            let path = crate::project::relative_path(path, &root);
+            Some(JavaFile { path, text, java })
+        })
+        .collect();
+    let base = format!("{}.", settings.base_package);
+    found.sort_by_key(|file| (!file.java.fqn.starts_with(&base), file.path.clone()));
+    Ok(found)
+}
+
+/// 表的实体。先看同名 Mapper 用的是哪个：它可以在别的模块，也可以叫别的名字。
+/// 再看默认位置，最后看模块里 `@TableName` 写着这张表的同名类；只是同名的可能是 DTO，不算。
+fn entity_place(
+    project: &Project,
+    settings: &GenSettings,
+    table: &Table,
+    class_name: &str,
+    mapper: &Place,
+) -> Result<Place, Error> {
+    let package = &settings.entity_package;
+    if let Some(mapper) = &mapper.file
+        && let Some(name) = crate::project::mapper_entity(&mapper.java)
+        && let Some(mut entity) = JavaFile::find(project, name, Some(&mapper.java))
+    {
+        ensure_own_entity(&entity.path, &entity.java, table)?;
+        entity.path = crate::project::relative_path(&entity.path, &project.root()?);
+        let place = Place::at(project, settings, package, &entity.java.name)?;
+        return Ok(place.moved_to(entity));
+    }
+    let place = Place::at(project, settings, package, class_name)?;
+    if let Some(file) = &place.file {
+        ensure_own_entity(&file.path, &file.java, table)?;
+        return Ok(place);
+    }
+    let own = |file: &JavaFile| own_entity(&file.java, table) == Some(true);
+    let mut found = same_named(project, settings, class_name)?.into_iter();
+    if let Some(file) = found.find(own) {
+        return Ok(place.moved_to(file));
+    }
+    let package = format!("{}.{package}", settings.base_package);
+    let module = module_of_package(project, settings, &package)?;
+    Ok(Place {
+        path: place.path.replacen(&settings.module(), &module, 1),
+        ..place
+    })
+}
+
+/// 新实体放在哪个模块：实体都在单独的模块里（`xx-api`、`xx-bean`）时跟着放过去，否则和 Mapper 一起。
+fn module_of_package(
+    project: &Project,
+    settings: &GenSettings,
+    package: &str,
+) -> Result<String, Error> {
+    let root = project.root()?;
+    let dir = format!("src/main/java/{}/", package.replace('.', "/"));
+    let modules: BTreeSet<String> = project
+        .find_files(&format!("**/{dir}*.java"), 500)?
+        .iter()
+        .filter_map(|path| {
+            let path = crate::project::relative_path(path, &root);
+            let (module, name) = path.split_once(&dir)?;
+            (!name.contains('/')).then(|| module.to_owned())
+        })
+        .collect();
+    let own = settings.module();
+    let only = modules.first().filter(|_| modules.len() == 1);
+    Ok(only.cloned().unwrap_or(own))
+}
+
 /// 只渲染不落盘，面板预览和写入共用同一份内容，避免预览与实际生成不一致。
 pub fn render_bundle(
     project: &Project,
@@ -1113,82 +1292,110 @@ pub fn render_bundle(
     settings: &GenSettings,
 ) -> Result<Vec<GeneratedFile>, Error> {
     let class_name = entity_class_name(&table.name, settings);
-    let module = settings.module_dir.replace('\\', "/");
-    let module = match module.trim_matches('/') {
-        "" => String::new(),
-        dir => format!("{dir}/"),
+    let place = |package: &str, suffix: &str| {
+        Place::of(project, settings, package, &format!("{class_name}{suffix}"))
     };
-    let package_path = settings.base_package.replace('.', "/");
-    let java = format!("{module}src/main/java/{package_path}");
-    let mapper_dir = settings.mapper_package.replace('.', "/");
-    let mapper = JavaType {
+    let mapper = place(&settings.mapper_package, "Mapper")?;
+    let service = place("service", "Service")?;
+    let service_impl = place("service.impl", "ServiceImpl")?;
+    let controller = place("controller", "Controller")?;
+    let entity = entity_place(project, settings, table, &class_name, &mapper)?;
+
+    let (edits, columns) = match &entity.file {
+        Some(file) => merge_entity(project, file, table, settings)?,
+        None => (Vec::new(), table_columns(table)),
+    };
+    let entity_name = entity.fqn.rsplit('.').next().unwrap_or(&class_name);
+    let values = base_values(&class_name, entity_name, table, settings);
+    let render = |kind: &str, values: &BTreeMap<String, String>| {
+        let text = templates::render(&templates::load(kind), values);
+        let text = [&entity, &mapper, &service]
+            .into_iter()
+            .fold(text, |text, place| {
+                relocate(&text, &place.expected, &place.fqn)
+            });
+        templates::resolve_clashes(&text, &entity.fqn)
+    };
+    let file = |kind, path: &str, status, content| GeneratedFile {
+        kind,
+        path: path.to_owned(),
+        content,
+        status,
+        edits: Vec::new(),
+    };
+    let java = |kind, place: &Place| match &place.file {
+        Some(existing) => file(kind, &place.path, "existing", existing.text.clone()),
+        None => file(kind, &place.path, "new", render(kind, &values)),
+    };
+
+    let entity_file = match &entity.file {
+        Some(existing) if edits.is_empty() => {
+            file("entity", &entity.path, "existing", existing.text.clone())
+        }
+        Some(existing) => GeneratedFile {
+            content: apply_edits(&existing.text, &edits),
+            edits,
+            ..file("entity", &entity.path, "merge", String::new())
+        },
+        None => {
+            let values = entity_values(table, &class_name, settings);
+            let text = templates::render(&templates::load("entity"), &values);
+            file("entity", &entity.path, "new", text)
+        }
+    };
+    let interface = JavaType {
         name: format!("{class_name}Mapper"),
-        fqn: format!(
-            "{}.{}.{class_name}Mapper",
-            settings.base_package, settings.mapper_package
-        ),
+        fqn: mapper.fqn.clone(),
         ..JavaType::default()
     };
-    let xml_dir = resource_dir(&settings.mapper_dir);
-    let paths = [
-        ("entity", format!("{java}/entity/{class_name}.java")),
-        (
-            "mapper",
-            format!("{java}/{mapper_dir}/{class_name}Mapper.java"),
-        ),
-        (
-            "xml",
-            // 同一个 namespace 有两份 XML，MyBatis 启动时会报重复。
-            mapper_xml_of(project, &mapper)
-                .unwrap_or_else(|| format!("{module}{xml_dir}/{class_name}Mapper.xml")),
-        ),
-        (
-            "service",
-            format!("{java}/service/{class_name}Service.java"),
-        ),
-        (
-            "serviceImpl",
-            format!("{java}/service/impl/{class_name}ServiceImpl.java"),
-        ),
-        (
-            "controller",
-            format!("{java}/controller/{class_name}Controller.java"),
-        ),
-    ];
-
-    let (entity, body) = entity_and_xml(table, &class_name, settings);
-    let mut values = base_values(&class_name, table, settings);
-    values.insert("body".into(), body);
-
-    let mut files = Vec::new();
-    for (kind, path) in paths {
-        // 路径在项目外时这里就会报错，这时一个文件都还没写。
-        let exists = project.exists(&path)?;
-        let mut file = GeneratedFile {
-            kind,
-            content: templates::render(
-                &templates::load(kind),
-                if kind == "entity" { &entity } else { &values },
-            ),
-            path,
-            status: if exists { "existing" } else { "new" },
-            edits: Vec::new(),
+    // 同一个 namespace 有两份 XML，MyBatis 启动时会报重复。
+    let xml = match mapper_xml_of(project, &interface) {
+        Some(path) => crate::project::relative_path(&path, &project.root()?),
+        None => {
+            let dir = resource_dir(&settings.mapper_dir);
+            format!("{}{dir}/{class_name}Mapper.xml", settings.module())
+        }
+    };
+    let xml = if project.exists(&xml)? {
+        file("xml", &xml, "existing", project.read_file(&xml)?)
+    } else {
+        let mapping = Mapping {
+            entity: entity_name.to_owned(),
+            entity_fqn: entity.fqn.clone(),
+            columns,
+            ..Mapping::default()
         };
-        if kind.starts_with("service") || matches!(kind, "mapper" | "controller") {
-            let entity = format!("{}.entity.{class_name}", settings.base_package);
-            file.content = templates::resolve_clashes(&file.content, &entity);
-        }
-        if exists && kind == "entity" {
-            file.content = project.read_file(&file.path)?;
-            file.edits = merge_entity(project, &file.path, &file.content, table, settings)?;
-            if !file.edits.is_empty() {
-                file.content = apply_edits(&file.content, &file.edits);
-                file.status = "merge";
-            }
-        }
-        files.push(file);
+        let mut values = values.clone();
+        values.insert("body".into(), xml_body(table, &mapping));
+        file("xml", &xml, "new", render("xml", &values))
+    };
+    Ok(vec![
+        entity_file,
+        java("mapper", &mapper),
+        xml,
+        java("service", &service),
+        java("serviceImpl", &service_impl),
+        java("controller", &controller),
+    ])
+}
+
+/// 把类的全名 `from` 换成 `to`；只是开头相同的（`a.Order` 和 `a.OrderItem`）不动。
+fn relocate(text: &str, from: &str, to: &str) -> String {
+    if from == to {
+        return text.to_owned();
     }
-    Ok(files)
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.');
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(from) {
+        let after = &rest[at + from.len()..];
+        let whole = !rest[..at].ends_with(part)
+            && !after.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$'));
+        out.push_str(&rest[..at]);
+        out.push_str(if whole { to } else { from });
+        rest = after;
+    }
+    out + rest
 }
 
 /// 模块里的目录，写成 `/src/main/resources/mapper` 也算相对路径。
@@ -1214,28 +1421,36 @@ fn mapper_xml_of(project: &Project, mapper: &JavaType) -> Option<String> {
         })
 }
 
-/// 实体模板的变量，和 XML 的内容：自带 resultMap 和全列片段，按方法名生成 SQL 时会用到。
-fn entity_and_xml(
+/// 表的各列和推出来的属性名。
+fn table_columns(table: &Table) -> Vec<Column> {
+    let mut used = BTreeSet::new();
+    table
+        .columns
+        .iter()
+        .map(|c| Column {
+            property: unused(property_name(&c.name), &mut used),
+            column: c.name.clone(),
+            ..Column::default()
+        })
+        .collect()
+}
+
+/// 实体模板的变量。
+fn entity_values(
     table: &Table,
     class_name: &str,
     settings: &GenSettings,
-) -> (BTreeMap<String, String>, String) {
+) -> BTreeMap<String, String> {
     let owner = JavaType {
         name: class_name.to_owned(),
         ..JavaType::default()
     };
     let mut names = Names::new(&owner);
-    let mut used = BTreeSet::new();
-    let properties: Vec<_> = table
-        .columns
-        .iter()
-        .map(|c| unused(property_name(&c.name), &mut used))
-        .collect();
     let key = table.key().map(|key| key.name.as_str());
     let annotations = entity_annotations(table, settings, &mut names);
     let mut fields = String::new();
     let mut methods = String::new();
-    for (column, property) in table.columns.iter().zip(&properties) {
+    for (column, Column { property, .. }) in table.columns.iter().zip(&table_columns(table)) {
         let is_key = key == Some(column.name.as_str());
         fields.push_str(&entity_field(
             table, column, property, is_key, settings, &mut names,
@@ -1245,47 +1460,34 @@ fn entity_and_xml(
             methods.push_str(&accessors(property, &ty, true, true));
         }
     }
-    let mut values = base_values(class_name, table, settings);
+    let mut values = base_values(class_name, class_name, table, settings);
     values.insert("annotations".into(), annotations);
     values.insert("fields".into(), fields + &methods);
     values.insert("imports".into(), names.block());
+    values
+}
 
-    let mapping = Mapping {
-        entity: class_name.to_owned(),
-        entity_fqn: format!("{}.entity.{class_name}", settings.base_package),
-        columns: table
-            .columns
-            .iter()
-            .zip(&properties)
-            .map(|(c, property)| crate::smartjpa::Column {
-                property: property.clone(),
-                column: c.name.clone(),
-                ..Default::default()
-            })
-            .collect(),
-        ..Mapping::default()
+/// Mapper XML 的内容：自带 resultMap 和全列片段，按方法名生成 SQL 时会用到。
+fn xml_body(table: &Table, mapping: &Mapping) -> String {
+    let is_key = |c: &&Column| {
+        let mut keys = table.columns.iter().filter(|column| column.primary_key);
+        keys.any(|key| key.name == c.column)
     };
-    let keys: Vec<_> = table
-        .columns
-        .iter()
-        .zip(&properties)
-        .filter(|(c, _)| c.primary_key)
-        .map(|(_, property)| property.clone())
-        .collect();
+    let keys = mapping.columns.iter().filter(is_key);
+    let keys: Vec<_> = keys.map(|c| c.property.clone()).collect();
     let columns: Vec<_> = table
         .columns
         .iter()
         .map(|c| table.dialect.quoted(&c.name).unwrap_or(c.name.clone()))
         .collect();
-    let body = format!(
+    format!(
         "{}\n    <sql id=\"Base_Column_List\">\n        {}\n    </sql>\n",
-        result_map_block(&mapping, &keys),
+        result_map_block(mapping, &keys),
         columns
             .join(", ")
             .replace('&', "&amp;")
             .replace('<', "&lt;")
-    );
-    (values, body)
+    )
 }
 
 /// 写入预览结果：已有文件默认跳过，实体仅在用户确认后按字段增量追加。
@@ -1315,47 +1517,59 @@ pub fn apply_bundle(
     Ok(results)
 }
 
-/// 给已有实体补上缺的字段，只插入，不动用户写的内容。没有要补的返回空；
-/// 实体属于另一张表时报错，否则会给它加上不存在的列，这张表的查询就全坏了。
+/// 类用 `@TableName` 声明的是不是这张表；没有声明时是 `None`。
+fn own_entity(java: &JavaType, table: &Table) -> Option<bool> {
+    let own = crate::smartjpa::declared_table(java).ok()??;
+    Some(crate::smartjpa::bare_table(&own).eq_ignore_ascii_case(&table.name))
+}
+
+/// 实体属于另一张表时报错：给它加上不存在的列，那张表的查询就全坏了。
+fn ensure_own_entity(path: &str, java: &JavaType, table: &Table) -> Result<(), Error> {
+    if java.kind != "class" || own_entity(java, table) != Some(false) {
+        return Ok(());
+    }
+    let own = crate::smartjpa::declared_table(java);
+    let own = own.ok().flatten().unwrap_or_default();
+    Err(Error::Invalid(tr!(
+        "{path} 是表 {own} 的实体，不是 {} 的。请换一个实体类后缀、表名前缀或包名；没有修改任何文件",
+        "{path} is the entity of the table {own}, not {}. Use another entity suffix, table prefix or package. No file was changed",
+        table.name
+    )))
+}
+
+/// 给已有实体补上缺的字段，只插入，不动用户写的内容；没有要补的，修改是空的。
+/// 一起返回表的各列对应的属性，Mapper XML 要用它们：写了实体没有的属性，MyBatis 启动时就报错。
 fn merge_entity(
     project: &Project,
-    path: &str,
-    source: &str,
+    file: &JavaFile,
     table: &Table,
     settings: &GenSettings,
-) -> Result<Vec<TextEdit>, Error> {
-    use crate::smartjpa::{bare_table, declared_table, mapping_of, plus_name};
+) -> Result<(Vec<TextEdit>, Vec<Column>), Error> {
+    use crate::smartjpa::{mapping_of, plus_name};
+    let source = file.text.as_str();
     let Some(java) = parse_java(source).filter(|java| java.kind == "class") else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), table_columns(table)));
     };
-    if let Ok(Some(own)) = declared_table(&java)
-        && !bare_table(&own).eq_ignore_ascii_case(&table.name)
-    {
-        return Err(Error::Invalid(tr!(
-            "{path} 是表 {own} 的实体，不是 {} 的。请换一个实体类后缀、表名前缀或包名；没有修改任何文件",
-            "{path} is the entity of the table {own}, not {}. Use another entity suffix, table prefix or package. No file was changed",
-            table.name
-        )));
-    }
     let mapping = mapping_of(project, source, java.clone(), true);
     let loose = |name: &str| name.replace('_', "").to_lowercase();
-    let covered = |column: &DatabaseColumn| {
+    // 列对应的已有字段；`exist = false` 的没有字段可以对应，也不用补。
+    let covered = |column: &DatabaseColumn| -> Option<Option<&Column>> {
         let property = property_name(&column.name);
-        mapping.columns.iter().any(|c| {
+        let field = mapping.columns.iter().find(|c| {
             // 没有写明列名的字段，MyBatis 按去掉下划线、不分大小写对应。
             let implicit = c.column == plus_name(&c.property);
             c.column.eq_ignore_ascii_case(&column.name)
                 || (implicit
                     && (loose(&c.property) == loose(&column.name) || c.property == property))
-        }) || mapping
-            .skipped
-            .iter()
+        });
+        if field.is_some() {
+            return Some(field);
+        }
+        let mut skipped = mapping.skipped.iter();
+        skipped
             .any(|skipped| loose(skipped) == loose(&property))
+            .then_some(None)
     };
-    let missing: Vec<_> = table.columns.iter().filter(|c| !covered(c)).collect();
-    if missing.is_empty() {
-        return Ok(Vec::new());
-    }
     let mut used: BTreeSet<String> = mapping
         .columns
         .iter()
@@ -1376,7 +1590,20 @@ fn merge_entity(
     let mut names = Names::new(&java);
     let mut fields = String::new();
     let mut methods = String::new();
-    for column in missing {
+    let mut columns = Vec::new();
+    for column in &table.columns {
+        let mut named = Column {
+            column: column.name.clone(),
+            ..Column::default()
+        };
+        if let Some(field) = covered(column) {
+            if let Some(field) = field {
+                named.property = field.property.clone();
+                named.type_handler = field.type_handler.clone();
+                columns.push(named);
+            }
+            continue;
+        }
         let property = unused(property_name(&column.name), &mut used);
         let is_key = !has_key && key == Some(column.name.as_str());
         fields.push_str(&entity_field(
@@ -1384,6 +1611,11 @@ fn merge_entity(
         ));
         let ty = names.of(table.dialect.java_type(&column.data_type));
         methods.push_str(&accessors(&property, &ty, getter, setter));
+        named.property = property;
+        columns.push(named);
+    }
+    if fields.is_empty() {
+        return Ok((Vec::new(), columns));
     }
     let code = fields + &methods;
     let mut code = code.trim_end().to_owned();
@@ -1409,7 +1641,7 @@ fn merge_entity(
     }];
     let wanted: Vec<&str> = names.imports.iter().map(String::as_str).collect();
     edits.extend(crate::smartjpa::add_imports(source, &java, &wanted));
-    Ok(edits)
+    Ok((edits, columns))
 }
 
 /// 从数据库生成一套代码，返回生成的文件列表；已有文件时整体报错，避免半套文件。

@@ -16,7 +16,7 @@
 
 ### 还有这些
 
-- **从表生成代码**：实体、Mapper、XML、Service 和 Controller，先预览再写入，已有的文件不覆盖。
+- **从表生成代码**：实体、Mapper、XML、Service 和 Controller，包名跟着项目走，先预览再写入，已有的文件不覆盖。
 - **日志还原成 SQL**：粘贴 `Preparing:`、`Parameters:` 日志，得到能直接复制、执行的 SQL，也认得 Hibernate、p6spy 和 Druid 的格式。
 - **XML 补全和检查**：表名、列名、属性、参数和类名都有提示，缺 SQL 的方法、不存在的参数会标出来。
 - **预览**动态 SQL 和 MyBatis-Plus 的 Wrapper，格式化 SQL，生成 `@Param` 注解，代码模板也能自己改。

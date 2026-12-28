@@ -16,7 +16,7 @@ Click ▶ next to a `<select>`, choose a connection from your `application-dev.y
 
 ### Also included
 
-- **Code from tables**: entity, mapper, XML, service and controller, with a preview first. Files you already have are not overwritten.
+- **Code from tables**: entity, mapper, XML, service and controller, in the packages your project already uses. You see a preview first, and files you already have are not overwritten.
 - **SQL from the log**: paste `Preparing:` and `Parameters:` lines and get SQL you can copy or run. Hibernate, p6spy and Druid logs work too.
 - **Completion and checks in the XML**: tables, columns, properties, parameters and class names. Methods without SQL and unknown parameters are marked.
 - **Previews** of dynamic SQL and of MyBatis-Plus wrappers, SQL formatting, `@Param` annotations, and code templates you can change.

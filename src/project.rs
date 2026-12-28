@@ -443,6 +443,53 @@ impl JavaFile {
     }
 }
 
+/// Mapper 对应的实体，源码里怎么写就怎么返回：`BaseMapper<实体>`；不用 MyBatis-Plus 时，
+/// 看 import 里和接口同名的类（`SysConfigMapper` 的 `SysConfig`）。
+pub fn mapper_entity(java: &JavaType) -> Option<&str> {
+    if let Some(entity) = &java.base_mapper_entity {
+        // `BaseMapperX<T> extends BaseMapper<T>` 是公共父接口。
+        return Some(entity.as_str()).filter(|entity| entity.len() > 1);
+    }
+    let name = ["Mapper", "Dao", "DAO", "Repository"]
+        .iter()
+        .find_map(|suffix| java.name.strip_suffix(suffix))
+        .filter(|name| !name.is_empty())?;
+    let imports = java.imports.iter().map(String::as_str);
+    imports
+        .into_iter()
+        .find(|import| import.rsplit('.').next() == Some(name))
+}
+
+/// 实体所在的包，生成代码时沿用。有好几个通配 import 时看不出来自哪个。
+pub fn mapper_entity_package(java: &JavaType) -> Option<String> {
+    const LIBRARIES: [&str; 6] = [
+        "java.",
+        "javax.",
+        "jakarta.",
+        "org.apache.",
+        "org.springframework.",
+        "com.baomidou.",
+    ];
+    let entity = mapper_entity(java)?;
+    if let Some((package, _)) = entity.rsplit_once('.') {
+        return Some(package.to_owned());
+    }
+    let suffix = format!(".{entity}");
+    if let Some(package) = java.imports.iter().find_map(|i| i.strip_suffix(&suffix)) {
+        return Some(package.to_owned());
+    }
+    let mut wildcards = java
+        .imports
+        .iter()
+        .filter_map(|import| import.strip_suffix(".*"))
+        .filter(|package| !LIBRARIES.iter().any(|library| package.starts_with(library)));
+    match (wildcards.next(), wildcards.next()) {
+        (None, _) => Some(java.package.clone()),
+        (Some(package), None) => Some(package.to_owned()),
+        _ => None,
+    }
+}
+
 /// 实体的一个属性：字段，或只有 getter 时的 getter。
 pub struct Property {
     /// 声明它的类，可能是父类。
@@ -1143,6 +1190,7 @@ mod tests {
 #[cfg(test)]
 mod path_tests {
     use super::relative_path;
+    use super::{mapper_entity_package, parse_java};
 
     /// 宿主改开着的文件时不收绝对路径，搜索结果给的正是绝对路径。
     #[test]
@@ -1158,5 +1206,42 @@ mod path_tests {
             relative_path("C:/work/shop2/A.xml", root),
             "C:/work/shop2/A.xml"
         );
+    }
+
+    #[test]
+    fn the_package_of_an_entity_is_read_from_its_mapper() {
+        let package = |imports: &str, declaration: &str| {
+            let text =
+                format!("package a.sys.mapper;\n{imports}\npublic interface {declaration} {{}}");
+            mapper_entity_package(&parse_java(&text).unwrap())
+        };
+        let plus = "UserMapper extends BaseMapper<User>";
+        let some = |package: &str| Some(package.to_owned());
+        assert_eq!(
+            package("import a.sys.domain.User;", plus),
+            some("a.sys.domain")
+        );
+        assert_eq!(
+            package("import java.util.*;\nimport a.sys.po.*;", plus),
+            some("a.sys.po")
+        );
+        // 分不清来自哪一个。
+        assert_eq!(
+            package("import a.sys.po.*;\nimport a.sys.vo.*;", plus),
+            None
+        );
+        assert_eq!(
+            package("import java.util.List;", plus),
+            some("a.sys.mapper")
+        );
+        // 不用 MyBatis-Plus：import 里和接口同名的类。
+        let beside_vo = "import a.sys.domain.SysConfig;\nimport a.sys.domain.vo.ConfigVo;";
+        assert_eq!(package(beside_vo, "SysConfigMapper"), some("a.sys.domain"));
+        assert_eq!(
+            package("import a.sys.domain.vo.ConfigVo;", "LogMapper"),
+            None
+        );
+        // 公共父接口的 `T` 不是实体。
+        assert_eq!(package("", "BaseMapperX<T> extends BaseMapper<T>"), None);
     }
 }

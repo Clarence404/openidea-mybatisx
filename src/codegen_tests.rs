@@ -9,6 +9,7 @@ use crate::codegen::*;
 use crate::dialect::Dialect;
 use crate::java::parse_java;
 use crate::smartjpa::{self, annotation_sql_for, generate, mapping_for};
+use crate::templates;
 
 const MAPPER_PATH: &str = "/p/src/main/java/a/dao/OrderMapper.java";
 const XML_PATH: &str = "/p/src/main/resources/mapper/OrderMapper.xml";
@@ -1197,11 +1198,14 @@ fn an_existing_xml_elsewhere_is_used_and_bad_paths_write_nothing() {
         ..settings()
     };
     assert!(render_bundle(&project, &order, &outside).is_err());
-    let elsewhere = "/p/src/main/resources/mapper/order/OrderMapper.xml";
-    mock.add_file(
-        elsewhere,
-        "<mapper namespace=\"com.example.mapper.OrderMapper\"></mapper>",
-    );
+    let elsewhere = "src/main/resources/mapper/order/OrderMapper.xml";
+    // 搜索给的是绝对路径，页面上显示相对路径。宿主两种都认，这里只认登记过的写法。
+    for path in [&format!("/p/{elsewhere}"), elsewhere] {
+        mock.add_file(
+            path,
+            "<mapper namespace=\"com.example.mapper.OrderMapper\"></mapper>",
+        );
+    }
     let xml = file(&project, &order, &settings(), "xml");
     assert_eq!((xml.path.as_str(), xml.status), (elsewhere, "existing"));
 }
@@ -1299,6 +1303,243 @@ fn the_entity_of_another_table_is_not_touched() {
     // 引号和 schema 不影响比较。
     let own = USER.replace("\"t_user\"", "value = \"`T_USER`\", schema = \"app\"");
     assert_eq!(merged(&own, &[column("id", "bigint")]).status, "existing");
+}
+
+// ---------------------------------------------------------------- 沿用项目里已有的包和类
+
+/// 模块 `dir` 的设置，基础包 `base`，实体放在 `domain`。
+fn module(dir: &str, base: &str) -> GenSettings {
+    GenSettings {
+        module_dir: dir.into(),
+        base_package: base.into(),
+        entity_package: "domain".into(),
+        ..settings()
+    }
+}
+
+#[test]
+fn the_entity_goes_into_the_package_the_project_uses() {
+    let (_mock, project) = project();
+    let order = table(Dialect::MySql, "t_order", &[column("id", "bigint")]);
+    let shop = module("", "com.x.shop");
+    let file = |kind: &str| file(&project, &order, &shop, kind);
+    let entity = file("entity");
+    assert_eq!(entity.path, "src/main/java/com/x/shop/domain/Order.java");
+    assert!(entity.content.starts_with("package com.x.shop.domain;\n"));
+    let import = "import com.x.shop.domain.Order;\n";
+    for kind in ["mapper", "service", "serviceImpl", "controller"] {
+        let text = file(kind).content;
+        assert!(text.contains(import), "{kind}: {text}");
+    }
+    assert!(
+        file("xml")
+            .content
+            .contains("type=\"com.x.shop.domain.Order\"")
+    );
+    // 以前保存过的模板里写的是 `entity`，也跟着走。
+    let old = "package {{basePackage}}.{{mapperPackage}};\nimport {{basePackage}}.entity.{{entity}};\ninterface {{class}}Mapper {}\n";
+    templates::save("mapper", old).unwrap();
+    templates::save(
+        "entity",
+        "package {{basePackage}}.entity;\nclass {{class}} {}\n",
+    )
+    .unwrap();
+    assert!(file("mapper").content.contains(import));
+    assert!(
+        file("entity")
+            .content
+            .starts_with("package com.x.shop.domain;\n")
+    );
+}
+
+#[test]
+fn classes_the_module_already_has_are_used_where_they_are() {
+    let (mock, project) = project();
+    let dept = "common/src/main/java/com/x/common/domain/entity/Dept.java";
+    let controller = "system/src/main/java/com/x/system/controller/admin/DeptController.java";
+    let mapper = "system/src/main/java/com/x/system/mapper/DeptMapper.java";
+    for (path, text) in [
+        (
+            dept,
+            "package com.x.common.domain.entity;\n@Data\npublic class Dept {\n    private Long id;\n    private String title;\n}\n",
+        ),
+        // 不用 MyBatis-Plus 的项目：从 import 看出实体。
+        (
+            mapper,
+            "package com.x.system.mapper;\nimport com.x.common.domain.entity.Dept;\npublic interface DeptMapper {\n    Dept one(Long id);\n}\n",
+        ),
+        (
+            controller,
+            "package com.x.system.controller.admin;\npublic class DeptController {}\n",
+        ),
+        // 别的模块和测试代码里的不算。
+        (
+            "other/src/main/java/com/x/other/service/DeptService.java",
+            "package com.x.other.service;\npublic class DeptService {}\n",
+        ),
+        (
+            "system/src/test/java/com/x/system/DeptServiceImpl.java",
+            "package com.x.system;\nclass DeptServiceImpl {}\n",
+        ),
+    ] {
+        mock.add_file(path, text);
+    }
+    let columns = [
+        column("id", "bigint"),
+        column("title", "varchar(20)"),
+        column("leader", "varchar(20)"),
+    ];
+    let table = table(Dialect::MySql, "sys_dept", &columns);
+    let files = render_bundle(&project, &table, &module("system", "com.x.system")).unwrap();
+    let by_kind = |kind: &str| files.iter().find(|file| file.kind == kind).unwrap();
+    let at = |kind: &str| (by_kind(kind).path.as_str(), by_kind(kind).status);
+    assert_eq!(at("entity"), (dept, "merge"));
+    assert!(by_kind("entity").content.contains("private String leader;"));
+    assert_eq!(at("mapper"), (mapper, "existing"));
+    assert!(by_kind("mapper").content.contains("Dept one(Long id);"));
+    assert_eq!(at("controller"), (controller, "existing"));
+    let new = "system/src/main/java/com/x/system/service/DeptService.java";
+    assert_eq!(at("service"), (new, "new"));
+    let service = &by_kind("serviceImpl").content;
+    for import in [
+        "import com.x.common.domain.entity.Dept;\n",
+        "import com.x.system.mapper.DeptMapper;\n",
+        "import com.x.system.service.DeptService;\n",
+    ] {
+        assert!(service.contains(import), "{service}");
+    }
+    let xml = &by_kind("xml").content;
+    assert!(
+        xml.contains("type=\"com.x.common.domain.entity.Dept\""),
+        "{xml}"
+    );
+    mock.open_editor(
+        &format!("/p/{dept}"),
+        "java",
+        &project.read_file(dept).unwrap(),
+        &[(0, 0, 0, 0)],
+    );
+    apply_bundle(&project, &files, true).unwrap();
+    assert!(mock.editor_text().contains("leader"));
+    assert!(
+        !project
+            .exists("system/src/main/java/com/x/system/domain/Dept.java")
+            .unwrap()
+    );
+}
+
+#[test]
+fn an_entity_is_recognized_by_its_table_not_only_by_its_name() {
+    let (mock, project) = project();
+    let customer = "src/main/java/com/x/crm/po/Customer.java";
+    mock.add_file(
+        customer,
+        "package com.x.crm.po;\n@Data\n@TableName(\"t_customer\")\npublic class Customer {\n    private Long id;\n}\n",
+    );
+    mock.add_file(
+        "src/main/java/com/x/crm/dto/Order.java",
+        "package com.x.crm.dto;\npublic class Order {}\n",
+    );
+    let shop = module("", "com.x.shop");
+    let id = [column("id", "bigint")];
+    let found = file(
+        &project,
+        &table(Dialect::MySql, "t_customer", &id),
+        &shop,
+        "entity",
+    );
+    assert_eq!((found.path.as_str(), found.status), (customer, "existing"));
+    // 同名的 DTO 不是这张表的实体。
+    let order = table(Dialect::MySql, "t_order", &id);
+    let new = file(&project, &order, &shop, "entity");
+    assert_eq!(
+        (new.path.as_str(), new.status),
+        ("src/main/java/com/x/shop/domain/Order.java", "new")
+    );
+    // Mapper 用的实体可以叫别的名字。
+    mock.add_file(
+        "src/main/java/com/x/crm/po/OrderDO.java",
+        "package com.x.crm.po;\n@TableName(\"t_order\")\npublic class OrderDO {\n    private Long id;\n}\n",
+    );
+    mock.add_file(
+        "src/main/java/com/x/crm/dao/OrderMapper.java",
+        "package com.x.crm.dao;\nimport com.x.crm.po.OrderDO;\npublic interface OrderMapper extends BaseMapper<OrderDO> {}\n",
+    );
+    let service = file(&project, &order, &shop, "serviceImpl").content;
+    for part in [
+        "import com.x.crm.po.OrderDO;\n",
+        "import com.x.crm.dao.OrderMapper;\n",
+        "class OrderServiceImpl extends ServiceImpl<OrderMapper, OrderDO> implements OrderService",
+    ] {
+        assert!(service.contains(part), "{service}");
+    }
+    let controller = file(&project, &order, &shop, "controller").content;
+    assert!(
+        controller.contains("public OrderDO getById("),
+        "{controller}"
+    );
+    // 同名的 Mapper 属于另一张表时，生成出来的编译不了，什么都不写。
+    let other = table(Dialect::MySql, "sys_order", &id);
+    let error = render_bundle(&project, &other, &shop)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("t_order") && error.contains("sys_order"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_new_entity_joins_the_module_that_holds_the_entities() {
+    let (mock, project) = project();
+    let holds = |module: &str| {
+        mock.add_file(
+            &format!("/p/{module}src/main/java/com/x/admin/api/entity/User.java"),
+            "package com.x.admin.api.entity;\npublic class User {}\n",
+        );
+    };
+    let biz = GenSettings {
+        entity_package: "api.entity".into(),
+        ..module("biz", "com.x.admin")
+    };
+    let order = table(Dialect::MySql, "t_order", &[column("id", "bigint")]);
+    let path = |kind: &str| file(&project, &order, &biz, kind).path;
+    let class = "src/main/java/com/x/admin/api/entity/Order.java";
+    // 哪里都没有这个包：和 Mapper 一起。
+    assert_eq!(path("entity"), format!("biz/{class}"));
+    holds("api/");
+    assert_eq!(path("entity"), format!("api/{class}"));
+    assert_eq!(
+        path("mapper"),
+        "biz/src/main/java/com/x/admin/mapper/OrderMapper.java"
+    );
+    // 分不清是哪个模块，或者自己的模块里就有。
+    holds("other/");
+    assert_eq!(path("entity"), format!("biz/{class}"));
+}
+
+#[test]
+fn the_xml_uses_the_properties_of_an_existing_entity() {
+    let (_mock, project) = user_project(USER);
+    let columns = [
+        column("id", "bigint"),
+        column("user_name", "varchar(20)"),
+        column("extra", "varchar(20)"),
+        column("age", "int"),
+    ];
+    let user = table(Dialect::MySql, "t_user", &columns);
+    let xml = file(&project, &user, &settings(), "xml").content;
+    // 没有 userName 这个属性，写进 resultMap 启动就会报错。
+    assert!(xml.contains("<id column=\"id\" property=\"id\"/>"), "{xml}");
+    assert!(
+        xml.contains("<result column=\"user_name\" property=\"name\"/>"),
+        "{xml}"
+    );
+    assert!(
+        xml.contains("<result column=\"age\" property=\"age\"/>"),
+        "{xml}"
+    );
+    assert!(!xml.contains("property=\"extra\""), "{xml}");
 }
 
 #[test]

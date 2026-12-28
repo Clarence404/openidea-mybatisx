@@ -7,6 +7,7 @@ const DEFAULTS = {
   moduleDir: "",
   mapperDir: "src/main/resources/mapper",
   basePackage: "com.example",
+  entityPackage: "entity",
   mapperPackage: "mapper",
   author: "",
   useLombok: true,
@@ -68,7 +69,7 @@ function clearPreview() {
   state.activeFile = 0;
 }
 
-// 从已有的 Mapper 看出每个模块的包名、Mapper 子包和 XML 目录，选模块时一起填好。
+// 从已有的 Mapper 看出每个模块的包名、实体和 Mapper 的子包、XML 目录，选模块时一起填好。
 let modulesOf = null;
 let modules = [];
 function projectModules(snapshot) {
@@ -86,10 +87,11 @@ function projectModules(snapshot) {
     const at = `/${path}`.indexOf("/src/main/java/");
     if (at < 0) continue;
     const dir = path.slice(0, Math.max(0, at - 1));
-    const item = found.get(dir) || { dir, packages: new Map(), xmlDirs: new Map() };
+    const item = found.get(dir) || { dir, packages: new Map(), entities: [], xmlDirs: new Map() };
     found.set(dir, item);
     const name = mapper.fqn.slice(0, mapper.fqn.lastIndexOf("."));
     item.packages.set(name, (item.packages.get(name) || 0) + 1);
+    if (mapper.entityPackage) item.entities.push([name, mapper.entityPackage]);
     const xml = xmls.get(mapper.fqn);
     if (xml && (!dir || xml.startsWith(`${dir}/`))) {
       const xmlDir = xml.slice(dir ? dir.length + 1 : 0, xml.lastIndexOf("/"));
@@ -102,9 +104,18 @@ function projectModules(snapshot) {
       const name = most(item.packages);
       const cut = name.search(/\.(dao|mapper|mappers|repository)(\.|$)/);
       const at = cut < 0 ? name.lastIndexOf(".") : cut;
+      const basePackage = name.slice(0, Math.max(0, at));
+      // 公共模块里的实体（`common.core.domain`）不在基础包下，新实体不放那里。
+      const entities = new Map();
+      for (const [from, entity] of item.entities) {
+        if (from !== name || !entity.startsWith(`${basePackage}.`)) continue;
+        const sub = entity.slice(basePackage.length + 1);
+        entities.set(sub, (entities.get(sub) || 0) + 1);
+      }
       return {
         dir: item.dir,
-        basePackage: name.slice(0, Math.max(0, at)),
+        basePackage,
+        entityPackage: most(entities),
         mapperPackage: name.slice(at + 1),
         mapperDir: most(item.xmlDirs),
       };
@@ -116,17 +127,18 @@ function projectModules(snapshot) {
 function useModule(item) {
   state.settings.moduleDir = item.dir;
   state.settings.basePackage = item.basePackage || state.settings.basePackage;
+  state.settings.entityPackage = item.entityPackage || DEFAULTS.entityPackage;
   state.settings.mapperPackage = item.mapperPackage || DEFAULTS.mapperPackage;
   state.settings.mapperDir = item.mapperDir || DEFAULTS.mapperDir;
 }
 
-// Mapper 都在一个子目录里（比如 backend/）时没有别的可选，直接填好；在设置里改过的值不动。
+// 只有一个模块（根目录，或 backend/ 这样的子目录）时没有别的可选，直接填好；在设置里改过的值不动。
 function useOnlyModule(snapshot) {
   const all = projectModules(snapshot);
-  if (all.length !== 1 || !all[0].dir || state.settings.moduleDir.trim()) return;
+  if (all.length !== 1 || state.settings.moduleDir.trim()) return;
   const before = { ...state.settings };
   useModule(all[0]);
-  for (const key of ["basePackage", "mapperPackage", "mapperDir"]) {
+  for (const key of ["basePackage", "entityPackage", "mapperPackage", "mapperDir"]) {
     if (before[key] !== DEFAULTS[key]) state.settings[key] = before[key];
   }
 }
@@ -383,6 +395,7 @@ function settingsCard(zh, appState) {
         }
         ${field("moduleDir", text(zh, "模块目录（多模块项目必填）", "Module directory"), state.settings.moduleDir)}
         ${field("basePackage", text(zh, "基础包名", "Base package"), state.settings.basePackage)}
+        ${field("entityPackage", text(zh, "实体子包", "Entity package"), state.settings.entityPackage)}
         ${field("mapperPackage", text(zh, "Mapper 子包", "Mapper package"), state.settings.mapperPackage)}
         ${field("mapperDir", text(zh, "Mapper XML 目录", "Mapper XML dir"), state.settings.mapperDir)}
         ${field("author", text(zh, "作者", "Author"), state.settings.author)}
@@ -449,8 +462,8 @@ function previewCard(zh, appState) {
       </div>
       <div class="mb-empty">${text(
         zh,
-        "先预览，再生成。只创建缺少的文件；已有的实体只补上缺的字段，其他已有文件不动。",
-        "Preview, then generate. Only missing files are created; an existing entity only gets the fields it lacks, and other existing files are left alone.",
+        "先预览，再生成。只创建缺少的文件；已有的实体（在别的包里也算）只补上缺的字段，其他已有文件不动。",
+        "Preview, then generate. Only missing files are created; an existing entity, in whatever package, only gets the fields it lacks, and other existing files are left alone.",
       )}</div>
       ${noModule ? `<div class="mb-notice">${escapeHtml(moduleNotice(zh, appState))}</div>` : ""}
       ${merges ? `<div class="mb-notice">${text(zh, "已有实体，点「生成」会往里面补字段，请先看清楚预览。", "The entity exists: Generate adds the missing fields to it. Check the preview first.")}</div>` : ""}
