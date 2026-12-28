@@ -1795,7 +1795,21 @@ fn ensure_configs(configs: &[SqlConfig]) -> Result<(), Error> {
 const SOURCE_NAME_PREFIX: &str = "MyBatisX / ";
 /// 环境名是这些时按生产处理：数据是真的，或者和生产共用。
 const PRODUCTION_ENVIRONMENTS: &[&str] = &[
-    "release", "online", "live", "pro", "pre", "stg", "stage", "staging", "gray", "grey",
+    "release",
+    "online",
+    "live",
+    "pro",
+    "pre",
+    "stg",
+    "stage",
+    "staging",
+    "gray",
+    "grey",
+    "formal",
+    "official",
+    "shengchan",
+    "zhengshi",
+    "yufa",
 ];
 const IGNORED_DIRS: &[&str] = &[
     "target",
@@ -2283,8 +2297,10 @@ fn parse_config_file(path: &str, relative: &str, text: &str) -> ParsedConfigFile
     let mut wanted = active_profiles.unwrap_or_default();
     wanted.extend(profile.clone());
     let (mut values, mut selected) = merge_documents(&documents, &shared, |expression| {
-        // 什么都没激活时 `!dev` 也成立，但不激活 dev 的多半是生产。
-        !wanted.is_empty() && profile_expression_matches(expression, &wanted)
+        // 什么都没激活时，`!prod` 的段照样用：被它换掉的数据源只有生产在用。
+        // `!dev` 也成立，但不激活 dev 的多半是生产。
+        excludes_only_production(expression)
+            || (!wanted.is_empty() && profile_expression_matches(expression, &wanted))
     });
     // 不知道激活哪个环境，公共部分又没有数据源（或者混着生产的段）：只取一个环境的，优先 dev。
     // 几个环境合在一起会变成最后一段说了算。
@@ -2296,8 +2312,9 @@ fn parse_config_file(path: &str, relative: &str, text: &str) -> ParsedConfigFile
             .filter_map(|expression| Some((development_rank(&expression)?, expression)))
             .min_by_key(|(rank, _)| *rank);
         if let Some((_, chosen)) = chosen {
-            (values, selected) =
-                merge_documents(&documents, &shared, |expression| expression == chosen);
+            (values, selected) = merge_documents(&documents, &shared, |expression| {
+                expression == chosen || excludes_only_production(expression)
+            });
         }
     }
     let production = is_production_path(relative)
@@ -2475,8 +2492,6 @@ fn doc_on_profile(values: &BTreeMap<String, String>) -> Option<String> {
     ]
     .iter()
     .find_map(|key| listed_value(values, key).filter(|value| !value.is_empty()))
-    // `!prod` 的段等于公共部分：被它换掉的数据源，只有生产在用。
-    .filter(|expression| !excludes_only_production(expression))
 }
 
 /// `!prod`、`!prod & !uat`：除了生产都成立。
@@ -5571,6 +5586,26 @@ mod tests {
     }
 
     #[test]
+    fn production_is_also_known_by_other_names() {
+        for name in [
+            "formal",
+            "official",
+            "shengchan",
+            "zhengshi",
+            "yufa",
+            "formal2",
+        ] {
+            assert!(
+                hosts(&format!("application-{name}.yml"), SOME_SOURCE).is_empty(),
+                "{name}"
+            );
+        }
+        // 模块名里有这些词不算。
+        let module = "official-account/src/main/resources/application-dev.yml";
+        assert_eq!(found("/project", &[(module, SOME_SOURCE)]).len(), 1);
+    }
+
+    #[test]
     fn a_production_profile_is_seen_behind_a_byte_order_mark() {
         let yml = format!("\u{feff}{SOME_SOURCE}  profiles:\n    active: prod\n");
         assert!(hosts("application.yml", &yml).is_empty());
@@ -5609,9 +5644,12 @@ mod tests {
         for condition in ["!dev", "!prod | !uat"] {
             assert_eq!(with(condition, team), ["some-db"], "{condition}");
         }
-        // 另外还有生产的段：公共部分是不是生产在用，照样说不清。
-        let production = "---\nspring:\n  config:\n    activate:\n      on-profile: prod\n";
-        assert!(with("!prod", &format!("  a: 1\n{production}")).is_empty());
+        // 最常见的是成对写：`prod` 一段，`!prod` 一段。
+        let production = "---\nspring:\n  config:\n    activate:\n      on-profile: prod\n  datasource:\n    url: jdbc:mysql://real-db:3306/app\n";
+        for condition in ["!prod", "!prod & !uat"] {
+            let pair = with(condition, &format!("{team}{production}"));
+            assert_eq!(pair, ["team-db"], "{condition}");
+        }
     }
 
     #[test]
