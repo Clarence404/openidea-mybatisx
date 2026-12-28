@@ -8,6 +8,7 @@ use openidea_plugin::{
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::project::relative_path;
 use crate::sql_preview::{SqlDialect, render_with_mapper_for_dialect};
 use crate::xml::{MapperXml, XmlNode, param_refs, parse_mapper};
 
@@ -2371,21 +2372,6 @@ fn normalized_parent(path: &str) -> String {
         .rsplit_once('/')
         .map(|(directory, _)| directory.to_owned())
         .unwrap_or_default()
-}
-
-fn relative_path(path: &str, root: &str) -> String {
-    let path = path.replace('\\', "/");
-    let root = root.replace('\\', "/");
-    let root = root.trim_end_matches('/');
-    if !root.is_empty()
-        && let Some(rest) = path.strip_prefix(root)
-    {
-        let rest = rest.trim_start_matches('/');
-        if !rest.is_empty() {
-            return rest.to_owned();
-        }
-    }
-    path
 }
 
 fn parse_config_documents(path: &str, text: &str) -> Vec<BTreeMap<String, String>> {
