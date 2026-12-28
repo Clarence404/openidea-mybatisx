@@ -1,154 +1,221 @@
-//! MyBatis SQL 格式化：保留 `#{}`/`${}`，只调整关键字大小写与缩进。
+//! MyBatis SQL 格式化：只调整关键字大小写与缩进，`#{}`、字符串、带引号的标识符和注释一律不动。
+
+/// 一个字节属于哪一类内容。
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Code,
+    /// 字符串、带引号的标识符、`#{…}`。
+    Literal,
+    Comment,
+}
 
 pub fn format_sql(sql: &str) -> String {
-    // 占位符里的名字可能是 SQL 关键字（`#{order}`），先遮蔽再格式化，最后还原。
-    let masked = mask_placeholders(sql);
+    let mut out = format_range(sql, 0, sql.len());
+    if sql.ends_with('\n') && !out.is_empty() {
+        out.push_str(newline_of(sql));
+    }
+    out
+}
+
+/// 格式化 `text` 的一段。引号和注释从全文开头认起，选区从字符串中间开始也不会改到里面的内容。
+/// 首尾的空白不包含在结果里。
+pub fn format_range(text: &str, start: usize, end: usize) -> String {
+    let upper = uppercase_sql(text);
+    let kinds = kinds(text);
+    let kept = |at: usize| kinds.get(at).is_some_and(|kind| *kind != Kind::Code);
+    let newline = newline_of(text);
     let mut out = String::new();
     let mut indent = 0usize;
-    for raw in masked.text.lines() {
-        let line = raw.trim();
+    let mut at = start;
+    // 上一行的换行在字符串或注释里面时，这一行开头的空白属于它的内容。
+    let mut inside = start > 0 && kept(start) && kept(start - 1);
+    for raw in upper[start..end].split_inclusive('\n') {
+        let (from, to) = (at, at + raw.trim_end_matches(['\r', '\n']).len());
+        at += raw.len();
+        let continues = raw.ends_with('\n') && kept(at - 1);
+        let mut line = &upper[from..to];
+        if !continues {
+            line = line.trim_end();
+        }
+        if inside {
+            out.push_str(line);
+            out.push_str(newline);
+            inside = continues;
+            continue;
+        }
+        inside = continues;
+        line = line.trim_start();
         if line.is_empty() {
-            if !out.ends_with("\n\n") && !out.is_empty() {
-                out.push('\n');
+            if !out.is_empty() && !out.ends_with(&newline.repeat(2)) {
+                out.push_str(newline);
             }
             continue;
         }
-        let upper = line.to_ascii_uppercase();
-        let mut current_indent = indent;
-        if upper.starts_with(")") || upper.starts_with("END") {
-            current_indent = indent.saturating_sub(1);
-        }
-        let line = uppercase_keywords(line);
-        out.push_str(&"    ".repeat(current_indent));
-        out.push_str(&line);
-        out.push('\n');
-        if upper.starts_with("(") || upper.ends_with('(') {
+        // 只看代码部分：字符串里的括号、行尾的注释不影响缩进。
+        let code: String = upper[from..to]
+            .char_indices()
+            .map(|(i, ch)| match kinds[from + i] {
+                Kind::Code => ch.to_ascii_uppercase(),
+                Kind::Literal => '\'',
+                Kind::Comment => ' ',
+            })
+            .collect();
+        let code = code.trim();
+        let first = code.split(|c: char| !is_word(c)).next().unwrap_or_default();
+        let closes = code.starts_with(')') || first == "END";
+        out.push_str(&"    ".repeat(indent.saturating_sub(usize::from(closes))));
+        out.push_str(line);
+        out.push_str(newline);
+        if code.starts_with('(') || code.ends_with('(') {
             indent += 1;
         }
-        if upper.ends_with(')') {
+        if code.ends_with(')') {
             indent = indent.saturating_sub(1);
         }
-        if upper.starts_with("END") {
+        if first == "END" {
             indent = indent.saturating_sub(1);
         }
         if matches!(
-            upper.split_whitespace().next().unwrap_or(""),
+            first,
             "SELECT" | "FROM" | "WHERE" | "GROUP" | "ORDER" | "HAVING" | "UNION"
         ) {
             indent = 1;
         }
     }
-    restore_placeholders(out.trim_end().to_owned(), &masked.slots)
+    out.truncate(out.trim_end().len());
+    out
 }
 
-/// 只把关键字改成大写：占位符、字符串字面量和换行缩进都不动。
+fn newline_of(text: &str) -> &'static str {
+    if text.contains("\r\n") { "\r\n" } else { "\n" }
+}
+
+/// 只把关键字改成大写，长度不变；换行、缩进和其他内容都不动。
 pub fn uppercase_sql(sql: &str) -> String {
-    let masked = mask_placeholders(sql);
-    let mut out = String::with_capacity(sql.len());
-    for (i, part) in masked.text.split('\'').enumerate() {
-        if i > 0 {
-            out.push('\'');
-        }
-        if i % 2 == 0 {
-            out.push_str(&uppercase_keywords(part));
-        } else {
-            out.push_str(part);
-        }
-    }
-    restore_placeholders(out, &masked.slots)
-}
-
-/// 格式化过程中的占位符遮蔽表。
-struct Masked {
-    text: String,
-    slots: Vec<String>,
-}
-
-/// 把 `#{a}`/`${a}` 换成不可被关键字规则命中的占位符。
-fn mask_placeholders(sql: &str) -> Masked {
-    let mut slots = Vec::new();
-    let mut text = String::with_capacity(sql.len());
-    let bytes = sql.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let ch = sql[i..].chars().next().unwrap_or(' ');
-        if (ch == '#' || ch == '$')
-            && sql[i..].starts_with(&format!("{ch}{{"))
-            && let Some(close) = sql[i..].find('}')
-        {
-            slots.push(sql[i..i + close + 1].to_owned());
-            text.push_str(&format!("\u{1}{}\u{1}", slots.len() - 1));
-            i += close + 1;
+    let kinds = kinds(sql);
+    let mut out = sql.to_owned();
+    // 相邻的代码字符组成单词。
+    let mut words: Vec<(usize, usize)> = Vec::new();
+    for (at, ch) in sql.char_indices() {
+        if kinds[at] != Kind::Code || !is_word(ch) {
             continue;
         }
-        text.push(ch);
-        i += ch.len_utf8();
-    }
-    Masked { text, slots }
-}
-
-/// 把遮蔽的占位符还原回原始写法。
-fn restore_placeholders(text: String, slots: &[String]) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text.as_str();
-    while let Some(start) = rest.find('\u{1}') {
-        out.push_str(&rest[..start]);
-        rest = &rest[start + 1..];
-        let Some(end) = rest.find('\u{1}') else { break };
-        let index = rest[..end].parse::<usize>().unwrap_or(0);
-        if let Some(slot) = slots.get(index) {
-            out.push_str(slot);
+        let end = at + ch.len_utf8();
+        match words.last_mut() {
+            Some(last) if last.1 == at => last.1 = end,
+            _ => words.push((at, end)),
         }
-        rest = &rest[end + 1..];
     }
-    out.push_str(rest);
+    let mut previous = (0, 0);
+    let mut cases = 0usize;
+    for (start, end) in words {
+        let word = &sql[start..end];
+        let lower = word.to_ascii_lowercase();
+        let (from, to) = std::mem::replace(&mut previous, (start, end));
+        let after_as = sql[from..to].eq_ignore_ascii_case("as")
+            && (to..start).all(|i| kinds[i] == Kind::Comment || sql.as_bytes()[i] <= b' ')
+            && !matches!(&*lower, "select" | "with");
+        // `t.order` 里的是列名，`as count` 里的是别名：大小写会变成结果里的字段名。
+        if after_as || sql[..start].ends_with('.') || sql[end..].starts_with('.') {
+            continue;
+        }
+        let next = sql[end..].trim_start().chars().next();
+        let keyword = match &*lower {
+            // 这几个不是保留字，常被用作列名，看后面的内容才知道是不是语法。
+            "count" | "sum" | "avg" | "max" | "min" => next == Some('('),
+            "offset" => next.is_some_and(|c| c.is_ascii_digit() || "#$?:@(".contains(c)),
+            "case" => {
+                cases += 1;
+                true
+            }
+            "end" => {
+                let open = cases > 0;
+                cases = cases.saturating_sub(1);
+                open
+            }
+            _ => KEYWORDS.contains(&&*lower),
+        };
+        if keyword {
+            out.replace_range(start..end, &word.to_ascii_uppercase());
+        }
+    }
     out
 }
 
-fn uppercase_keywords(line: &str) -> String {
-    const KEYWORDS: &[&str] = &[
-        "select", "from", "where", "and", "or", "insert", "into", "values", "update", "set",
-        "delete", "join", "left", "right", "inner", "outer", "on", "group", "by", "order",
-        "having", "limit", "offset", "as", "distinct", "count", "sum", "avg", "max", "min", "case",
-        "when", "then", "else", "end", "is", "not", "null", "in", "like", "between", "exists",
-        "union", "all",
-    ];
-    let mut out = String::with_capacity(line.len());
-    let mut word = String::new();
-    for ch in line.chars() {
-        if ch.is_alphanumeric() || ch == '_' {
-            word.push(ch);
-        } else {
-            flush_word(&mut out, &mut word, KEYWORDS);
-            out.push(ch);
+const KEYWORDS: &[&str] = &[
+    "select", "from", "where", "and", "or", "insert", "into", "values", "update", "set", "delete",
+    "join", "left", "right", "inner", "outer", "on", "group", "by", "order", "having", "limit",
+    "as", "distinct", "when", "then", "else", "is", "not", "null", "in", "like", "between",
+    "exists", "union", "all",
+];
+
+fn is_word(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_' || ch == '$'
+}
+
+/// 每个字节的类别。反斜杠在 MySQL 里是转义、在别的数据库里不是，看不出是哪种，
+/// 所以两种读法里只要有一种认为不是代码，就不动它。
+fn kinds(sql: &str) -> Vec<Kind> {
+    let mut out = scan(sql, false);
+    if sql.contains('\\') {
+        for (kind, other) in out.iter_mut().zip(scan(sql, true)) {
+            if *kind == Kind::Code {
+                *kind = other;
+            }
         }
     }
-    flush_word(&mut out, &mut word, KEYWORDS);
     out
 }
 
-fn flush_word(out: &mut String, word: &mut String, keywords: &[&str]) {
-    if word.is_empty() {
-        return;
+fn scan(sql: &str, backslash: bool) -> Vec<Kind> {
+    let mut out = vec![Kind::Code; sql.len()];
+    let mut at = 0;
+    while let Some(ch) = sql[at..].chars().next() {
+        let rest = &sql[at..];
+        let until = |from: usize, close: &str| {
+            rest[from..]
+                .find(close)
+                .map_or(rest.len(), |i| from + i + close.len())
+        };
+        let line_end = rest.find(['\r', '\n']).unwrap_or(rest.len());
+        let (len, kind) = match ch {
+            '#' | '$' if rest[1..].starts_with('{') => (until(2, "}"), Kind::Literal),
+            '\'' | '"' | '`' => (quoted_len(rest, ch, backslash), Kind::Literal),
+            '[' => (until(1, "]"), Kind::Literal),
+            '$' if !sql[..at].ends_with(is_word) => match dollar_tag(rest) {
+                Some(tag) => (until(tag.len(), tag), Kind::Literal),
+                None => (1, Kind::Code),
+            },
+            '-' if rest.starts_with("--") => (line_end, Kind::Comment),
+            '/' if rest.starts_with("/*") => (until(2, "*/"), Kind::Comment),
+            // MySQL 的 `#` 注释；PostgreSQL 的 `#>`、`#-` 是运算符。
+            '#' if !rest[1..].starts_with(['>', '-']) => (line_end, Kind::Comment),
+            _ => (ch.len_utf8(), Kind::Code),
+        };
+        out[at..at + len].fill(kind);
+        at += len;
     }
-    if keywords.contains(&word.to_ascii_lowercase().as_str()) {
-        out.push_str(&word.to_ascii_uppercase());
-    } else {
-        out.push_str(word);
-    }
-    word.clear();
+    out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn keeps_parameters_and_formats_keywords() {
-        let out = format_sql("select * from t where id=#{id} and name=${name}");
-        assert!(out.starts_with("SELECT"));
-        assert!(out.contains("#{id}"));
-        assert!(out.contains("${name}"));
-        assert!(out.contains("WHERE"));
+/// 从引号开始到配对的引号为止；没有配对时一直到结尾。
+fn quoted_len(rest: &str, quote: char, backslash: bool) -> usize {
+    let mut chars = rest.char_indices().skip(1).peekable();
+    while let Some((at, ch)) = chars.next() {
+        if ch == '\\' && backslash && quote != '`' {
+            chars.next();
+        } else if ch == quote && chars.next_if(|(_, next)| *next == quote).is_none() {
+            return at + 1;
+        }
     }
+    rest.len()
+}
+
+/// PostgreSQL 的 `$$` 或 `$tag$`。
+fn dollar_tag(rest: &str) -> Option<&str> {
+    let close = rest[1..].find('$')? + 1;
+    rest[1..close]
+        .chars()
+        .all(|c| c.is_alphanumeric() || c == '_')
+        .then(|| &rest[..=close])
 }

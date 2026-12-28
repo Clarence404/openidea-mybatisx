@@ -5,7 +5,7 @@ use openidea_plugin::language_features::{
 use openidea_plugin::{Error, Range, TextEdit, text};
 
 use crate::features;
-use crate::format::format_sql;
+use crate::format::{format_range, format_sql, uppercase_sql};
 use crate::xml::parse_mapper;
 
 #[derive(Default)]
@@ -20,6 +20,7 @@ impl LanguageFeatures for MybatisLanguage {
     ) -> Result<Vec<TextEdit>, Error> {
         match doc.language.as_str() {
             "sql" => {
+                let whole = range.is_none();
                 let target = range.unwrap_or_else(|| {
                     Range::new(
                         Default::default(),
@@ -33,7 +34,22 @@ impl LanguageFeatures for MybatisLanguage {
                     return Ok(Vec::new());
                 };
                 let source = &doc.text[start..end];
-                let formatted = format_sql(source);
+                let formatted = if whole {
+                    format_sql(source)
+                } else {
+                    // 选区首尾的空白（常带着最后一行的换行）要留下，否则会和旁边的文字粘在一起。
+                    let from = start + source.len() - source.trim_start().len();
+                    let to = start + source.trim_end().len();
+                    if from >= to {
+                        return Ok(Vec::new());
+                    }
+                    format!(
+                        "{}{}{}",
+                        &doc.text[start..from],
+                        format_range(&doc.text, from, to),
+                        &doc.text[to..end]
+                    )
+                };
                 if formatted == source {
                     return Ok(Vec::new());
                 }
@@ -74,19 +90,53 @@ fn format_mapper_xml(doc: &Document) -> Vec<TextEdit> {
     };
     let mut edits = Vec::new();
     for stmt in &xml.statements {
-        for (start, end) in sql_ranges(&doc.text[stmt.start..stmt.end]) {
-            let (start, end) = (stmt.start + start, stmt.start + end);
-            let source = &doc.text[start..end];
-            let formatted = crate::format::uppercase_sql(source);
+        let body = &doc.text[stmt.start..stmt.end];
+        let ranges = sql_ranges(body);
+        // 整条语句一起看：字符串可能从标签前面开始、到标签后面才结束。标签换成空白，长度不变。
+        let mut plain = blank(body);
+        for &(start, end) in &ranges {
+            plain.replace_range(start..end, &body[start..end]);
+        }
+        let plain = plain
+            .replace("&apos;", "'     ")
+            .replace("&quot;", "\"     ");
+        let upper = uppercase_sql(&plain);
+        for (start, end) in ranges {
+            let source = &body[start..end];
+            // 只搬大小写的变化，实体仍按原来的写法。
+            let formatted: String = source
+                .char_indices()
+                .map(|(i, ch)| {
+                    let at = start + i;
+                    if plain.as_bytes()[at] == upper.as_bytes()[at] {
+                        ch
+                    } else {
+                        ch.to_ascii_uppercase()
+                    }
+                })
+                .collect();
             if formatted != source {
                 edits.push(TextEdit {
-                    range: crate::text::range(&doc.text, start, end),
+                    range: crate::text::range(&doc.text, stmt.start + start, stmt.start + end),
                     text: formatted,
                 });
             }
         }
     }
     edits
+}
+
+/// 同样长度的空白，只保留换行。
+fn blank(text: &str) -> String {
+    text.bytes()
+        .map(|b| {
+            if matches!(b, b'\r' | b'\n') {
+                b as char
+            } else {
+                ' '
+            }
+        })
+        .collect()
 }
 
 /// 标签之间的 SQL 文本；标签、注释和 CDATA 的边界不算。
