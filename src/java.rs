@@ -10,18 +10,52 @@ pub struct Annotation {
 }
 
 impl Annotation {
+    /// 注解的值：`("x")`、`(value = "x")` 或 `(name = "x")`；`fill = …` 这类设置不是值。
     pub fn value(&self) -> Option<&str> {
-        let args = self.args.trim();
-        if args.is_empty() {
-            return None;
-        }
-        let first = args.split(',').next()?.trim();
-        if first.contains('=') {
-            let (_, value) = first.split_once('=')?;
-            return Some(trim_literal(value.trim()));
-        }
-        Some(trim_literal(first))
+        self.arg("value")
+            .or_else(|| self.arg("name"))
+            .filter(|value| !value.is_empty())
     }
+
+    /// 按名字取一个参数；没写名字的那个就是 `value`。
+    pub fn arg(&self, name: &str) -> Option<&str> {
+        split_arguments(&self.args).into_iter().find_map(|part| {
+            let part = part.trim();
+            let (key, value) = match part.split_once('=') {
+                Some((key, value)) if is_identifier(key.trim()) => (key.trim(), value),
+                _ => ("value", part),
+            };
+            (key == name).then(|| trim_literal(value))
+        })
+    }
+}
+
+fn is_identifier(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+}
+
+/// 按顶层逗号拆开注解参数；字符串、括号里的逗号不算。
+fn split_arguments(args: &str) -> Vec<&str> {
+    let masked = mask_java(args);
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut from = 0;
+    for (at, ch) in masked.char_indices() {
+        match ch {
+            '(' | '{' | '[' => depth += 1,
+            ')' | '}' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(&args[from..at]);
+                from = at + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&args[from..]);
+    out
 }
 
 fn trim_literal(value: &str) -> &str {
@@ -156,7 +190,12 @@ pub struct JavaType {
     pub name_start: usize,
     pub name_end: usize,
     pub annotations: Vec<Annotation>,
+    /// 父类和接口的简单类名。
     pub supertypes: Vec<String>,
+    /// 类的父类，按源码的写法（可能带包名），不含泛型参数。
+    pub superclass: Option<String>,
+    /// import 的全限定名，`a.b.*` 原样保留；不含静态导入。
+    pub imports: Vec<String>,
     pub base_mapper_entity: Option<String>,
     pub methods: Vec<Method>,
     pub fields: Vec<Field>,
@@ -168,10 +207,23 @@ pub struct JavaType {
 
 impl JavaType {
     pub fn is_mapper(&self) -> bool {
-        self.looks_like_mapper()
-            || self.annotations.iter().any(|a| a.name == "Mapper")
-            || self.base_mapper_entity.is_some()
+        if self.base_mapper_entity.is_some()
             || self.supertypes.iter().any(|s| s.ends_with("BaseMapper"))
+        {
+            return true;
+        }
+        // MapStruct 的注解也叫 `@Mapper`，接口也常放在 mapper 包里。
+        if self
+            .imports
+            .iter()
+            .any(|i| i == "org.mapstruct.Mapper" || i == "org.mapstruct.*")
+        {
+            return false;
+        }
+        // Spring Data 的 `JpaRepository` 等也常叫 Dao、放在 dao 包里。
+        self.annotations.iter().any(|a| a.name == "Mapper")
+            || (self.looks_like_mapper()
+                && !self.supertypes.iter().any(|s| s.ends_with("Repository")))
     }
 
     /// 用 `@MapperScan` 注册的接口自己没有任何标记，只能看名字和包名。
@@ -208,12 +260,44 @@ pub fn parse_java(text: &str) -> Option<JavaType> {
     let body_end = find_matching(&masked, body_open, '{', '}')?;
     let header_start = member_start(&masked, keyword_at);
     let annotations = parse_annotations(text, &masked, header_start, body_open);
-    let supertypes = parse_supertypes(
-        &masked[body_open.min(masked.len())..body_open.min(masked.len())],
-        &masked[header_start..body_open],
+    let (type_params_end, components) = if kind == "record" {
+        let after = skip_type_params(&masked, name_end);
+        match find_matching(&masked, after, '(', ')') {
+            Some(close) if masked[after..].starts_with('(') => {
+                (close + 1, parse_params(text, &masked, after + 1, close))
+            }
+            _ => (after, Vec::new()),
+        }
+    } else {
+        (skip_type_params(&masked, name_end), Vec::new())
+    };
+    let header = &masked[type_params_end.min(body_open)..body_open];
+    let parents = parse_supertypes(header);
+    let superclass = parents
+        .iter()
+        .find(|parent| parent.keyword == "extends" && kind == "class")
+        .map(|parent| parent.name.to_owned());
+    let base_mapper_entity = parents
+        .iter()
+        .find_map(|parent| mapped_entity(parent, &name));
+    let supertypes = parents
+        .iter()
+        .map(|parent| simple_name(parent.name).to_owned())
+        .collect();
+    let (methods, mut fields) = parse_members(text, &masked, body_open, body_end);
+    // record 的组件就是它的字段；体内只能再写静态字段。
+    fields.splice(
+        0..0,
+        components.into_iter().map(|c| Field {
+            name: c.name,
+            ty: c.ty,
+            annotations: c.annotations,
+            start: c.start,
+            end: c.end,
+            name_start: c.name_start,
+            name_end: c.name_end,
+        }),
     );
-    let base_mapper_entity = find_generic(&masked[header_start..body_open], "BaseMapper");
-    let (methods, fields) = parse_members(text, &masked, body_open, body_end);
     let fqn = if package.is_empty() {
         name.clone()
     } else {
@@ -228,12 +312,25 @@ pub fn parse_java(text: &str) -> Option<JavaType> {
         name_end,
         annotations,
         supertypes,
+        superclass,
+        imports: parse_imports(&masked[..header_start]),
         base_mapper_entity,
         methods,
         fields,
         body_start: body_open,
         body_end,
     })
+}
+
+fn parse_imports(masked: &str) -> Vec<String> {
+    masked
+        .split(';')
+        .filter_map(|statement| {
+            let name = statement.trim().strip_prefix("import")?;
+            let name = name.strip_prefix(char::is_whitespace)?.trim();
+            (!name.starts_with("static ")).then(|| name.to_owned())
+        })
+        .collect()
 }
 
 fn parse_package(masked: &str) -> Option<String> {
@@ -287,12 +384,16 @@ fn find_type_keyword(masked: &str) -> Option<(&'static str, usize)> {
 
 fn find_body_open(masked: &str, mut i: usize) -> Option<usize> {
     let mut angle = 0i32;
+    // record 的组件可以带 `@Size({…})`。
+    let mut parens = 0i32;
     while i < masked.len() {
         let ch = masked[i..].chars().next()?;
         match ch {
             '<' => angle += 1,
             '>' => angle -= 1,
-            '{' if angle <= 0 => return Some(i),
+            '(' => parens += 1,
+            ')' => parens -= 1,
+            '{' if angle <= 0 && parens <= 0 => return Some(i),
             ';' if angle <= 0 => return None,
             _ => {}
         }
@@ -301,38 +402,104 @@ fn find_body_open(masked: &str, mut i: usize) -> Option<usize> {
     None
 }
 
-fn parse_supertypes(_body: &str, header: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for keyword in ["extends", "implements"] {
-        if let Some(at) = header.find(keyword) {
-            let rest = &header[at + keyword.len()..];
-            let end = rest.find('{').unwrap_or(rest.len());
-            for part in split_top_level(&rest[..end], ',') {
-                let name = part.trim().split('<').next().unwrap_or("").trim();
-                if !name.is_empty() {
-                    out.push(name.rsplit('.').next().unwrap_or(name).to_owned());
+/// 父类型在源码里的写法。
+struct Parent<'a> {
+    keyword: &'static str,
+    /// 可能带包名，不含泛型参数。
+    name: &'a str,
+    /// 泛型参数，不含尖括号。
+    args: &'a str,
+}
+
+/// 跳过类型名后面的 `<T extends A>`。
+fn skip_type_params(masked: &str, name_end: usize) -> usize {
+    let at = skip_ws(masked, name_end);
+    if !masked[at..].starts_with('<') {
+        return at;
+    }
+    find_matching(masked, at, '<', '>').map_or(at, |close| skip_ws(masked, close + 1))
+}
+
+/// 类型名和它的类型参数之后、`{` 之前的部分里的父类型。
+fn parse_supertypes(header: &str) -> Vec<Parent<'_>> {
+    let mut words = Vec::new();
+    let mut depth = 0i32;
+    let mut from = 0;
+    for (at, ch) in header.char_indices() {
+        match ch {
+            '<' => depth += 1,
+            '>' => depth -= 1,
+            _ => {}
+        }
+        if ch.is_whitespace() || ch == ',' {
+            if depth <= 0 {
+                words.push((from, at));
+            }
+            if depth <= 0 {
+                from = at + ch.len_utf8();
+            }
+        }
+    }
+    words.push((from, header.len()));
+    let mut keyword = "";
+    let mut out: Vec<Parent> = Vec::new();
+    for (from, to) in words {
+        let word = header[from..to].trim();
+        match word {
+            "" => {}
+            "extends" => keyword = "extends",
+            "implements" => keyword = "implements",
+            "permits" => keyword = "",
+            _ if keyword.is_empty() => {}
+            _ => {
+                let (name, args) = word.split_once('<').unwrap_or((word, ""));
+                let args = args.strip_suffix('>').unwrap_or(args);
+                // `BaseMapper <User>`：泛型参数和名字之间有空格。
+                if name.is_empty() {
+                    if let Some(last) = out.last_mut() {
+                        last.args = args;
+                    }
+                    continue;
                 }
+                out.push(Parent {
+                    keyword,
+                    name,
+                    args,
+                });
             }
         }
     }
     out
 }
 
-fn find_generic(header: &str, base: &str) -> Option<String> {
-    let at = header.find(base)?;
-    let rest = header[at + base.len()..].trim_start();
-    let rest = rest.strip_prefix('<')?;
-    let end = rest.find('>')?;
-    let generic = rest[..end].trim();
-    Some(generic.rsplit('.').next().unwrap_or(generic).to_owned())
+fn simple_name(name: &str) -> &str {
+    name.rsplit('.').next().unwrap_or(name)
+}
+
+/// 通用 Mapper 声明的实体。除了 `BaseMapper<User>`，常见的还有 `BaseMapperX<User>`、
+/// `BaseMapperPlus<User, UserVo>`，以及把 Mapper 自己写在最前面的 `BaseMapperPlus<UserMapper, User, UserVo>`。
+fn mapped_entity(parent: &Parent, mapper: &str) -> Option<String> {
+    if !simple_name(parent.name).contains("BaseMapper") {
+        return None;
+    }
+    split_top_level(parent.args, ',')
+        .into_iter()
+        .map(|arg| simple_name(arg.split('<').next().unwrap_or(arg).trim()))
+        .find(|arg| !arg.is_empty() && *arg != mapper)
+        .map(str::to_owned)
 }
 
 fn member_start(masked: &str, at: usize) -> usize {
     let mut i = at;
+    // 从后往前走，`@JsonIgnoreProperties({"x"})` 的大括号在圆括号里，不是分隔。
+    let mut parens = 0u32;
     while i > 0 {
         let ch = masked[..i].chars().next_back().unwrap_or(' ');
-        if ch == ';' || ch == '}' || ch == '{' {
-            break;
+        match ch {
+            ')' => parens += 1,
+            '(' => parens = parens.saturating_sub(1),
+            ';' | '}' | '{' if parens == 0 => break,
+            _ => {}
         }
         i -= ch.len_utf8();
     }
@@ -405,6 +572,11 @@ fn parse_members(
                 cleaned.replace_range(from..to, &" ".repeat(to - from));
             }
         }
+        // 内部类、枚举和静态块不是字段，也不是方法。
+        if body_at.is_some() && declares_type_or_block(&cleaned) {
+            i = member_end;
+            continue;
+        }
         let paren = find_top_level(&cleaned, '(');
         // 顶层 `=` 表示字段带初始值，字段初始化器里的 Lambda（`r -> {`）不能当成方法声明。
         let assign = find_top_level(&cleaned, '=');
@@ -442,14 +614,30 @@ fn parse_members(
                     has_body: body_at.is_some(),
                 });
             }
-        } else if is_field
-            && let Some(field) = parse_field(text, masked, start, header_end, annotations)
-        {
-            fields.push(field);
+        } else if is_field {
+            fields.extend(parse_fields(masked, start, header_end, annotations));
         }
         i = member_end;
     }
     (methods, fields)
+}
+
+/// 带 `{` 的成员头是内部类型（`public enum Status`）或初始化块（`static`、空）。
+fn declares_type_or_block(header: &str) -> bool {
+    // 有 `=` 的是字段：`Map<…> m = new HashMap<>() {`。
+    if find_top_level(header, '=').is_some() {
+        return false;
+    }
+    let mut words = header.split_whitespace().peekable();
+    if words.peek().is_none() || header.trim() == "static" {
+        return true;
+    }
+    words.take_while(|word| !word.contains('(')).any(|word| {
+        matches!(
+            word,
+            "class" | "interface" | "enum" | "record" | "@interface"
+        )
+    })
 }
 
 fn find_top_level(masked: &str, needle: char) -> Option<usize> {
@@ -489,16 +677,14 @@ fn clean_type(before: &str) -> String {
     out.trim().to_owned()
 }
 
-fn parse_field(
-    text: &str,
+/// 一条字段声明；`String a, b = "x";` 是两个字段。
+fn parse_fields(
     masked: &str,
     start: usize,
     end: usize,
     annotations: Vec<Annotation>,
-) -> Option<Field> {
-    let header = &text[start..end];
-    let header_mask = &masked[start..end];
-    let mut cleaned = header_mask.to_owned();
+) -> Vec<Field> {
+    let mut cleaned = masked[start..end].to_owned();
     for a in &annotations {
         let from = a.start.saturating_sub(start);
         let to = a.end.saturating_sub(start).min(cleaned.len());
@@ -506,31 +692,42 @@ fn parse_field(
             cleaned.replace_range(from..to, &" ".repeat(to - from));
         }
     }
-    let eq = cleaned.find('=').unwrap_or(cleaned.len());
-    let left = cleaned[..eq].trim_end();
-    if left.is_empty() {
-        return None;
+    let mut out: Vec<Field> = Vec::new();
+    let mut shared = String::new();
+    for (from, to) in split_spans(&cleaned, 0, cleaned.len(), ',') {
+        let eq = cleaned[from..to].find('=').map_or(to, |at| from + at);
+        let left = cleaned[from..eq].trim_end();
+        // `String a[]`：方括号写在名字后面，属于类型。
+        let bare = left.trim_end_matches(|c: char| matches!(c, '[' | ']') || c.is_whitespace());
+        let array = left[bare.len()..].contains('[');
+        let name_start = after_last(bare, |c| !(c.is_alphanumeric() || c == '_' || c == '$'));
+        let name = &bare[name_start..];
+        if name.is_empty() || name == "return" {
+            break;
+        }
+        if out.is_empty() {
+            shared = clean_type(&bare[..name_start]);
+            if shared.is_empty() {
+                break;
+            }
+        } else if !bare[..name_start].trim().is_empty() {
+            break;
+        }
+        out.push(Field {
+            name: name.to_owned(),
+            ty: if array {
+                format!("{shared}[]")
+            } else {
+                shared.clone()
+            },
+            annotations: annotations.clone(),
+            start,
+            end,
+            name_start: start + from + name_start,
+            name_end: start + from + bare.len(),
+        });
     }
-    let name_end = left.len();
-    let name_start = after_last(left, |c| !(c.is_alphanumeric() || c == '_' || c == '$'));
-    let name = &header_mask[name_start..name_end];
-    if name.is_empty() || name == "return" {
-        return None;
-    }
-    let ty = clean_type(&cleaned[..name_start]);
-    if ty.is_empty() {
-        return None;
-    }
-    let _ = header;
-    Some(Field {
-        name: name.to_owned(),
-        ty,
-        annotations,
-        start,
-        end,
-        name_start: start + name_start,
-        name_end: start + name_end,
-    })
+    out
 }
 
 fn parse_params(text: &str, masked: &str, start: usize, end: usize) -> Vec<Param> {
@@ -763,5 +960,109 @@ public class Holder {
         assert_eq!(ty.methods[0].name, "group");
         assert_eq!(ty.methods[0].params.len(), 2);
         assert_eq!(ty.methods[0].params[1].name, "key");
+    }
+
+    #[test]
+    fn an_annotation_value_is_found_by_its_key() {
+        let value = |args: &str| {
+            Annotation {
+                args: args.into(),
+                ..Default::default()
+            }
+            .value()
+            .map(str::to_owned)
+        };
+        assert_eq!(value("\"a\"").as_deref(), Some("a"));
+        assert_eq!(value("\"a = b, c\"").as_deref(), Some("a = b, c"));
+        assert_eq!(
+            value("autoResultMap = true, value = \"t\"").as_deref(),
+            Some("t")
+        );
+        assert_eq!(value("name = \"c\", length = 3").as_deref(), Some("c"));
+        assert_eq!(value("fill = FieldFill.INSERT"), None);
+        assert_eq!(value("type = IdType.AUTO"), None);
+        assert_eq!(value(""), None);
+    }
+
+    #[test]
+    fn the_mapped_entity_of_common_base_mappers() {
+        for (parent, entity) in [
+            ("BaseMapper<User>", Some("User")),
+            ("BaseMapper <a.b.User>", Some("User")),
+            ("BaseMapperX<User>", Some("User")),
+            ("BaseMapperPlus<User, UserVo>", Some("User")),
+            ("BaseMapperPlus<UserMapper, User, UserVo>", Some("User")),
+            (
+                "Other<Map<String, Long>>, MPJBaseMapper<User>",
+                Some("User"),
+            ),
+            ("Other<User>", None),
+        ] {
+            let java = parse_java(&format!("interface UserMapper extends {parent} {{}}")).unwrap();
+            assert_eq!(java.base_mapper_entity.as_deref(), entity, "{parent}");
+        }
+    }
+
+    #[test]
+    fn type_headers_are_read_in_full() {
+        let java = parse_java(
+            "package a;\nimport b.*;\nimport static c.D.e;\nimport  f.G ;\n@A({\"x\"})\n@TableName(\"t\")\npublic class User<T extends Number> extends b.Base<T> implements I<T>, J {}",
+        )
+        .unwrap();
+        assert_eq!(java.superclass.as_deref(), Some("b.Base"));
+        assert_eq!(java.supertypes, ["Base", "I", "J"]);
+        assert_eq!(java.imports, ["b.*", "f.G"]);
+        assert_eq!(java.table_name().as_deref(), Some("t"));
+    }
+
+    #[test]
+    fn only_real_fields_are_fields() {
+        let java = parse_java(
+            "class User {\n  private Long id;\n  @NotNull\n  private String a, b = \"x, y\", c[];\n  static { int z = 0; }\n  { int y; }\n  @JsonInclude(X.Y)\n  public enum Status { A, B }\n  static class Inner { int x; }\n  record Pair(int l) {}\n  private Map<String, Long> map = new HashMap<>() {{ put(\"a\", 1L); }};\n  void run() {}\n}",
+        )
+        .unwrap();
+        let fields: Vec<_> = java
+            .fields
+            .iter()
+            .map(|f| (f.name.as_str(), f.ty.as_str()))
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                ("id", "Long"),
+                ("a", "String"),
+                ("b", "String"),
+                ("c", "String[]"),
+                ("map", "Map<String, Long>"),
+            ]
+        );
+        assert_eq!(java.methods.len(), 1);
+    }
+
+    #[test]
+    fn record_components_are_fields() {
+        let java = parse_java(
+            "public record Dto(Long id, @Size({1, 2}) String name) implements I { static int n; }",
+        )
+        .unwrap();
+        let names: Vec<_> = java.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["id", "name", "n"]);
+        assert_eq!(java.supertypes, ["I"]);
+    }
+
+    #[test]
+    fn mappers_of_other_frameworks_are_not_mybatis() {
+        for source in [
+            "package a.mapper;\nimport org.mapstruct.Mapper;\n@Mapper\npublic interface UserMapper {}",
+            "package a.dao;\npublic interface UserDao extends JpaRepository<User, Long> {}",
+        ] {
+            assert!(!parse_java(source).unwrap().is_mapper(), "{source}");
+        }
+        for source in [
+            "package a.mapper;\nimport org.apache.ibatis.annotations.Mapper;\n@Mapper\npublic interface UserMapper {}",
+            "package a.dao;\npublic interface UserDao {}",
+        ] {
+            assert!(parse_java(source).unwrap().is_mapper(), "{source}");
+        }
     }
 }

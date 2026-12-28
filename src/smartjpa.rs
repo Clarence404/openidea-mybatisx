@@ -9,7 +9,7 @@ use openidea_plugin::providers::{CompletionItem, CompletionKind, Document};
 use openidea_plugin::{Error, Project, TextEdit, host};
 
 use crate::java::{JavaType, parse_java};
-use crate::project::{find_java_by_name, table_of};
+use crate::project::{find_java_from, table_of};
 use crate::text::{camel_to_snake, capitalize, line_bounds, mask_java, range};
 use crate::xml::{attribute, parse_mapper, tags};
 
@@ -833,7 +833,7 @@ pub fn mapping_for(project: &Project, java: &JavaType, xml: Option<&str>) -> Opt
         maps.sort_by_key(|(id, _)| *id != "BaseResultMap");
         maps.first().map(|(_, ty)| (*ty).to_owned())
     })?;
-    let mut mapping = entity_mapping(project, &name)?;
+    let mut mapping = entity_mapping_from(project, &name, Some(java))?;
     if let Some(xml) = xml {
         apply_xml(&mut mapping, xml);
     }
@@ -842,7 +842,12 @@ pub fn mapping_for(project: &Project, java: &JavaType, xml: Option<&str>) -> Opt
 
 /// 实体自身的映射：表名、字段（含父类里的 id、createTime 等公共字段）。
 pub fn entity_mapping(project: &Project, name: &str) -> Option<Mapping> {
-    let (path, entity) = find_java_by_name(project, name)?;
+    entity_mapping_from(project, name, None)
+}
+
+/// 同上，`from` 是引用实体的类型：同名实体按它的 import 和包区分。
+fn entity_mapping_from(project: &Project, name: &str, from: Option<&JavaType>) -> Option<Mapping> {
+    let (path, entity) = find_java_from(project, name, from)?;
     let text = project.read_file(&path).ok()?;
     let mut mapping = Mapping {
         entity: entity.name.clone(),
@@ -853,9 +858,13 @@ pub fn entity_mapping(project: &Project, name: &str) -> Option<Mapping> {
         entity_imports: imports_of(&text),
         ..Mapping::default()
     };
-    let mut parent = superclass(&text);
+    let mut child = entity;
     for _ in 0..3 {
-        let Some((path, java)) = parent.and_then(|p| find_java_by_name(project, &p)) else {
+        let Some((path, java)) = child
+            .superclass
+            .as_deref()
+            .and_then(|parent| find_java_from(project, parent, Some(&child)))
+        else {
             break;
         };
         let Ok(text) = project.read_file(&path) else {
@@ -872,7 +881,7 @@ pub fn entity_mapping(project: &Project, name: &str) -> Option<Mapping> {
         }
         mapping.key = mapping.key.take().or_else(|| key_of(&java));
         mapping.entity_imports.extend(imports_of(&text));
-        parent = superclass(&text);
+        child = java;
     }
     Some(mapping)
 }
@@ -882,20 +891,6 @@ fn key_of(java: &JavaType) -> Option<String> {
         .iter()
         .find(|f| f.annotation("TableId").is_some())
         .map(|f| f.name.clone())
-}
-
-fn superclass(text: &str) -> Option<String> {
-    let masked = mask_java(text);
-    let at = masked.find(" extends ")?;
-    if masked.find('{').is_some_and(|open| open < at) {
-        return None;
-    }
-    let name: String = masked[at + 9..]
-        .trim_start()
-        .chars()
-        .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '$'))
-        .collect();
-    (!name.is_empty()).then_some(name)
 }
 
 // ---------------------------------------------------------------- 编辑器

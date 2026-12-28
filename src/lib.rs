@@ -778,3 +778,12 @@ mod counterpart_tests {
 
 #[cfg(test)]
 mod regression_tests;
+
+#[cfg(test)]
+mod render_tests;
+
+#[cfg(test)]
+mod editor_tests;
+
+#[cfg(test)]
+mod codegen_tests;

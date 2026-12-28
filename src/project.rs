@@ -260,21 +260,58 @@ pub fn find_java_by_namespace(project: &Project, namespace: &str) -> Option<(Str
     None
 }
 
-/// 按简单类名找 Java 类型。
+/// 按类名找 Java 类型，不知道是在哪里引用的。
 pub fn find_java_by_name(project: &Project, name: &str) -> Option<(String, JavaType)> {
+    find_java_from(project, name, None)
+}
+
+/// 按类名找 Java 类型。同名的类可能有好几个：带包名的按包名，否则按引用它的 `from` 的 import、
+/// 同包、通配 import 依次判断，都没有线索时取第一个。
+pub fn find_java_from(
+    project: &Project,
+    name: &str,
+    from: Option<&JavaType>,
+) -> Option<(String, JavaType)> {
     let simple = name.rsplit('.').next().unwrap_or(name);
-    let paths = project.find_files(&format!("**/{simple}.java"), 10).ok()?;
+    let suffix = format!(".{simple}");
+    // 明确写了是哪个包的，项目里没有就是没有，不能拿同名的顶替。
+    let exact = if name.contains('.') {
+        Some(name)
+    } else {
+        from.and_then(|java| java.imports.iter().find(|i| i.ends_with(&suffix)))
+            .map(String::as_str)
+    };
+    let paths = project.find_files(&format!("**/{simple}.java"), 100).ok()?;
+    let mut best: Option<(u8, String, JavaType)> = None;
     for path in paths {
         let Ok(text) = project.read_file(&path) else {
             continue;
         };
-        if let Some(ty) = parse_java(&text)
-            && ty.name == simple
-        {
+        let Some(ty) = parse_java(&text).filter(|ty| ty.name == simple) else {
+            continue;
+        };
+        let rank = match (exact, from) {
+            (Some(exact), _) if ty.fqn == exact => 0,
+            (Some(_), _) => continue,
+            (None, Some(from)) if from.package == ty.package => 0,
+            (None, Some(from))
+                if from
+                    .imports
+                    .iter()
+                    .any(|i| i.strip_suffix(".*") == Some(ty.package.as_str())) =>
+            {
+                1
+            }
+            _ => 2,
+        };
+        if rank == 0 {
             return Some((path, ty));
         }
+        if best.as_ref().is_none_or(|(found, ..)| rank < *found) {
+            best = Some((rank, path, ty));
+        }
     }
-    None
+    best.map(|(_, path, ty)| (path, ty))
 }
 
 /// 短名可能重名：用 package 校验全限定名，保留全部项目内候选交给宿主选择。
@@ -375,7 +412,7 @@ pub(crate) fn xml_candidates(project: &Project, java: &JavaType) -> Vec<String> 
 /// 找 Mapper 接口对应的实体类（优先 BaseMapper<T> 声明的 T）。
 pub fn entity_for_mapper(project: &Project, java: &JavaType) -> Option<JavaType> {
     let name = java.base_mapper_entity.as_ref()?;
-    find_java_by_name(project, name).map(|(_, t)| t)
+    find_java_from(project, name, Some(java)).map(|(_, t)| t)
 }
 
 /// 扫描项目中的 Mapper 接口（用于工具窗口）。
