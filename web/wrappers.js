@@ -50,7 +50,8 @@ export function renderWrappers(root, appState) {
   const sources = appState.snapshot.connectedSources || [];
   state.sourceId = currentSourceId(sources, state.sourceId);
   // 条件的值来自 Java 变量，这里只有 `?`，不能直接执行。
-  const canRun = current?.kind === "select" && state.result?.sql && !state.result.params?.length;
+  const canRun =
+    current?.kind === "select" && state.result?.sql && !state.result.params?.length && !state.result.skipped?.length;
   const busy = state.busy.has(state.selected);
   redraw(
     root,
@@ -109,7 +110,7 @@ export function renderWrappers(root, appState) {
                   }
                   <button id="wr-copy" class="mb-btn" ${!state.result?.sql ? "disabled" : ""}>${text(zh, "复制 SQL", "Copy SQL")}</button>
                   <button id="wr-output" class="mb-btn" ${!state.result?.sql ? "disabled" : ""}>${text(zh, "输出到 Output", "Send to Output")}</button>
-                  <button id="wr-run" class="mb-btn" ${!canRun || !hasSource(state.sourceId) || busy ? "disabled" : ""} title="${escapeHtml(text(zh, "没有参数的 SELECT 才能直接执行；带 ? 的请复制后填值", "Only a SELECT without ? can run; copy the others and fill in the values"))}">${busy ? text(zh, "执行中...", "Running...") : text(zh, "执行", "Run")}</button>
+                  <button id="wr-run" class="mb-btn" ${!canRun || !hasSource(state.sourceId) || busy ? "disabled" : ""} title="${escapeHtml(text(zh, "没有参数、条件都认得出来的 SELECT 才能直接执行；别的请复制后补全", "Only a complete SELECT without ? can run; copy the others and fill in the rest"))}">${busy ? text(zh, "执行中...", "Running...") : text(zh, "执行", "Run")}</button>
                 </div>
                 ${state.error ? `<div class="mb-error-box">${escapeHtml(state.error)}</div>` : ""}
                 ${state.result?.sql ? `<pre class="mb-code mb-sql-result">${escapeHtml(state.result.sql)}</pre>` : ""}

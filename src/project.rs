@@ -299,11 +299,6 @@ pub fn find_java_by_namespace(project: &Project, namespace: &str) -> Option<(Str
     None
 }
 
-/// 按类名找 Java 类型，不知道是在哪里引用的。
-pub fn find_java_by_name(project: &Project, name: &str) -> Option<(String, JavaType)> {
-    find_java_from(project, name, None)
-}
-
 /// 按类名找 Java 类型。同名的类可能有好几个：带包名的按包名，否则按引用它的 `from` 的 import、
 /// 同包、通配 import 依次判断；都没有线索、又有好几个时分不清是哪个，返回 `None`。
 pub fn find_java_from(
@@ -807,15 +802,14 @@ pub(crate) fn xml_candidates(project: &Project, java: &JavaType) -> Vec<String> 
 }
 
 /// 扫描项目中的 Mapper 接口（用于工具窗口）。
-pub fn scan_mappers(project: &Project, limit: u32) -> Vec<MapperFile> {
+pub fn scan_mappers(project: &Project, all: &MapperXmls, limit: u32) -> Vec<MapperFile> {
     let mut paths = project
         .find_files("**/*Mapper.java", limit)
         .unwrap_or_default();
     paths.sort();
-    let all = mapper_xmls(project);
     let mut out = Vec::new();
     for path in paths {
-        if let Some(mapper) = load_mapper(project, &path, &all) {
+        if let Some(mapper) = load_mapper(project, &path, all) {
             out.push(mapper);
         }
     }

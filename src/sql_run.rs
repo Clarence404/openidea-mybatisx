@@ -1416,6 +1416,11 @@ fn record_param(
     name: &str,
     kind: SqlParamType,
 ) {
+    // `${interval.name()}` 要填的是 `interval`，方法由预览去算。
+    let name = match name.split_once('(') {
+        Some((path, _)) => path.rsplit_once('.').map_or("", |(owner, _)| owner),
+        None => name,
+    };
     let name = name.trim();
     if name.is_empty() {
         return;
@@ -1444,7 +1449,8 @@ fn collect_node_params(
     params: &mut BTreeMap<String, SqlParamType>,
 ) -> BTreeSet<String> {
     let mut binds = BTreeSet::new();
-    if depth > 16 {
+    // `<selectKey>` 是另一条语句，不在这条里执行。
+    if depth > 16 || node.tag.eq_ignore_ascii_case("selectKey") {
         return binds;
     }
     if node.tag == "bind" {
@@ -1710,6 +1716,14 @@ fn collect_test_names_with_locals(
             }
             continue;
         }
+        // `@org.apache.commons.lang3.StringUtils@isNotBlank(name)`：类名和方法名不是参数。
+        if ch == '@' {
+            let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '.' | '$');
+            let class = expr[i + 1..].trim_start_matches(word);
+            let method = class.strip_prefix('@').unwrap_or(class);
+            i = expr.len() - method.trim_start_matches(word).len();
+            continue;
+        }
         if ch.is_alphabetic() || ch == '_' {
             let start = i;
             let mut end = i;
@@ -1736,6 +1750,9 @@ fn collect_test_names_with_locals(
                     | "lt"
                     | "ge"
                     | "le"
+                    | "neq"
+                    | "gte"
+                    | "lte"
             ) {
                 i = end;
                 continue;

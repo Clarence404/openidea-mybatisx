@@ -592,6 +592,8 @@ fn call_method(value: &Value, name: &str, args: &[Value]) -> Option<Value> {
             "isEmpty" => Value::Bool(this.is_empty()),
             "isBlank" => Value::Bool(this.trim().is_empty()),
             "trim" => Value::from(this.trim()),
+            // 枚举参数的 `${interval.name()}`：填的就是名字。
+            "name" => Value::from(this.as_str()),
             "toUpperCase" => Value::from(this.to_uppercase()),
             "toLowerCase" => Value::from(this.to_lowercase()),
             _ => return None,
@@ -1270,11 +1272,11 @@ fn add(left: &Value, right: &Value, minus: bool) -> Result<Value, Error> {
 fn compare(op: Comparison, left: &Value, right: &Value) -> Result<bool, Error> {
     use std::cmp::Ordering;
     let equality = matches!(op, Comparison::Eq | Comparison::Ne);
-    let nested = |value: &Value| value.is_array() || value.is_object();
-    if (nested(left) && right.is_string()) || (left.is_string() && nested(right)) {
+    // 数组、集合和 `''` 比较只是不相等（用 MyBatis 3.5.11 试过）；枚举和普通对象会报错。
+    if (left.is_object() && right.is_string()) || (left.is_string() && right.is_object()) {
         return Err(Error::Invalid(tr!(
-            "集合或对象不能和字符串比较，MyBatis 会报 invalid comparison",
-            "A collection or object cannot be compared with a string. MyBatis reports an invalid comparison"
+            "对象不能和字符串比较，MyBatis 会报 invalid comparison",
+            "An object cannot be compared with a string. MyBatis reports an invalid comparison"
         )));
     }
     let order = match (left, right) {

@@ -372,7 +372,15 @@ fn wrapper_sources(params: &Value, ctx: &Invocation) -> Vec<(String, String)> {
     if let Some(editor) = ctx.editor()
         && editor.language() == "java"
         && let Ok(doc) = editor.document()
-        && (doc.text.contains("Wrapper") || doc.text.contains("lambdaQuery"))
+        && [
+            "Wrapper",
+            "lambdaQuery",
+            "lambdaUpdate",
+            "query().",
+            "update().",
+        ]
+        .iter()
+        .any(|word| doc.text.contains(word))
     {
         files.push((editor.path(), doc.text));
         return files;
@@ -382,7 +390,8 @@ fn wrapper_sources(params: &Value, ctx: &Invocation) -> Vec<(String, String)> {
     };
     // 用宿主文本搜索先筛出含 Wrapper 的文件，避免逐个读取项目里所有 Java。
     let query = openidea_plugin::TextQuery {
-        pattern: r"(Query|Update)Wrapper\b|\blambda(Query|Update)\(".into(),
+        pattern: r"(Query|Update)Wrapper\b|\blambda(Query|Update)\(|\b(query|update)\(\)\s*\."
+            .into(),
         regex: true,
         case_sensitive: true,
         whole_word: false,
@@ -407,15 +416,38 @@ fn wrapper_sources(params: &Value, ctx: &Invocation) -> Vec<(String, String)> {
 }
 
 /// 解析项目里实体类的表名与列映射，供 Wrapper 列名还原使用。
+///
+/// `path` 是写 Wrapper 的文件：同名实体按它的 import 区分。
 fn wrapper_entities(
     project: &openidea_plugin::Project,
     names: &BTreeSet<String>,
+    path: &str,
 ) -> HashMap<String, crate::wrapper::EntityInfo> {
+    use crate::project::find_java_from;
+    let source = project
+        .read_file(path)
+        .ok()
+        .and_then(|text| crate::java::parse_java(&text));
     let mut map = HashMap::new();
     for name in names {
-        if let Some((_, ty)) = crate::project::find_java_by_name(project, name) {
-            map.insert(name.clone(), crate::wrapper::entity_info(&ty));
+        let Some((_, ty)) = find_java_from(project, name, source.as_ref()) else {
+            continue;
+        };
+        let mut info = crate::wrapper::entity_info(&ty);
+        // id、逻辑删除等公共字段多半在父类里。
+        let mut child = ty;
+        for _ in 0..8 {
+            let parent = child
+                .superclass
+                .as_deref()
+                .and_then(|parent| find_java_from(project, parent, Some(&child)));
+            let Some((_, parent)) = parent else {
+                break;
+            };
+            info.add_fields(&parent);
+            child = parent;
         }
+        map.insert(name.clone(), info);
     }
     map
 }
@@ -432,7 +464,7 @@ pub(crate) fn analyze_wrappers(params: &Value, ctx: &Invocation) -> Result<Value
     }))
 }
 
-fn render_wrapper(params: &Value, ctx: &Invocation) -> Result<Value, Error> {
+pub(crate) fn render_wrapper(params: &Value, ctx: &Invocation) -> Result<Value, Error> {
     let chain = crate::wrapper::Chain::from_json(&params["chain"])
         .ok_or_else(|| Error::Invalid(tr!("缺少 Wrapper 链数据", "The wrapper data is missing")))?;
     let disabled: HashSet<String> = params["disabled"]
@@ -448,7 +480,7 @@ fn render_wrapper(params: &Value, ctx: &Invocation) -> Result<Value, Error> {
     names.insert(chain.entity.clone());
     let entities = ctx
         .project()
-        .map(|project| wrapper_entities(&project, &names))
+        .map(|project| wrapper_entities(&project, &names, &chain.path))
         .unwrap_or_default();
     let result = crate::wrapper::render(&chain, &entities, &disabled);
     Ok(result.to_json())
@@ -673,7 +705,7 @@ pub(crate) fn build_snapshot(ctx: &Invocation, refresh: bool) -> Value {
                     .iter()
                     .filter(|method| method.is_abstract() && !method.has_annotation_sql())
                 {
-                    if xml.statement(&method.name).is_none() {
+                    if !mapper.has_statement(&method.name) {
                         issues.push(issue_json(
                             &mapper.java_path,
                             &mapper.java_text,
@@ -689,28 +721,33 @@ pub(crate) fn build_snapshot(ctx: &Invocation, refresh: bool) -> Value {
                     }
                 }
                 if let Some(path) = mapper.xml_path.as_deref() {
-                    for statement in &xml.statements {
-                        let Some(id) = statement.attr_value("id") else {
-                            continue;
-                        };
-                        if !mapper.java.methods.iter().any(|method| method.name == id) {
-                            issues.push(issue_json(
-                                path,
-                                &mapper.xml_text,
-                                statement
-                                    .attr("id")
-                                    .map_or(statement.start, |a| a.value_start),
-                                statement
-                                    .attr("id")
-                                    .map_or(statement.start, |a| a.value_end),
-                                "warning",
-                                "MB104",
-                                &tr!(
-                                    "XML 语句没有对应的 Mapper 方法",
-                                    "No mapper method for this statement"
-                                ),
-                            ));
-                        }
+                    let methods = crate::project::MapperMethods::of(
+                        &project,
+                        crate::project::JavaFile {
+                            path: mapper.java_path.clone(),
+                            text: mapper.java_text.clone(),
+                            java: mapper.java.clone(),
+                        },
+                    );
+                    let orphans = crate::features::orphan_statements(
+                        &project,
+                        &methods,
+                        xml,
+                        &mapper.java.fqn,
+                    );
+                    for id in orphans.iter().filter_map(|statement| statement.attr("id")) {
+                        issues.push(issue_json(
+                            path,
+                            &mapper.xml_text,
+                            id.value_start,
+                            id.value_end,
+                            "warning",
+                            "MB104",
+                            &tr!(
+                                "XML 语句没有对应的 Mapper 方法",
+                                "No mapper method for this statement"
+                            ),
+                        ));
                     }
                     // MB105/MB106：`${}` 注入风险与缺少 WHERE 的写语句。
                     for statement in &xml.statements {
@@ -719,7 +756,7 @@ pub(crate) fn build_snapshot(ctx: &Invocation, refresh: bool) -> Value {
                         let body_at = opening_tag_end(&mapper.xml_text, statement.start)
                             .unwrap_or(statement.start);
                         for r in crate::xml::param_refs(body) {
-                            if r.kind == '$' {
+                            if crate::features::is_raw_text(&r) {
                                 issues.push(issue_json(
                                     path,
                                     &mapper.xml_text,
@@ -734,8 +771,7 @@ pub(crate) fn build_snapshot(ctx: &Invocation, refresh: bool) -> Value {
                                 ));
                             }
                         }
-                        if matches!(statement.tag.as_str(), "update" | "delete")
-                            && !body.to_ascii_lowercase().contains("where")
+                        if crate::features::writes_whole_table(&mapper.xml_text, xml, statement)
                             && let Some(attr) = statement.attr("id")
                         {
                             issues.push(issue_json(
@@ -821,8 +857,8 @@ const REPORT_EVERY: usize = 50;
 /// 除了 `XxxMapper`，还有 `XxxDao`、在 mapper / dao 包下的，和 XML 的 namespace 指到的接口。
 /// 逐个去找，几百个就会超时，所以只列一次 Java 文件，按路径挑出来再读。
 fn list_mappers(project: &openidea_plugin::Project, task: &host::Task) -> (Vec<MapperFile>, bool) {
-    let mut mappers = scan_mappers(project, MAX_MAPPERS as u32);
     let xmls = mapper_xmls(project);
+    let mut mappers = scan_mappers(project, &xmls, MAX_MAPPERS as u32);
     let named: HashSet<String> = xmls
         .by_namespace
         .keys()

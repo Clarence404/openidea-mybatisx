@@ -1091,3 +1091,21 @@ fn a_mapper_xml_is_only_made_for_a_mapper() {
             .unwrap()
     );
 }
+
+/// 逻辑删除自带一个条件，不能让没写条件的删除因此变成「删掉全部」。
+#[test]
+fn a_logical_delete_still_needs_a_condition() {
+    let host = MockHost::install();
+    host.set_project_root(Some("/p"));
+    let project = openidea_plugin::host::project_of("/p/x").unwrap();
+    host.add_file(
+        "/p/src/main/java/a/entity/Order.java",
+        "package a.entity;\npublic class Order {\n  @TableId\n  private Long id;\n  private Integer status;\n  @TableLogic\n  private Integer deleted;\n}",
+    );
+    let mapping = smartjpa::entity_mapping(&project, "a.entity.Order").unwrap();
+    for name in ["delete", "deleteAll", "deleteBy", "updateStatus"] {
+        assert!(generate(name, &mapping).is_none(), "{name}");
+    }
+    let xml = generate("deleteById", &mapping).unwrap().xml;
+    assert!(xml.contains("update") && xml.contains("id = #{id"), "{xml}");
+}

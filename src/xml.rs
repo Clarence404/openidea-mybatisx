@@ -738,6 +738,11 @@ pub fn test_identifiers(test: &str) -> Vec<(String, usize, usize)> {
                     | "lt"
                     | "ge"
                     | "le"
+                    | "neq"
+                    | "gte"
+                    | "lte"
+                    | "in"
+                    | "instanceof"
             );
             if !reserved {
                 out.push((word.to_owned(), start, end));

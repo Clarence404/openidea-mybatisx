@@ -74,12 +74,15 @@ export function renderTemplates(root, appState) {
               ["class", "Demo"],
               ["entity", "Demo"],
               ["table", "demo"],
+              ["comment", text(zh, "表注释", "table comment")],
+              ["idType", text(zh, "主键的 Java 类型", "Java type of the key")],
               ["route", "demo"],
               ["author", text(zh, "作者", "author")],
               ["imports", text(zh, "import 语句", "import statements")],
               ["annotations", text(zh, "类注解", "class annotations")],
               ["fields", text(zh, "字段块", "field block")],
               ["body", text(zh, "XML 内容", "XML body")],
+              ["getById", text(zh, "控制器里按主键查询的方法", "controller method that reads by key")],
             ]
               .map(
                 ([name, desc]) =>

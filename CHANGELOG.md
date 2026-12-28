@@ -1,5 +1,57 @@
 # Changelog
 
+## 0.3.12
+
+Code generation
+
+- SQL from a method name uses the parameter names and the return type the method declares. When they do not fit,
+  it says what is needed instead of writing SQL that cannot run.
+- `@TableLogic`: queries skip deleted rows and deletes become updates.
+- Generated Java compiles for keywords, names that start with a digit and any comment. Types and reserved words
+  follow the database. Without Lombok, entities get getters and setters.
+- Merging into an existing entity only inserts the missing fields, recognizes renamed and inherited ones, and
+  refuses the entity of another table.
+- Generated mapper XML no longer stops MyBatis at startup (order of ids, duplicate ids, a second XML).
+- Composite keys get no `@TableId`: MyBatis-Plus supports one key column, and `deleteById` would delete too much.
+- `BaseMapperX`, `BaseMapperPlus` and other base mappers are understood.
+
+Editor
+
+- Go to definition for `refid`, `resultMap`, `extends` and `select`, also in other mappers.
+- Inspections read every XML of a mapper and its parent interfaces. Nested `select=` queries, inherited methods,
+  PageHelper's `_COUNT`, MapStruct and Spring Data interfaces are no longer reported.
+- Comparing a number with `''` is found in query objects and at every place in a condition.
+- Renaming a statement updates every `select="..."`; renaming the interface updates the XML.
+- Same-named mappers and entities resolve through imports and packages.
+- Large XML files are much faster: highlighting 300 KB took 1 s and takes 7 ms.
+
+SQL
+
+- Dynamic SQL gives the SQL MyBatis gives for `<trim>`, `<where>`, `<set>` and `<foreach>`, and supports `<bind>`,
+  `<selectKey>` and more methods in conditions.
+- Wrapper SQL keeps nested conditions, reads parent classes, shows logical deletion, and lists what it did not
+  understand.
+- SQL logs: every row of a batch, no mixing between threads, and the formats of p6spy, MyBatis-Plus, Hibernate,
+  Druid and log4jdbc.
+- Formatting leaves strings, quoted names, comments and aliases alone.
+
+Data sources
+
+- Every named data source of a file is offered, such as `application-dev.yml · slave`.
+- Encrypted passwords (`ENC(...)`) count as missing and no longer replace the one you typed.
+- A refused login is sent once. Errors no longer show a JDBC URL.
+- `sslmode=verify-full` and similar settings are applied. A server with a self-signed certificate may stop
+  connecting.
+- In a file with several profiles, only the production part is left out.
+- The read-only check covers more ways to hide a write.
+
+Panel
+
+- A slow answer no longer covers the tab you moved to or shows up under another statement or table.
+- Generate only writes what you previewed.
+- Saving a template keeps unsaved edits in the others.
+- `XxxDao` mappers are listed. The panel says when project files changed since it was read.
+
 ## 0.3.11
 
 - Typing full-width punctuation (`，` `；`) in a Java file no longer crashes the plugin.

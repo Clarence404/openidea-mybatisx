@@ -269,6 +269,9 @@ fn test_expressions_compare_like_ognl() {
             json!({"ids": [1]}),
             true,
         ),
+        // 数组和集合同 `''` 比较只是不相等。
+        ("ids != null and ids != ''", json!({"ids": ["a"]}), true),
+        ("interval.name() == 'DAY'", json!({"interval": "DAY"}), true),
     ] {
         assert_eq!(holds(test, params.clone()), Ok(expected), "{test} {params}");
     }
@@ -278,7 +281,7 @@ fn test_expressions_compare_like_ognl() {
 fn what_mybatis_or_the_preview_cannot_evaluate_is_an_error() {
     for (test, params) in [
         ("n == 'abc'", json!({"n": 1})),
-        ("ids != ''", json!({"ids": [1]})),
+        ("u != ''", json!({"u": {"a": 1}})),
         ("u.name != null", json!({"u": null})),
         ("missing != null", json!({})),
         ("t.reverse()", json!({"t": "a"})),

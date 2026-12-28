@@ -1816,7 +1816,7 @@ mod tests {
             println!(
                 "dynamic {key}: {} {:?}",
                 ids.len(),
-                &ids[..ids.len().min(3)]
+                &ids[..ids.len().min(8)]
             );
         }
         // Wrapper 页：每条链渲染一次。
@@ -1826,8 +1826,8 @@ mod tests {
             .filter(|(p, t)| p.ends_with(".java") && t.contains("Wrapper"))
         {
             for chain in crate::wrapper::analyze(text, path) {
-                let out = crate::wrapper::render(&chain, &Default::default(), &Default::default())
-                    .to_json();
+                let params = serde_json::json!({ "chain": chain.to_json() });
+                let out = crate::view::render_wrapper(&params, &mock.invocation()).unwrap();
                 *wrappers.entry("chains".into()).or_default() += 1;
                 for name in out["skipped"].as_array().unwrap() {
                     *wrappers.entry(format!("skipped {name}")).or_default() += 1;

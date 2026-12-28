@@ -80,8 +80,8 @@ export function renderDynamicSql(root, appState) {
 ${escapeHtml(state.params)}</textarea>
           <div class="mb-empty">${text(
             zh,
-            "支持 if / choose / where / set / trim / foreach / include；无法安全解释的 OGNL 会直接报错。",
-            "Supports if / choose / where / set / trim / foreach / include. Unsupported OGNL is rejected instead of guessed.",
+            "支持 if / choose / where / set / trim / foreach / include / bind；无法安全解释的 OGNL 会直接报错。",
+            "Supports if / choose / where / set / trim / foreach / include / bind. Unsupported OGNL is rejected instead of guessed.",
           )}</div>
           ${state.error ? `<div class="mb-error-box">${escapeHtml(state.error)}</div>` : ""}
           ${state.sql ? `<pre class="mb-code mb-sql-result">${escapeHtml(state.sql)}</pre>` : ""}
