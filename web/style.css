@@ -541,10 +541,26 @@ textarea {
   padding-left: 20px;
 }
 
+/* As high as the row, to be easy to hit. */
 .mb-tree-caret {
-  width: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  align-self: stretch;
+  width: 18px;
+  margin: -4px -2px -4px -4px;
+  border-radius: 4px;
   color: var(--mb-fg-muted);
   flex-shrink: 0;
+}
+
+[aria-expanded] > .mb-tree-caret:hover {
+  background: var(--mb-border);
+  color: var(--mb-fg-strong);
+}
+
+.mb-tree-more {
+  color: var(--mb-accent-blue);
 }
 
 .mb-tree-dot {
@@ -566,12 +582,23 @@ textarea {
   font-weight: normal;
 }
 
+/* What the search found in a name. */
+mark {
+  border-radius: 2px;
+  background: rgba(224, 168, 75, 0.38);
+  color: inherit;
+}
+
 .mb-detail-tabs {
   display: flex;
   gap: 2px;
   padding-bottom: 6px;
   border-bottom: 1px solid var(--mb-border);
   overflow-x: auto;
+}
+
+.mb-detail-tabs[hidden] {
+  display: none;
 }
 
 .mb-detail-tab {

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.16
+
+- Mappers in the panel can be folded. The list starts folded, a click opens a mapper and another click folds it, several can be open, and **Collapse all** folds them at once. Before, the chosen mapper was always open.
+- Choosing a mapper shows an overview with its files, so a mapper without methods of its own can be opened too.
+- The search in the panel looks at names: mappers, methods and XML statements. It also counted the package, so `subsc` listed every mapper in a package called `subscription`. Names that start with what you type come first, and what was found is highlighted.
+- With a dot, the search looks at full names: `api.subscription` finds a package, and `UserMapper.selectById` or a statement id copied from the log finds the method.
+- A mapper that is listed because of a method shows that method below it.
+- Dynamic SQL searches in the same way, and shows the mapper next to each statement.
+
 ## 0.3.15
 
 Code generation follows the project

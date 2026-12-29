@@ -1,5 +1,6 @@
 import { bridge } from "./bridge.js";
 import { text } from "./i18n.js";
+import { markHtml, searchFor } from "./search.js";
 import { bodyHtml, keepBody } from "./statement.js";
 import {
   MAX_ROWS,
@@ -86,7 +87,7 @@ export function renderDynamicSql(root, appState) {
             <span id="ds-count" class="mb-pill">${statements.length} / ${allStatements.length}</span>
           </div>
           <input id="ds-filter" class="mb-input" value="${escapeHtml(state.filter)}"
-            placeholder="${escapeHtml(text(zh, "过滤语句 id、namespace、类型...", "Filter statement id, namespace, kind..."))}" />
+            placeholder="${escapeHtml(text(zh, "搜索语句 id、Mapper、类型；带点号时按全名找", "Search statement ids, mappers, kinds. With a dot: full names"))}" />
           ${
             allStatements.length
               ? `<div id="ds-statement-list" class="mb-statement-list">${statementListHtml(statements, zh)}</div>`
@@ -193,16 +194,26 @@ function selectedStatement(statements) {
   return statements.find((item) => item.key === state.selected);
 }
 
+// id 命中的排在前面，然后是 Mapper 的名字、语句的类型。
 function filterStatements(statements, filter) {
-  const query = filter.trim().toLowerCase();
+  const { query, full, rank } = searchFor(filter);
   if (!query) return statements;
-  return statements.filter(
-    (item) =>
-      item.id.toLowerCase().includes(query) ||
-      (item.namespace || "").toLowerCase().includes(query) ||
-      item.kind.toLowerCase().includes(query),
-  );
+  const order = (item) => {
+    if (full) return rank(fullName(item));
+    const id = rank(item.id);
+    if (id >= 0) return id;
+    if (rank(mapperName(item)) >= 0) return 2;
+    return rank(item.kind) >= 0 ? 3 : -1;
+  };
+  return statements
+    .map((item) => [order(item), item])
+    .filter(([at]) => at >= 0)
+    .sort((a, b) => a[0] - b[0])
+    .map(([, item]) => item);
 }
+
+const fullName = (item) => `${item.namespace || ""}.${item.id}`;
+const mapperName = (item) => (item.namespace || "").split(".").pop();
 
 function statementListHtml(statements, zh) {
   if (!statements.length) {
@@ -217,11 +228,22 @@ function statementListHtml(statements, zh) {
       .map(
         (item) => `<button class="mb-tree-row ${item.key === state.selected ? "active" : ""}" data-statement="${escapeHtml(item.key)}">
         <span class="mb-kind">${escapeHtml(item.kind)}</span>
-        <span class="mb-tree-label">${escapeHtml(item.id)}</span>
+        ${statementLabel(item)}
       </button>`,
       )
       .join("") + moreRowsHtml(statements.length, zh)
   );
+}
+
+// 语句 id 和它的 Mapper：`selectById` 这样的名字在很多 Mapper 里都有。
+function statementLabel(item) {
+  const { query, full } = searchFor(state.filter);
+  const whole = fullName(item);
+  const mapper = mapperName(item);
+  const end = whole.length - item.id.length - 1;
+  const id = full ? markHtml(whole, query, end + 1) : markHtml(item.id, query);
+  const owner = full ? markHtml(whole, query, end - mapper.length, end) : markHtml(mapper, query);
+  return `<span class="mb-tree-label" title="${escapeHtml(whole)}">${id} <small>${owner}</small></span>`;
 }
 
 // 语句用到的参数由后端按 Mapper 方法的类型给出，对象参数带上用到的字段。
