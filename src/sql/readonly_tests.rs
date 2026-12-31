@@ -1,4 +1,5 @@
-use crate::sql::preview::{SqlDialect, render_with_mapper_for_dialect};
+use crate::sql::dialect::SqlDialect;
+use crate::sql::preview::render_with_mapper_for_dialect;
 use crate::sql::readonly::{ensure_readonly_query, ensure_safe_statement};
 use crate::syntax::xml::parse_mapper;
 use serde_json::json;

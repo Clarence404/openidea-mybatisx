@@ -347,7 +347,7 @@ pub fn java_diagnostics(doc: &Document) -> Vec<Diagnostic> {
     };
     let lines = Lines::new(&doc.text);
     let mut wrapper_out = Vec::new();
-    for (start, label) in crate::sql::wrapper::null_condition_calls(&doc.text) {
+    for (start, label) in crate::sql::wrapper::source::null_condition_calls(&doc.text) {
         let method_len = label.split('(').next().map_or(0, str::len);
         wrapper_out.push(
             Diagnostic::new(

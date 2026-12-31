@@ -9,7 +9,10 @@ use serde_json::{Value, json};
 use crate::sql::format::{format_sql, uppercase_sql};
 use crate::sql::log::{parse_entries_detailed, references_ignored_table};
 use crate::sql::preview::{render_with_mapper, sketch};
-use crate::sql::wrapper::{Chain, EntityInfo, analyze, entity_info, render};
+use crate::sql::wrapper::analyze::analyze;
+use crate::sql::wrapper::chain::Chain;
+use crate::sql::wrapper::entity::{EntityInfo, entity_info};
+use crate::sql::wrapper::render::render;
 use crate::syntax::xml::parse_mapper;
 
 fn flat(sql: &str) -> String {
@@ -320,7 +323,11 @@ fn chains(body: &str) -> Vec<Chain> {
         .collect()
 }
 
-fn render_as(chain: &Chain, entity: &str, disabled: &[&str]) -> crate::sql::wrapper::RenderResult {
+fn render_as(
+    chain: &Chain,
+    entity: &str,
+    disabled: &[&str],
+) -> crate::sql::wrapper::render::RenderResult {
     render(
         chain,
         &HashMap::from([("User".to_owned(), info(entity))]),

@@ -1,6 +1,6 @@
 //! 只读检查：渲染出来的 SQL 必须是一条不会改数据的查询。
+use crate::sql::dialect::SqlDialect;
 use crate::sql::params::{declares_bind, node_inner_bounds, strip_xml_comments};
-use crate::sql::preview::SqlDialect;
 use crate::syntax::xml::{MapperXml, XmlNode, param_refs};
 use openidea_plugin::Error;
 use std::collections::BTreeSet;

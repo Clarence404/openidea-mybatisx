@@ -3,10 +3,11 @@ use crate::config::connect::{
     SourceHost, connect_config, connection_is_gone, ensure_connected, find_source, new_password,
 };
 use crate::config::discover::{SqlConfig, discover_configs, ensure_configs};
+use crate::sql::dialect::SqlDialect;
 use crate::sql::params::{
     SqlParamSpec, apply_java_types, collect_statement_params, form_parameters,
 };
-use crate::sql::preview::{SqlDialect, render_with_mapper_for_dialect};
+use crate::sql::preview::render_with_mapper_for_dialect;
 use crate::sql::readonly::{ensure_readonly_query, ensure_safe_statement};
 use crate::syntax::xml::{MapperXml, XmlNode, parse_mapper};
 use openidea_plugin::{DatabaseQueryResult, Error, Invocation, NotificationLevel, host};

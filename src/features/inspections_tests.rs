@@ -192,7 +192,7 @@ fn real_project_inspections() {
             });
         } else {
             run("wrapper", path, &|| {
-                crate::sql::wrapper::null_condition_calls(text);
+                crate::sql::wrapper::source::null_condition_calls(text);
             });
             if text.contains("Wrapper") {
                 run("wrapper-panel", path, &|| {
@@ -245,7 +245,7 @@ fn real_project_inspections() {
         .iter()
         .filter(|(p, t)| p.ends_with(".java") && t.contains("Wrapper"))
     {
-        for chain in crate::sql::wrapper::analyze(text, path) {
+        for chain in crate::sql::wrapper::analyze::analyze(text, path) {
             let params = serde_json::json!({ "chain": chain.to_json() });
             let out = crate::view::render_wrapper(&params, &mock.invocation()).unwrap();
             *wrappers.entry("chains".into()).or_default() += 1;

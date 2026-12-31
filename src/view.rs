@@ -474,7 +474,7 @@ fn wrapper_entities(
     project: &openidea_plugin::Project,
     names: &BTreeSet<String>,
     path: &str,
-) -> HashMap<String, crate::sql::wrapper::EntityInfo> {
+) -> HashMap<String, crate::sql::wrapper::entity::EntityInfo> {
     let source = project
         .read_file(path)
         .ok()
@@ -484,7 +484,7 @@ fn wrapper_entities(
         let Some((_, ty)) = find_java_from(project, name, source.as_ref()) else {
             continue;
         };
-        let mut info = crate::sql::wrapper::entity_info(&ty);
+        let mut info = crate::sql::wrapper::entity::entity_info(&ty);
         // id、逻辑删除等公共字段多半在父类里。
         let mut child = ty;
         for _ in 0..8 {
@@ -507,16 +507,16 @@ pub(crate) fn analyze_wrappers(params: &Value, ctx: &Invocation) -> Result<Value
     let sources = wrapper_sources(params, ctx);
     let mut chains = Vec::new();
     for (path, text) in &sources {
-        chains.extend(crate::sql::wrapper::analyze(text, path));
+        chains.extend(crate::sql::wrapper::analyze::analyze(text, path));
     }
     Ok(json!({
-        "chains": chains.iter().map(crate::sql::wrapper::Chain::to_json).collect::<Vec<_>>(),
+        "chains": chains.iter().map(crate::sql::wrapper::chain::Chain::to_json).collect::<Vec<_>>(),
         "files": sources.iter().map(|(path, _)| path).collect::<Vec<_>>(),
     }))
 }
 
 pub(crate) fn render_wrapper(params: &Value, ctx: &Invocation) -> Result<Value, Error> {
-    let chain = crate::sql::wrapper::Chain::from_json(&params["chain"])
+    let chain = crate::sql::wrapper::chain::Chain::from_json(&params["chain"])
         .ok_or_else(|| Error::Invalid(tr!("缺少 Wrapper 链数据", "The wrapper data is missing")))?;
     let disabled: HashSet<String> = params["disabled"]
         .as_array()
@@ -533,7 +533,7 @@ pub(crate) fn render_wrapper(params: &Value, ctx: &Invocation) -> Result<Value, 
         .project()
         .map(|project| wrapper_entities(&project, &names, &chain.path))
         .unwrap_or_default();
-    let result = crate::sql::wrapper::render(&chain, &entities, &disabled);
+    let result = crate::sql::wrapper::render::render(&chain, &entities, &disabled);
     Ok(result.to_json())
 }
 

@@ -1,8 +1,9 @@
+use crate::sql::dialect::SqlDialect;
 use crate::sql::params::{
     SqlParamSpec, SqlParamType, collect_statement_params, collect_test_names_with_locals,
     form_parameters,
 };
-use crate::sql::preview::{SqlDialect, render_with_mapper};
+use crate::sql::preview::render_with_mapper;
 use crate::sql::readonly::ensure_readonly_query;
 use crate::sql::run::prepare;
 use crate::syntax::xml::parse_mapper;
