@@ -1,4 +1,6 @@
 //! MyBatisX for OpenIDEA：Mapper/XML 导航、补全、诊断、代码生成与格式化。
+use crate::codegen::settings::GenSettings;
+
 #[macro_use]
 mod i18n;
 mod codegen;
@@ -12,11 +14,8 @@ mod mapper_list;
 mod project;
 mod rename;
 mod search;
-mod smartjpa;
 mod sql;
-mod statement_names;
 mod syntax;
-mod templates;
 mod view;
 
 use openidea_plugin::views::Views;
@@ -26,7 +25,6 @@ use openidea_plugin::{
 };
 use serde_json::{Value, json};
 
-use crate::codegen::GenSettings;
 use crate::sql::{format, preview as sql_preview, run as sql_run};
 use crate::syntax::{java, text, xml};
 
@@ -107,8 +105,10 @@ impl MybatisX {
             "refresh" => view::refresh_panel(ctx).map(|()| None),
             "open-counterpart" => counterpart(ctx).map(|_| None),
             "generate-mapper-xml" => generate_xml(ctx).map(|_| None),
-            "generate-statement" => codegen::generate_statement_command(ctx).map(|_| None),
-            "generate-param" => codegen::generate_param_command(ctx).map(Some),
+            "generate-statement" => {
+                crate::codegen::statement::generate_statement_command(ctx).map(|_| None)
+            }
+            "generate-param" => crate::codegen::statement::generate_param_command(ctx).map(Some),
             "generate-code" => generate_code(ctx, arg).map(|_| None),
             "format-sql" => format_current(ctx).map(Some),
             "open-source" => open_source(ctx, arg).map(|_| None),
@@ -545,7 +545,7 @@ fn generate_xml(ctx: &Invocation) -> Result<String, Error> {
             "This file is not a mapper interface"
         )));
     }
-    let path = codegen::ensure_mapper_xml(&project, &editor.path(), &java)?;
+    let path = crate::codegen::statement::ensure_mapper_xml(&project, &editor.path(), &java)?;
     host::open_location(&path, 0, 0)?;
     Ok(tr!("已生成 {path}", "Generated {path}"))
 }
@@ -704,8 +704,8 @@ fn generate_code(ctx: &Invocation, arg: Option<&str>) -> Result<String, Error> {
         Some(v) if !v.trim().is_empty() => v.trim().to_owned(),
         _ => choose_table(&project, &source_id, &schema)?,
     };
-    let table = codegen::Table::read(&project, &source_id, &schema, &table)?;
-    let files = codegen::generate_from_table(&project, &table, &settings)?;
+    let table = crate::codegen::table::Table::read(&project, &source_id, &schema, &table)?;
+    let files = crate::codegen::bundle::generate_from_table(&project, &table, &settings)?;
     host::notify(
         NotificationLevel::Info,
         &tr!("MyBatisX 代码生成", "MyBatisX code generation"),
@@ -861,6 +861,3 @@ mod render_tests;
 
 #[cfg(test)]
 mod editor_tests;
-
-#[cfg(test)]
-mod codegen_tests;

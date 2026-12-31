@@ -5,11 +5,21 @@ use openidea_plugin::{
     DatabaseTableSummary, Project, TextEdit, host,
 };
 
-use crate::codegen::*;
-use crate::smartjpa::{self, annotation_sql_for, generate, mapping_for};
+use crate::codegen::bundle::GeneratedFile;
+use crate::codegen::bundle::apply_bundle;
+use crate::codegen::bundle::render_bundle;
+use crate::codegen::method_name::mapping::mapping_for;
+use crate::codegen::method_name::sql::{annotation_sql_for, generate};
+use crate::codegen::settings::GenSettings;
+use crate::codegen::statement::change_file;
+use crate::codegen::statement::ensure_mapper_xml;
+use crate::codegen::statement::generate_statement_command;
+use crate::codegen::statement::param_edits;
+use crate::codegen::table::KeyType;
+use crate::codegen::table::Table;
+use crate::codegen::templates;
 use crate::syntax::dialect::Dialect;
 use crate::syntax::java::parse_java;
-use crate::templates;
 
 const MAPPER_PATH: &str = "/p/src/main/java/a/dao/OrderMapper.java";
 const XML_PATH: &str = "/p/src/main/resources/mapper/OrderMapper.xml";
@@ -45,7 +55,7 @@ fn new_xml(project: &Project, methods: &str) -> String {
 
 fn sql(entity: &str, name: &str) -> String {
     let (_mock, project) = with_entity(entity);
-    let mapping = smartjpa::entity_mapping(&project, "Order").unwrap();
+    let mapping = crate::codegen::method_name::mapping::entity_mapping(&project, "Order").unwrap();
     let xml = generate(name, &mapping).unwrap().xml;
     xml.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -229,9 +239,10 @@ fn a_mismatch_is_explained_and_changes_nothing() {
         ("selectByIdIn", "Collection<Long> idList"),
         ("selectOneById", "返回类型 String"),
     ] {
-        let error = smartjpa::edits(&project, MAPPER_PATH, &source, name)
-            .unwrap_err()
-            .to_string();
+        let error =
+            crate::codegen::method_name::insert::edits(&project, MAPPER_PATH, &source, name)
+                .unwrap_err()
+                .to_string();
         assert!(error.contains(reason), "{error}");
         assert!(!project.exists(XML_PATH).unwrap());
     }
@@ -255,12 +266,23 @@ fn an_xml_made_for_the_statement_is_not_reported_as_a_conflict() {
     let (mock, project) = with_entity(ENTITY);
     let source = mapper("  Order selectOneByOrderNo(String orderNo);");
     mock.add_file(MAPPER_PATH, &source);
-    let edits = smartjpa::edits(&project, MAPPER_PATH, &source, "selectOneByOrderNo").unwrap();
+    let edits = crate::codegen::method_name::insert::edits(
+        &project,
+        MAPPER_PATH,
+        &source,
+        "selectOneByOrderNo",
+    )
+    .unwrap();
     assert!(edits.is_empty());
     let xml = project.read_file(XML_PATH).unwrap();
     assert!(xml.contains("<select id=\"selectOneByOrderNo\""), "{xml}");
     assert!(mock.notifications()[0].body.contains(XML_PATH));
-    let again = smartjpa::edits(&project, MAPPER_PATH, &source, "selectOneByOrderNo");
+    let again = crate::codegen::method_name::insert::edits(
+        &project,
+        MAPPER_PATH,
+        &source,
+        "selectOneByOrderNo",
+    );
     assert!(again.unwrap_err().to_string().contains("已经有"));
 }
 
@@ -361,7 +383,12 @@ fn an_open_file_is_changed_in_the_editor() {
     let text = "<mapper namespace=\"a.M\">\n</mapper>";
     mock.add_file("/p/M.xml", text);
     mock.open_editor("/p/M.xml", "xml", text, &[(0, 0, 0, 0)]);
-    let edit = smartjpa::append_statement(text, "/p/M.xml", "    <select id=\"a\"/>").unwrap();
+    let edit = crate::codegen::method_name::insert::append_statement(
+        text,
+        "/p/M.xml",
+        "    <select id=\"a\"/>",
+    )
+    .unwrap();
     change_file(&project, "/p/M.xml", &[edit]).unwrap();
     assert!(mock.editor_text().contains("<select id=\"a\"/>\n</mapper>"));
 }
@@ -444,8 +471,8 @@ fn a_note_in_the_statement_stays_out_of_annotation_sql() {
     let (_mock, project) = with_entity(
         "package a.entity;\npublic class Order {\n  private Long id;\n  @TableLogic private Integer deleted;\n}",
     );
-    let mapping = smartjpa::entity_mapping(&project, "Order").unwrap();
-    let sql = smartjpa::annotation_sql("deleteById", &mapping).unwrap();
+    let mapping = crate::codegen::method_name::mapping::entity_mapping(&project, "Order").unwrap();
+    let sql = crate::codegen::method_name::sql::annotation_sql("deleteById", &mapping).unwrap();
     assert!(sql.starts_with("update order set deleted = 1"), "{sql}");
 }
 
@@ -494,14 +521,22 @@ fn the_table_name_comes_from_the_annotation() {
     // 常量看不出是哪张表，不能拿常量名当表名。
     let (_mock, project) = with_entity(&ENTITY.replace("\"t_order\"", "Tables.ORDER"));
     let source = mapper("  Order selectOneById(Long id);");
-    let error = smartjpa::edits(&project, MAPPER_PATH, &source, "selectOneById").unwrap_err();
+    let error =
+        crate::codegen::method_name::insert::edits(&project, MAPPER_PATH, &source, "selectOneById")
+            .unwrap_err();
     assert!(error.to_string().contains("常量"), "{error}");
 }
 
 #[test]
 fn single_letter_words_get_their_own_underscore_with_mybatis_plus() {
-    assert_eq!(smartjpa::plus_name("planAQty"), "plan_a_qty");
-    assert_eq!(smartjpa::plus_name("OrderItem"), "order_item");
+    assert_eq!(
+        crate::codegen::method_name::mapping::plus_name("planAQty"),
+        "plan_a_qty"
+    );
+    assert_eq!(
+        crate::codegen::method_name::mapping::plus_name("OrderItem"),
+        "order_item"
+    );
     let plus = "package a.entity;\nimport com.baomidou.mybatisplus.annotation.TableId;\npublic class Order {\n  @TableId private Long id;\n  private Integer planAQty;\n}";
     assert!(sql(plus, "selectById").contains("select id, plan_a_qty from"));
     // 没用 MyBatis-Plus 时沿用原来的规则。
@@ -529,7 +564,8 @@ fn types_the_entity_does_not_import_are_imported_by_the_mapper() {
     );
     let name = "selectByCreateTimeAndStatusAndLevelAndKindAndNote";
     let source = mapper(&format!("  {name}"));
-    let edits = smartjpa::edits(&project, MAPPER_PATH, &source, name).unwrap();
+    let edits =
+        crate::codegen::method_name::insert::edits(&project, MAPPER_PATH, &source, name).unwrap();
     let java = apply(&source, &edits[0].1);
     for import in [
         "java.util.Date",
@@ -572,7 +608,9 @@ fn a_short_name_already_in_use_is_written_in_full() {
     );
     let source =
         mapper("  selectById").replace("import a.entity", "import x.List;\nimport a.entity");
-    let edits = smartjpa::edits(&project, MAPPER_PATH, &source, "selectById").unwrap();
+    let edits =
+        crate::codegen::method_name::insert::edits(&project, MAPPER_PATH, &source, "selectById")
+            .unwrap();
     let java = apply(&source, &edits[0].1);
     assert!(java.contains("java.util.List<Order> selectById("), "{java}");
     assert!(!java.contains("import java.util.List"), "{java}");
@@ -1116,7 +1154,7 @@ fn the_controller_finds_by_the_type_of_the_key() {
 fn a_saved_template_from_an_older_version_still_renders() {
     let (_mock, project) = project();
     let saved = "import {{basePackage}}.entity.{{entity}};\n@RequestMapping(\"/{{route}}\")\nclass {{class}}Api {\n  @GetMapping(\"/{id}\")\n  {{entity}} getById(@PathVariable Long id) { return null; } // {{unknown}}\n}\n";
-    crate::templates::save("controller", saved).unwrap();
+    crate::codegen::templates::save("controller", saved).unwrap();
     let mut order = table(Dialect::MySql, "t_order", &[column("id", "bigint")]);
     order.comment = Some("{{table}}".into());
     let controller = file(&project, &order, &settings(), "controller").content;
@@ -1130,7 +1168,7 @@ fn a_saved_template_from_an_older_version_still_renders() {
             .content
             .contains(" * {{table}}\n")
     );
-    crate::templates::reset("controller").unwrap();
+    crate::codegen::templates::reset("controller").unwrap();
 }
 
 #[test]
@@ -1587,7 +1625,7 @@ fn generate_code_asks_for_the_schema_once() {
     mock.set_database_table_schema("/p", &at, info);
     mock.answer_next_prompt(Some(&["one"]));
     mock.answer_next_prompt(Some(&["orders"]));
-    super::generate_code(&mock.invocation(), None).unwrap();
+    crate::generate_code(&mock.invocation(), None).unwrap();
     assert!(
         project
             .exists("src/main/java/com/example/entity/Orders.java")
@@ -1604,7 +1642,7 @@ fn a_mapper_xml_is_only_made_for_a_mapper() {
         "package a.service;\npublic class OrderService {\n}",
         &[(0, 0, 0, 0)],
     );
-    assert!(super::generate_xml(&mock.invocation()).is_err());
+    assert!(crate::generate_xml(&mock.invocation()).is_err());
     assert!(
         !project
             .exists("/p/src/main/resources/mapper/OrderService.xml")
@@ -1622,7 +1660,8 @@ fn a_logical_delete_still_needs_a_condition() {
         "/p/src/main/java/a/entity/Order.java",
         "package a.entity;\npublic class Order {\n  @TableId\n  private Long id;\n  private Integer status;\n  @TableLogic\n  private Integer deleted;\n}",
     );
-    let mapping = smartjpa::entity_mapping(&project, "a.entity.Order").unwrap();
+    let mapping =
+        crate::codegen::method_name::mapping::entity_mapping(&project, "a.entity.Order").unwrap();
     for name in ["delete", "deleteAll", "deleteBy", "updateStatus"] {
         assert!(generate(name, &mapping).is_none(), "{name}");
     }

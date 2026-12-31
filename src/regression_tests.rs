@@ -5,8 +5,9 @@ use openidea_plugin::providers::{CodeAction, Providers};
 use openidea_plugin::{Error, Plugin, Project, host};
 use serde_json::Value;
 
-use crate::codegen::{ensure_mapper_xml, generate_statement_edits};
-use crate::smartjpa::{generate, mapping_for};
+use crate::codegen::method_name::mapping::mapping_for;
+use crate::codegen::method_name::sql::generate;
+use crate::codegen::statement::{ensure_mapper_xml, generate_statement_edits};
 use crate::syntax::java::parse_java;
 
 const JAVA: &str = "/p/src/main/java/a/dao/OrderMapper.java";

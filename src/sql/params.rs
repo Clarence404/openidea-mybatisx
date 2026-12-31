@@ -106,7 +106,8 @@ pub fn apply_java_types(
         return;
     };
     let body = &source[statement.start..statement.end];
-    let names = crate::statement_names::statement_names(project, Some(&java), &method, body);
+    let names =
+        crate::codegen::statement_names::statement_names(project, Some(&java), &method, body);
     for spec in params {
         let known = names.iter().find(|(name, _)| *name == spec.name);
         let ty = match (known, method.params.as_slice()) {

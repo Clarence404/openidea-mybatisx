@@ -22,7 +22,9 @@ pub fn statement_names(
             return Vec::new();
         }
         find_java_from(project, type_name(ty), mapper)
-            .and_then(|(_, java)| crate::smartjpa::entity_mapping(project, &java.fqn))
+            .and_then(|(_, java)| {
+                crate::codegen::method_name::mapping::entity_mapping(project, &java.fqn)
+            })
             .map(|m| m.columns.into_iter().map(|c| (c.property, c.ty)).collect())
             .unwrap_or_default()
     };

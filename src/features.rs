@@ -9,11 +9,11 @@ use openidea_plugin::{
     Diagnostic, Error, Location, NotificationLevel, Position, Range, Severity, TextEdit, host,
 };
 
+use crate::codegen::statement_names::statement_names;
 use crate::project::java_files::{JavaFile, find_java_by_namespace, find_java_from};
 use crate::project::mappers::{MapperMethods, methods_to_write, missing_statements};
 use crate::project::properties::{find_property, object_at, resolve_property};
 use crate::project::xml_files::{cached_search, find_xmls, same_named_xmls};
-use crate::statement_names::statement_names;
 use crate::syntax::java::{JavaType, Method, parse_java};
 use crate::syntax::text::ident_span;
 use crate::syntax::text::{Lines, after_last, byte_at, range, word_span};
@@ -94,12 +94,13 @@ impl Providers for FeatureProvider {
                 Error::Invalid(tr!("文件不在项目里", "The file is not in the project"))
             })?;
             let edits =
-                crate::smartjpa::edits(&project, &doc.path, &doc.text, name).inspect_err(|e| {
-                    // 被拒绝时由调用方统一说明。
-                    if !matches!(e, Error::Denied(_)) {
-                        host::notify(NotificationLevel::Warning, "MyBatisX", &e.to_string());
-                    }
-                })?;
+                crate::codegen::method_name::insert::edits(&project, &doc.path, &doc.text, name)
+                    .inspect_err(|e| {
+                        // 被拒绝时由调用方统一说明。
+                        if !matches!(e, Error::Denied(_)) {
+                            host::notify(NotificationLevel::Warning, "MyBatisX", &e.to_string());
+                        }
+                    })?;
             return Ok(CodeAction { edits, ..action });
         }
         if let Some(method_name) = data.strip_prefix("generate-sql:") {
@@ -110,9 +111,13 @@ impl Providers for FeatureProvider {
                 return Ok(action);
             };
             let sql = host::project_of(&doc.path)
-                .and_then(|project| crate::smartjpa::mapping_for(&project, &java, None))
+                .and_then(|project| {
+                    crate::codegen::method_name::mapping::mapping_for(&project, &java, None)
+                })
                 .and_then(|mapping| {
-                    crate::smartjpa::annotation_sql_for(&doc.text, method, &mapping)
+                    crate::codegen::method_name::sql::annotation_sql_for(
+                        &doc.text, method, &mapping,
+                    )
                 });
             let Some(sql) = sql else {
                 host::notify(
@@ -148,7 +153,7 @@ impl Providers for FeatureProvider {
             let Some(method) = java.methods.iter().find(|m| m.name == method_name) else {
                 return Ok(action);
             };
-            let edits = crate::codegen::param_edits(&doc.text, &java, method);
+            let edits = crate::codegen::statement::param_edits(&doc.text, &java, method);
             if edits.is_empty() {
                 return Ok(action);
             }
@@ -163,8 +168,9 @@ impl Providers for FeatureProvider {
             let Some(project) = host::project_of(&doc.path) else {
                 return Ok(action);
             };
-            let (path, edits) =
-                crate::codegen::generate_statement_edits(&project, &doc.path, &java, method)?;
+            let (path, edits) = crate::codegen::statement::generate_statement_edits(
+                &project, &doc.path, &java, method,
+            )?;
             if edits.is_empty() {
                 host::notify(
                     NotificationLevel::Info,
@@ -420,7 +426,7 @@ fn result_property(
     if let Some(property) = crate::syntax::xml::attribute(tag, "property") {
         return Some(property.to_owned());
     }
-    let mapped = crate::smartjpa::entity_mapping(project, &object.fqn)
+    let mapped = crate::codegen::method_name::mapping::entity_mapping(project, &object.fqn)
         .and_then(|m| m.columns.into_iter().find(|c| c.column == column));
     Some(mapped.map_or_else(|| column_to_property(column), |c| c.property))
 }
@@ -647,8 +653,11 @@ fn xml_completion(doc: &Document, byte: usize) -> Vec<CompletionItem> {
             .collect(),
         ("id" | "result" | "association" | "collection", "property" | "column") => {
             let mapper = java();
-            let entity = object_at(&project, &object_scopes(text, byte), mapper.as_ref())
-                .and_then(|object| crate::smartjpa::entity_mapping(&project, &object.java.fqn));
+            let entity = object_at(&project, &object_scopes(text, byte), mapper.as_ref()).and_then(
+                |object| {
+                    crate::codegen::method_name::mapping::entity_mapping(&project, &object.java.fqn)
+                },
+            );
             entity
                 .map(|m| m.columns)
                 .unwrap_or_default()
@@ -699,7 +708,7 @@ fn java_completion(doc: &Document, byte: usize) -> Vec<CompletionItem> {
         .map(|ann| CompletionItem::new(ann, CompletionKind::Keyword))
         .collect();
     }
-    crate::smartjpa::completion(doc, &java, byte)
+    crate::codegen::method_name::insert::completion(doc, &java, byte)
 }
 
 fn java_code_actions(doc: &Document, selection: Range) -> Vec<CodeAction> {
@@ -721,11 +730,11 @@ fn java_code_actions(doc: &Document, selection: Range) -> Vec<CodeAction> {
         edits: vec![],
         data: Some(format!("smart-sql:{name}")),
     };
-    if let Some(crate::smartjpa::Target::Bare(start, end)) =
-        crate::smartjpa::target(&doc.text, &java, byte)
+    if let Some(crate::codegen::method_name::insert::Target::Bare(start, end)) =
+        crate::codegen::method_name::insert::target(&doc.text, &java, byte)
     {
         let name = &doc.text[start..end];
-        if crate::smartjpa::looks_generable(name) {
+        if crate::codegen::method_name::insert::looks_generable(name) {
             out.push(smart(name));
         }
         return out;
@@ -754,7 +763,7 @@ fn java_code_actions(doc: &Document, selection: Range) -> Vec<CodeAction> {
         {
             let ids = std::iter::once(method.name.as_str());
             if !missing_statements(&project, &java.fqn, ids).is_empty() {
-                if crate::smartjpa::looks_generable(&method.name) {
+                if crate::codegen::method_name::insert::looks_generable(&method.name) {
                     out.push(smart(&method.name));
                 }
                 out.push(CodeAction {
@@ -770,7 +779,7 @@ fn java_code_actions(doc: &Document, selection: Range) -> Vec<CodeAction> {
             }
         }
         if method.params.len() > 1
-            && !crate::codegen::param_edits(&doc.text, &java, method).is_empty()
+            && !crate::codegen::statement::param_edits(&doc.text, &java, method).is_empty()
         {
             out.push(CodeAction {
                 title: tr!(

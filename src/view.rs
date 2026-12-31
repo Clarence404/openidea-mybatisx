@@ -6,14 +6,14 @@ use openidea_plugin::views::{View, ViewEvent, Viewport, Views};
 use openidea_plugin::{Error, Invocation, host};
 use serde_json::{Value, json};
 
-use crate::codegen::{self, GenSettings};
+use crate::codegen::settings::GenSettings;
+use crate::codegen::templates;
 use crate::mapper_list::{self, build_snapshot};
 use crate::project::java_files::find_java_from;
 use crate::sql::log as sql_log;
 use crate::sql::preview as sql_preview;
 use crate::syntax::xml::node_body;
 use crate::syntax::xml::{MapperXml, XmlNode};
-use crate::templates;
 
 const VIEW: &str = "mybatis";
 
@@ -354,15 +354,15 @@ fn codegen_preview(params: &Value, ctx: &Invocation, write: bool) -> Result<Valu
         .as_str()
         .filter(|value| !value.is_empty())
         .ok_or_else(|| Error::Invalid(tr!("请选择数据表", "Choose a table")))?;
-    let table = codegen::Table::read(&project, source_id, schema, table)?;
+    let table = crate::codegen::table::Table::read(&project, source_id, schema, table)?;
     let settings = GenSettings::from_json(params.get("settings").unwrap_or(&json!({})));
-    let files = codegen::render_bundle(&project, &table, &settings)?;
+    let files = crate::codegen::bundle::render_bundle(&project, &table, &settings)?;
     let results = if write {
         let merge_entity = params
             .get("mergeEntity")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        codegen::apply_bundle(&project, &files, merge_entity)?
+        crate::codegen::bundle::apply_bundle(&project, &files, merge_entity)?
     } else {
         Vec::new()
     };

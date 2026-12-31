@@ -1,9 +1,23 @@
 use std::path::Path;
 
+use crate::codegen::method_name::grammar::suggestions;
+use crate::codegen::method_name::insert::bare_name;
+use crate::codegen::method_name::insert::completion;
+use crate::codegen::method_name::insert::edits;
+use crate::codegen::method_name::mapping::Column;
+use crate::codegen::method_name::mapping::Mapping;
+use crate::codegen::method_name::mapping::entity_mapping;
+use crate::codegen::method_name::mapping::mapping_for;
+use crate::codegen::method_name::sql::annotation_sql;
+use crate::codegen::method_name::sql::generate;
+use crate::syntax::java::parse_java;
+use crate::syntax::xml::attribute;
+use crate::syntax::xml::parse_mapper;
+use openidea_plugin::Project;
+use openidea_plugin::TextEdit;
+use openidea_plugin::host;
 use openidea_plugin::mock::MockHost;
 use openidea_plugin::text;
-
-use super::*;
 
 fn blog() -> Mapping {
     let column = |property: &str, column: &str, ty: &str| Column {
