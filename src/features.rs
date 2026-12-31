@@ -9,10 +9,10 @@ use openidea_plugin::{
     Diagnostic, Error, Location, NotificationLevel, Position, Range, Severity, TextEdit, host,
 };
 
-use crate::project::{
-    JavaFile, MapperMethods, cached_search, find_java_by_namespace, find_java_from, find_property,
-    find_xmls, methods_to_write, missing_statements, object_at, resolve_property, same_named_xmls,
-};
+use crate::project::java_files::{JavaFile, find_java_by_namespace, find_java_from};
+use crate::project::mappers::{MapperMethods, methods_to_write, missing_statements};
+use crate::project::properties::{find_property, object_at, resolve_property};
+use crate::project::xml_files::{cached_search, find_xmls, same_named_xmls};
 use crate::statement_names::statement_names;
 use crate::syntax::java::{JavaType, Method, parse_java};
 use crate::syntax::text::ident_span;
@@ -190,7 +190,9 @@ impl FeatureProvider {
     fn xml_definition(&mut self, doc: &Document, byte: usize) -> Vec<Location> {
         if let Some(class_name) = crate::syntax::xml::class_name_at(&doc.text, byte) {
             return host::project_of(&doc.path)
-                .map(|project| crate::project::class_locations(&project, class_name, &doc.path))
+                .map(|project| {
+                    crate::project::java_files::class_locations(&project, class_name, &doc.path)
+                })
                 .unwrap_or_default();
         }
         let Some(xml) = parse_mapper(&doc.text) else {
@@ -291,7 +293,7 @@ fn xml_targets(
     kind: RefKind,
     id: &str,
 ) -> Vec<Location> {
-    let locations = |files: crate::project::XmlFiles| -> Vec<Location> {
+    let locations = |files: crate::project::xml_files::XmlFiles| -> Vec<Location> {
         files
             .with_id(kind, id)
             .filter_map(|(file, node)| {
@@ -343,7 +345,7 @@ fn usages(
     paths.extend(
         hits.into_iter()
             .map(|hit| hit.location.path)
-            .filter(|path| !crate::paths::is_build_output(&root, path)),
+            .filter(|path| !crate::project::paths::is_build_output(&root, path)),
     );
     paths.remove(&doc.path);
     for path in paths {
@@ -606,7 +608,7 @@ fn xml_completion(doc: &Document, byte: usize) -> Vec<CompletionItem> {
             let name = from + after_last(&text[from..byte], |c| c == '.');
             let (package, typed) = (&text[from..name], &text[name..byte]);
             let mapper = attribute == "namespace";
-            crate::project::classes_like(&project, &doc.path, package, typed, mapper)
+            crate::project::java_files::classes_like(&project, &doc.path, package, typed, mapper)
                 .into_iter()
                 .enumerate()
                 .map(|(i, class)| {

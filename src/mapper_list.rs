@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 use openidea_plugin::{Error, Invocation, Project, host};
 use serde_json::{Value, json};
 
-use crate::project::{MapperFile, MapperXmls, load_mapper, mapper_entity_package, mapper_xmls};
+use crate::project::mappers::{
+    MapperFile, MapperXmls, load_mapper, mapper_entity_package, mapper_xmls,
+};
 use crate::syntax::xml::MapperXml;
 use crate::syntax::xml::{node_body, opening_tag_end};
 
@@ -339,7 +341,7 @@ fn check(project: &Project, mapper: &MapperFile) -> Vec<Value> {
             ));
         }
         None => {
-            for method in crate::project::methods_to_write(project, &mapper.java) {
+            for method in crate::project::mappers::methods_to_write(project, &mapper.java) {
                 issues.push(issue_json(
                     &mapper.java_path,
                     &mapper.java_text,
@@ -355,7 +357,7 @@ fn check(project: &Project, mapper: &MapperFile) -> Vec<Value> {
             }
         }
         Some(xml) => {
-            for method in crate::project::methods_to_write(project, &mapper.java) {
+            for method in crate::project::mappers::methods_to_write(project, &mapper.java) {
                 if !mapper.has_statement(&method.name) {
                     issues.push(issue_json(
                         &mapper.java_path,
@@ -372,9 +374,9 @@ fn check(project: &Project, mapper: &MapperFile) -> Vec<Value> {
                 }
             }
             if let Some(path) = mapper.xml_path.as_deref() {
-                let methods = crate::project::MapperMethods::of(
+                let methods = crate::project::mappers::MapperMethods::of(
                     project,
-                    crate::project::JavaFile {
+                    crate::project::java_files::JavaFile {
                         path: mapper.java_path.clone(),
                         text: mapper.java_text.clone(),
                         java: mapper.java.clone(),

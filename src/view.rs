@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 use crate::codegen::{self, GenSettings};
 use crate::mapper_list::{self, build_snapshot};
+use crate::project::java_files::find_java_from;
 use crate::sql::log as sql_log;
 use crate::sql::preview as sql_preview;
 use crate::syntax::xml::node_body;
@@ -474,7 +475,6 @@ fn wrapper_entities(
     names: &BTreeSet<String>,
     path: &str,
 ) -> HashMap<String, crate::sql::wrapper::EntityInfo> {
-    use crate::project::find_java_from;
     let source = project
         .read_file(path)
         .ok()

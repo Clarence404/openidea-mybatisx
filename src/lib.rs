@@ -9,7 +9,6 @@ mod file_icons;
 mod index;
 mod language;
 mod mapper_list;
-mod paths;
 mod project;
 mod rename;
 mod search;
@@ -444,8 +443,8 @@ fn counterpart(ctx: &Invocation) -> Result<String, Error> {
             .namespace
             .as_deref()
             .ok_or_else(|| Error::Invalid(tr!("缺少 namespace", "The namespace is missing")))?;
-        let (path, text) =
-            project::find_java_by_namespace(&project, namespace).ok_or_else(|| {
+        let (path, text) = crate::project::java_files::find_java_by_namespace(&project, namespace)
+            .ok_or_else(|| {
                 Error::Invalid(tr!(
                     "找不到接口 {namespace}",
                     "The interface {namespace} was not found"
@@ -484,7 +483,7 @@ fn counterpart(ctx: &Invocation) -> Result<String, Error> {
             .and_then(|selection| text::byte_at(&doc.text, selection.start))
             .and_then(|byte| method_name_at(&java, byte));
         // 语句可能在同一个 namespace 的另一个文件里。
-        let files = project::find_xmls(&project, &java.fqn);
+        let files = crate::project::xml_files::find_xmls(&project, &java.fqn);
         let statement = method.and_then(|name| {
             let (file, node) = files.with_id(xml::RefKind::Statement, name).next()?;
             Some((
@@ -674,12 +673,13 @@ fn open_source(ctx: &Invocation, arg: Option<&str>) -> Result<String, Error> {
             "The argument must look like namespace#id"
         ))
     })?;
-    let (path, text) = project::find_java_by_namespace(&project, namespace).ok_or_else(|| {
-        Error::Invalid(tr!(
-            "找不到接口 {namespace}",
-            "The interface {namespace} was not found"
-        ))
-    })?;
+    let (path, text) = crate::project::java_files::find_java_by_namespace(&project, namespace)
+        .ok_or_else(|| {
+            Error::Invalid(tr!(
+                "找不到接口 {namespace}",
+                "The interface {namespace} was not found"
+            ))
+        })?;
     let java = java::parse_java(&text)
         .ok_or_else(|| Error::Invalid(tr!("无法解析接口", "The interface could not be parsed")))?;
     let method = java.methods.iter().find(|m| m.name == id);

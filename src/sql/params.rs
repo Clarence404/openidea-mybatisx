@@ -95,7 +95,7 @@ pub fn apply_java_types(
     let method = mapper
         .namespace
         .as_deref()
-        .and_then(|ns| crate::project::find_java_by_namespace(project, ns))
+        .and_then(|ns| crate::project::java_files::find_java_by_namespace(project, ns))
         .and_then(|(_, text)| crate::syntax::java::parse_java(&text))
         .and_then(|java| {
             let id = statement.attr_value("id")?;

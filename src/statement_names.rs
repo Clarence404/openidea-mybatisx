@@ -1,5 +1,5 @@
 //! 语句里可以引用的名字。
-use crate::project::find_java_from;
+use crate::project::java_files::find_java_from;
 use crate::syntax::java::JavaType;
 use crate::syntax::java::Method;
 use crate::syntax::java::base_type;

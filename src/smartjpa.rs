@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use openidea_plugin::providers::{CompletionItem, CompletionKind, Document};
 use openidea_plugin::{Error, NotificationLevel, Project, TextEdit, host};
 
-use crate::project::{extends_plus, find_java_from, table_of};
+use crate::project::java_files::find_java_from;
+use crate::project::mappers::{extends_plus, table_of};
 use crate::syntax::java::{Annotation, JavaType, Method, Param, parse_java};
 use crate::syntax::java::{base_type, is_scalar};
 use crate::syntax::text::{camel_to_snake, capitalize, line_bounds, mask_java, range};
@@ -1632,7 +1633,7 @@ fn completion_mapping(doc: &Document, java: &JavaType) -> Option<Mapping> {
     let xml = if extends_plus(&project, java) {
         None
     } else {
-        crate::project::find_xml_text(&project, java).map(|(_, text)| text)
+        crate::project::xml_files::find_xml_text(&project, java).map(|(_, text)| text)
     };
     let mapping = mapping_for(&project, java, xml.as_deref())?;
     RECENT.with(|r| *r.borrow_mut() = Some((doc.path.clone(), Instant::now(), mapping.clone())));
@@ -1720,7 +1721,7 @@ pub fn edits(
         .iter()
         .find(|m| bare.is_none() && m.name == name && m.is_abstract());
     let plan = |xml: Option<&str>| plan(project, text, &java, method, name, xml);
-    let (xml_path, xml) = match crate::project::find_xml_text(project, &java) {
+    let (xml_path, xml) = match crate::project::xml_files::find_xml_text(project, &java) {
         Some(found) => found,
         None => {
             // 先确认生成得出来，再新建文件。

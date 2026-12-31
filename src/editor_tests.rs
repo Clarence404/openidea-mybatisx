@@ -9,7 +9,7 @@ use openidea_plugin::search::SearchProvider;
 use openidea_plugin::{Location, Position, Range, TextEdit, TextMatch, TextQuery, TextSearch};
 
 use crate::features::{FeatureProvider, java_diagnostics, xml_diagnostics};
-use crate::paths::is_build_output;
+use crate::project::paths::is_build_output;
 use crate::rename::MybatisRename;
 
 /// 装好这些文件的项目；全文搜索和宿主一样在文件内容里找。
@@ -713,7 +713,8 @@ fn same_named_classes_are_told_apart_or_left_alone() {
         let _host = host(files);
         let project = openidea_plugin::host::project_of("/p/x").unwrap();
         let from = crate::syntax::java::parse_java(from);
-        crate::project::find_java_from(&project, name, from.as_ref()).map(|(path, _)| path)
+        crate::project::java_files::find_java_from(&project, name, from.as_ref())
+            .map(|(path, _)| path)
     };
     let both = [
         ("/p/a/Order.java", a.as_str()),

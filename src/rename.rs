@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use openidea_plugin::providers::{Document, PrepareRename, RenameProvider};
 use openidea_plugin::{Error, NotificationLevel, Position, Project, TextEdit, TextQuery, host};
 
-use crate::paths::is_build_output;
-use crate::project::{JavaFile, find_java_from};
+use crate::project::java_files::{JavaFile, find_java_from};
+use crate::project::paths::is_build_output;
 use crate::syntax::java::{JavaType, parse_java};
 use crate::syntax::text::{Lines, byte_at, range};
 use crate::syntax::xml::{RefKind, parse_mapper};

@@ -4,9 +4,8 @@
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 
+use crate::project::mappers::mapper_xmls;
 use openidea_plugin::{FileDecoration, host};
-
-use crate::project::mapper_xmls;
 
 const SET: &str = "mybatis";
 const ICON: &str = "mapper-xml";

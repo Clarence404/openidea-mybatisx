@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use openidea_plugin::{DatabaseColumn, Error, Invocation, Project, TextEdit, host};
 use serde_json::{Value, json};
 
-use crate::project::{JavaFile, MapperMethods, cached_search, find_java_from, find_xml, find_xmls};
+use crate::project::java_files::{JavaFile, find_java_from};
+use crate::project::mappers::MapperMethods;
+use crate::project::xml_files::{cached_search, find_xml, find_xmls};
 use crate::smartjpa::{Column, Mapping, Target, looks_generable, target};
 use crate::syntax::dialect::Dialect;
 use crate::syntax::java::{Annotation, JavaType, Method, parse_java};
@@ -154,7 +156,7 @@ pub fn ensure_mapper_xml(
 
 /// 没找到接口的 XML，不等于没有：可能有语法错误，或 namespace 对不上。这时不能生成新的。
 fn ensure_no_unusable_xml(project: &Project, java: &JavaType, path: &str) -> Result<(), Error> {
-    let mut candidates = crate::project::xml_candidates(project, java);
+    let mut candidates = crate::project::xml_files::xml_candidates(project, java);
     candidates.push(path.to_owned());
     for candidate in candidates {
         // 编译输出里的副本不算。
@@ -237,7 +239,7 @@ pub fn mapper_xml_body(
         mapping
     });
     let mut written = BTreeSet::new();
-    for method in crate::project::methods_to_write(project, java) {
+    for method in crate::project::mappers::methods_to_write(project, java) {
         // 重载的方法共用一条语句，id 重复 MyBatis 启动不了。
         if !written.insert(method.name.as_str()) {
             continue;
@@ -450,7 +452,7 @@ pub fn generate_statement_edits(
 /// 修改已有文件：打开着就改编辑器里的内容，可以撤销；没打开才写文件，宿主不能改没打开的文档。
 pub fn change_file(project: &Project, path: &str, edits: &[TextEdit]) -> Result<(), Error> {
     // 改开着的文件时，宿主只收项目内的相对路径；搜索和文件列表给的是绝对路径。
-    let relative = crate::paths::relative_path(path, &project.root()?);
+    let relative = crate::project::paths::relative_path(path, &project.root()?);
     match project.document(&relative) {
         Ok(document) => project
             .apply_document_edits(&relative, document.version, edits)
@@ -1217,7 +1219,7 @@ fn same_named(
         .filter_map(|path| {
             let text = project.read_file(path).ok()?;
             let java = parse_java(&text).filter(|java| java.name == name)?;
-            let path = crate::paths::relative_path(path, &root);
+            let path = crate::project::paths::relative_path(path, &root);
             Some(JavaFile { path, text, java })
         })
         .collect();
@@ -1237,11 +1239,11 @@ fn entity_place(
 ) -> Result<Place, Error> {
     let package = &settings.entity_package;
     if let Some(mapper) = &mapper.file
-        && let Some(name) = crate::project::mapper_entity(&mapper.java)
+        && let Some(name) = crate::project::mappers::mapper_entity(&mapper.java)
         && let Some(mut entity) = JavaFile::find(project, name, Some(&mapper.java))
     {
         ensure_own_entity(&entity.path, &entity.java, table)?;
-        entity.path = crate::paths::relative_path(&entity.path, &project.root()?);
+        entity.path = crate::project::paths::relative_path(&entity.path, &project.root()?);
         let place = Place::at(project, settings, package, &entity.java.name)?;
         return Ok(place.moved_to(entity));
     }
@@ -1275,7 +1277,7 @@ fn module_of_package(
         .find_files(&format!("**/{dir}*.java"), 500)?
         .iter()
         .filter_map(|path| {
-            let path = crate::paths::relative_path(path, &root);
+            let path = crate::project::paths::relative_path(path, &root);
             let (module, name) = path.split_once(&dir)?;
             (!name.contains('/')).then(|| module.to_owned())
         })
@@ -1350,7 +1352,7 @@ pub fn render_bundle(
     };
     // 同一个 namespace 有两份 XML，MyBatis 启动时会报重复。
     let xml = match mapper_xml_of(project, &interface) {
-        Some(path) => crate::paths::relative_path(&path, &project.root()?),
+        Some(path) => crate::project::paths::relative_path(&path, &project.root()?),
         None => {
             let dir = resource_dir(&settings.mapper_dir);
             format!("{}{dir}/{class_name}Mapper.xml", settings.module())
@@ -1409,7 +1411,7 @@ fn resource_dir(dir: &str) -> String {
 
 /// 接口现有的 XML；有语法错误、但看得出属于它的也算。
 fn mapper_xml_of(project: &Project, mapper: &JavaType) -> Option<String> {
-    crate::project::xml_candidates(project, mapper)
+    crate::project::xml_files::xml_candidates(project, mapper)
         .into_iter()
         .filter(|path| !path.contains("/target/") && !path.contains("/build/"))
         .find(|path| {
