@@ -2,10 +2,10 @@
 #[macro_use]
 mod i18n;
 mod codegen;
+mod config;
 mod diagnostics;
 mod features;
 mod file_icons;
-mod format;
 mod index;
 mod language;
 mod mapper_list;
@@ -14,13 +14,11 @@ mod project;
 mod rename;
 mod search;
 mod smartjpa;
-mod sql_log;
-mod sql_preview;
-mod sql_run;
+mod sql;
+mod statement_names;
 mod syntax;
 mod templates;
 mod view;
-mod wrapper;
 
 use openidea_plugin::views::Views;
 use openidea_plugin::{
@@ -30,6 +28,7 @@ use openidea_plugin::{
 use serde_json::{Value, json};
 
 use crate::codegen::GenSettings;
+use crate::sql::{format, preview as sql_preview, run as sql_run};
 use crate::syntax::{java, text, xml};
 
 #[derive(Default)]

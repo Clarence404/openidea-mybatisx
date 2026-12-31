@@ -544,7 +544,7 @@ impl Table {
             schema: schema.to_owned(),
             table: table.to_owned(),
         })?;
-        let source = crate::project::connected_data_sources(project)
+        let source = crate::config::sources::connected_data_sources(project)
             .into_iter()
             .find(|source| source.source_id == source_id)
             .unwrap_or_default();

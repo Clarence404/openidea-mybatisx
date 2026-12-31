@@ -6,11 +6,11 @@ use openidea_plugin::language_features::{Document, FormatOptions, LanguageFeatur
 use openidea_plugin::text::{offset, position};
 use serde_json::{Value, json};
 
-use crate::format::{format_sql, uppercase_sql};
-use crate::sql_log::{parse_entries_detailed, references_ignored_table};
-use crate::sql_preview::{render_with_mapper, sketch};
+use crate::sql::format::{format_sql, uppercase_sql};
+use crate::sql::log::{parse_entries_detailed, references_ignored_table};
+use crate::sql::preview::{render_with_mapper, sketch};
+use crate::sql::wrapper::{Chain, EntityInfo, analyze, entity_info, render};
 use crate::syntax::xml::parse_mapper;
-use crate::wrapper::{Chain, EntityInfo, analyze, entity_info, render};
 
 fn flat(sql: &str) -> String {
     sql.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -320,7 +320,7 @@ fn chains(body: &str) -> Vec<Chain> {
         .collect()
 }
 
-fn render_as(chain: &Chain, entity: &str, disabled: &[&str]) -> crate::wrapper::RenderResult {
+fn render_as(chain: &Chain, entity: &str, disabled: &[&str]) -> crate::sql::wrapper::RenderResult {
     render(
         chain,
         &HashMap::from([("User".to_owned(), info(entity))]),

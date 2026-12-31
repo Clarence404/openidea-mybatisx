@@ -5,7 +5,7 @@ use openidea_plugin::language_features::{
 use openidea_plugin::{Error, Range, TextEdit, text};
 
 use crate::features;
-use crate::format::{format_range, format_sql, uppercase_sql};
+use crate::sql::format::{format_range, format_sql, uppercase_sql};
 use crate::syntax::xml::parse_mapper;
 
 #[derive(Default)]

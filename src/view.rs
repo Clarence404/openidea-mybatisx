@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 
 use crate::codegen::{self, GenSettings};
 use crate::mapper_list::{self, build_snapshot};
-use crate::sql_log;
-use crate::sql_preview;
+use crate::sql::log as sql_log;
+use crate::sql::preview as sql_preview;
 use crate::syntax::xml::node_body;
 use crate::syntax::xml::{MapperXml, XmlNode};
 use crate::templates;
@@ -189,7 +189,7 @@ fn handle_rpc(method: &str, params: &Value, ctx: &Invocation) -> Result<Value, E
                 .filter(|value| !value.trim().is_empty())
                 .ok_or_else(|| Error::Invalid(tr!("SQL 为空", "The SQL is empty")))?;
             let max_rows = params["maxRows"].as_u64().unwrap_or(100).min(1000) as u32;
-            let result = crate::sql_run::execute_query(ctx, source_id, sql, max_rows)?;
+            let result = crate::sql::run::execute_query(ctx, source_id, sql, max_rows)?;
             serde_json::to_value(result).map_err(|error| Error::Invalid(error.to_string()))
         }
         "openInDbConsole" => {
@@ -197,7 +197,7 @@ fn handle_rpc(method: &str, params: &Value, ctx: &Invocation) -> Result<Value, E
                 .as_str()
                 .filter(|value| !value.is_empty())
                 .ok_or_else(|| Error::Invalid(tr!("请选择数据源", "Choose a data source")))?;
-            crate::sql_run::open_console(ctx, source_id, params["sql"].as_str())?;
+            crate::sql::run::open_console(ctx, source_id, params["sql"].as_str())?;
             Ok(json!({"opened": true}))
         }
         "sendToOutput" => {
@@ -220,7 +220,7 @@ fn handle_rpc(method: &str, params: &Value, ctx: &Invocation) -> Result<Value, E
         }
         "codegenConnect" => {
             let name = params["name"].as_str().unwrap_or("");
-            let source_id = crate::sql_run::connect_by_name(ctx, name)?;
+            let source_id = crate::config::connect::connect_by_name(ctx, name)?;
             Ok(json!({"sourceId": source_id}))
         }
         "codegenSchemas" => codegen_schemas(params, ctx),
@@ -236,7 +236,7 @@ fn handle_rpc(method: &str, params: &Value, ctx: &Invocation) -> Result<Value, E
         "dynamicParams" => {
             let path = params["path"].as_str().unwrap_or("");
             let id = params["id"].as_str().unwrap_or("");
-            Ok(json!({"params": crate::sql_run::sample_params(ctx, path, id)?}))
+            Ok(json!({"params": crate::sql::params::sample_params(ctx, path, id)?}))
         }
         "wrapperChains" => analyze_wrappers(params, ctx),
         "renderWrapper" => render_wrapper(params, ctx),
@@ -277,7 +277,7 @@ fn codegen_options(ctx: &Invocation) -> Result<Value, Error> {
     let project = ctx
         .project()
         .ok_or_else(|| Error::Invalid(tr!("没有打开的项目", "No project is open")))?;
-    let sources: Vec<_> = crate::project::data_source_choices(&project)
+    let sources: Vec<_> = crate::config::sources::data_source_choices(&project)
         .into_iter()
         .map(|choice| {
             json!({
@@ -473,7 +473,7 @@ fn wrapper_entities(
     project: &openidea_plugin::Project,
     names: &BTreeSet<String>,
     path: &str,
-) -> HashMap<String, crate::wrapper::EntityInfo> {
+) -> HashMap<String, crate::sql::wrapper::EntityInfo> {
     use crate::project::find_java_from;
     let source = project
         .read_file(path)
@@ -484,7 +484,7 @@ fn wrapper_entities(
         let Some((_, ty)) = find_java_from(project, name, source.as_ref()) else {
             continue;
         };
-        let mut info = crate::wrapper::entity_info(&ty);
+        let mut info = crate::sql::wrapper::entity_info(&ty);
         // id、逻辑删除等公共字段多半在父类里。
         let mut child = ty;
         for _ in 0..8 {
@@ -507,16 +507,16 @@ pub(crate) fn analyze_wrappers(params: &Value, ctx: &Invocation) -> Result<Value
     let sources = wrapper_sources(params, ctx);
     let mut chains = Vec::new();
     for (path, text) in &sources {
-        chains.extend(crate::wrapper::analyze(text, path));
+        chains.extend(crate::sql::wrapper::analyze(text, path));
     }
     Ok(json!({
-        "chains": chains.iter().map(crate::wrapper::Chain::to_json).collect::<Vec<_>>(),
+        "chains": chains.iter().map(crate::sql::wrapper::Chain::to_json).collect::<Vec<_>>(),
         "files": sources.iter().map(|(path, _)| path).collect::<Vec<_>>(),
     }))
 }
 
 pub(crate) fn render_wrapper(params: &Value, ctx: &Invocation) -> Result<Value, Error> {
-    let chain = crate::wrapper::Chain::from_json(&params["chain"])
+    let chain = crate::sql::wrapper::Chain::from_json(&params["chain"])
         .ok_or_else(|| Error::Invalid(tr!("缺少 Wrapper 链数据", "The wrapper data is missing")))?;
     let disabled: HashSet<String> = params["disabled"]
         .as_array()
@@ -533,7 +533,7 @@ pub(crate) fn render_wrapper(params: &Value, ctx: &Invocation) -> Result<Value, 
         .project()
         .map(|project| wrapper_entities(&project, &names, &chain.path))
         .unwrap_or_default();
-    let result = crate::wrapper::render(&chain, &entities, &disabled);
+    let result = crate::sql::wrapper::render(&chain, &entities, &disabled);
     Ok(result.to_json())
 }
 

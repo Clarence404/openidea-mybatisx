@@ -67,7 +67,7 @@ pub fn build_snapshot(ctx: &Invocation, refresh: bool) -> Value {
     let xmls = Rc::new(mapper_xmls(&project));
     XMLS.set(Some((root.clone(), xmls.clone())));
     let (mappers, cut) = list(&project, &xmls);
-    let sources: Vec<_> = crate::project::data_source_choices(&project)
+    let sources: Vec<_> = crate::config::sources::data_source_choices(&project)
         .into_iter()
         .map(|choice| choice.source)
         .collect();

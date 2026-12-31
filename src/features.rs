@@ -13,8 +13,8 @@ use crate::project::{
     JavaFile, MapperMethods, cached_search, find_java_by_namespace, find_java_from, find_property,
     find_xmls, methods_to_write, missing_statements, object_at, resolve_property, same_named_xmls,
 };
+use crate::statement_names::statement_names;
 use crate::syntax::java::{JavaType, Method, parse_java};
-use crate::syntax::java::{base_type, is_scalar, type_name};
 use crate::syntax::text::ident_span;
 use crate::syntax::text::{Lines, after_last, byte_at, range, word_span};
 use crate::syntax::xml::{
@@ -549,67 +549,6 @@ fn placeholder_at(text: &str, byte: usize) -> Option<usize> {
     let before = &text[..byte];
     let open = before.rfind("#{").max(before.rfind("${"))? + 2;
     (!before[open..].contains(['}', '\n', '<'])).then_some(open)
-}
-
-/// 语句里可以引用的名字与类型：参数（及其属性）、foreach 与 bind 的局部变量。
-/// `mapper` 是声明 `method` 的接口：参数类型同名时按它的 import 区分。
-pub(crate) fn statement_names(
-    project: &openidea_plugin::Project,
-    mapper: Option<&JavaType>,
-    method: &Method,
-    body: &str,
-) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = Vec::new();
-    let fields = |ty: &str| -> Vec<(String, String)> {
-        let base = base_type(ty);
-        if is_scalar(base) || matches!(base, "Object" | "Map" | "List" | "Collection" | "Set") {
-            return Vec::new();
-        }
-        find_java_from(project, type_name(ty), mapper)
-            .and_then(|(_, java)| crate::smartjpa::entity_mapping(project, &java.fqn))
-            .map(|m| m.columns.into_iter().map(|c| (c.property, c.ty)).collect())
-            .unwrap_or_default()
-    };
-    let element = |ty: &str| {
-        ty.split_once('<')
-            .map(|(_, inner)| inner.trim_end_matches('>').trim().to_owned())
-            .or_else(|| ty.strip_suffix("[]").map(str::to_owned))
-    };
-    let only = method.only_param();
-    for param in method.params.iter().filter(|p| !p.is_special()) {
-        let own = fields(&param.ty);
-        if only.is_some() && !own.is_empty() {
-            out.extend(own);
-            continue;
-        }
-        out.push((param.binding().to_owned(), param.ty.clone()));
-        out.extend(
-            own.into_iter()
-                .map(|(name, ty)| (format!("{}.{name}", param.binding()), ty)),
-        );
-    }
-    for (tag, _) in tags(body, "foreach") {
-        let collection = crate::syntax::xml::attribute(tag, "collection").unwrap_or("");
-        let named = out.iter().find(|(name, _)| name == collection);
-        let ty = named
-            .and_then(|(_, ty)| element(ty))
-            .or_else(|| only.and_then(|p| element(&p.ty)))
-            .unwrap_or_default();
-        if let Some(item) = crate::syntax::xml::attribute(tag, "item") {
-            out.push((item.to_owned(), ty.clone()));
-            out.extend(
-                fields(&ty)
-                    .into_iter()
-                    .map(|(name, ty)| (format!("{item}.{name}"), ty)),
-            );
-        }
-    }
-    for name in crate::syntax::xml::local_vars(body) {
-        if !out.iter().any(|(n, _)| *n == name) {
-            out.push((name, String::new()));
-        }
-    }
-    out
 }
 
 fn xml_completion(doc: &Document, byte: usize) -> Vec<CompletionItem> {
@@ -1209,7 +1148,7 @@ pub fn java_diagnostics(doc: &Document) -> Vec<Diagnostic> {
     };
     let lines = Lines::new(&doc.text);
     let mut wrapper_out = Vec::new();
-    for (start, label) in crate::wrapper::null_condition_calls(&doc.text) {
+    for (start, label) in crate::sql::wrapper::null_condition_calls(&doc.text) {
         let method_len = label.split('(').next().map_or(0, str::len);
         wrapper_out.push(
             Diagnostic::new(
@@ -1774,7 +1713,7 @@ mod tests {
                 run("sketch", path, &|| {
                     if let Some(xml) = parse_mapper(text) {
                         for statement in &xml.statements {
-                            let _ = crate::sql_preview::sketch(text, &xml, statement);
+                            let _ = crate::sql::preview::sketch(text, &xml, statement);
                         }
                     }
                 });
@@ -1788,7 +1727,7 @@ mod tests {
                 });
             } else {
                 run("wrapper", path, &|| {
-                    crate::wrapper::null_condition_calls(text);
+                    crate::sql::wrapper::null_condition_calls(text);
                 });
                 if text.contains("Wrapper") {
                     run("wrapper-panel", path, &|| {
@@ -1811,7 +1750,7 @@ mod tests {
         let mut render = std::collections::BTreeMap::<String, Vec<String>>::new();
         for mapper in snapshot["xmlMappers"].as_array().unwrap() {
             for statement in mapper["statements"].as_array().unwrap() {
-                let values = crate::sql_run::sample_params(
+                let values = crate::sql::params::sample_params(
                     &mock.invocation(),
                     mapper["path"].as_str().unwrap(),
                     statement["id"].as_str().unwrap(),
@@ -1841,7 +1780,7 @@ mod tests {
             .iter()
             .filter(|(p, t)| p.ends_with(".java") && t.contains("Wrapper"))
         {
-            for chain in crate::wrapper::analyze(text, path) {
+            for chain in crate::sql::wrapper::analyze(text, path) {
                 let params = serde_json::json!({ "chain": chain.to_json() });
                 let out = crate::view::render_wrapper(&params, &mock.invocation()).unwrap();
                 *wrappers.entry("chains".into()).or_default() += 1;
