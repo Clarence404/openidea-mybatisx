@@ -8,9 +8,9 @@ use openidea_plugin::{
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::project::relative_path;
+use crate::paths::relative_path;
 use crate::sql_preview::{SqlDialect, render_with_mapper_for_dialect};
-use crate::xml::{MapperXml, XmlNode, param_refs, parse_mapper};
+use crate::syntax::xml::{MapperXml, XmlNode, param_refs, parse_mapper};
 
 #[derive(Clone, Debug)]
 struct SqlConfig {
@@ -207,7 +207,7 @@ fn apply_java_types(
         .namespace
         .as_deref()
         .and_then(|ns| crate::project::find_java_by_namespace(project, ns))
-        .and_then(|(_, text)| crate::java::parse_java(&text))
+        .and_then(|(_, text)| crate::syntax::java::parse_java(&text))
         .and_then(|java| {
             let id = statement.attr_value("id")?;
             let method = java.methods.iter().find(|m| m.name == id)?.clone();
@@ -223,7 +223,9 @@ fn apply_java_types(
         let ty = match (known, method.params.as_slice()) {
             (Some((_, ty)), _) => ty.as_str(),
             // 唯一的简单参数，SQL 里用什么名字都行。
-            (None, [param]) if crate::project::is_scalar(crate::project::base_type(&param.ty)) => {
+            (None, [param])
+                if crate::syntax::java::is_scalar(crate::syntax::java::base_type(&param.ty)) =>
+            {
                 param.ty.as_str()
             }
             _ => continue,
@@ -1692,7 +1694,7 @@ fn select_statement<'a>(
     }
     let caret = selections
         .first()
-        .and_then(|selection| crate::text::byte_at(source, selection.start))
+        .and_then(|selection| crate::syntax::text::byte_at(source, selection.start))
         .ok_or_else(|| Error::Invalid(tr!("无法定位光标", "The caret position is unknown")))?;
     mapper
         .statements
@@ -4107,7 +4109,7 @@ mod tests {
         statement_sql_preview,
     };
     use crate::sql_preview::{SqlDialect, render_with_mapper, render_with_mapper_for_dialect};
-    use crate::xml::parse_mapper;
+    use crate::syntax::xml::parse_mapper;
 
     #[test]
     fn parameter_types_come_from_the_mapper_method() {

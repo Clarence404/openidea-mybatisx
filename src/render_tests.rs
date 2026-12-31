@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 use crate::format::{format_sql, uppercase_sql};
 use crate::sql_log::{parse_entries_detailed, references_ignored_table};
 use crate::sql_preview::{render_with_mapper, sketch};
+use crate::syntax::xml::parse_mapper;
 use crate::wrapper::{Chain, EntityInfo, analyze, entity_info, render};
-use crate::xml::parse_mapper;
 
 fn flat(sql: &str) -> String {
     sql.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -309,7 +309,7 @@ public class User {
 }"#;
 
 fn info(source: &str) -> EntityInfo {
-    entity_info(&crate::java::parse_java(source).unwrap())
+    entity_info(&crate::syntax::java::parse_java(source).unwrap())
 }
 
 fn chains(body: &str) -> Vec<Chain> {
@@ -709,7 +709,7 @@ fn fields_of_a_superclass_can_be_added() {
     };
     assert!(run(&user).warnings.iter().any(|w| w.contains("BaseEntity")));
     let base = "public class BaseEntity { @TableField(\"create_by\") private String creator; private String name; @TableLogic(value = \"0\", delval = \"1\") private int del; }";
-    user.add_fields(&crate::java::parse_java(base).unwrap());
+    user.add_fields(&crate::syntax::java::parse_java(base).unwrap());
     let out = run(&user);
     assert_eq!(
         flat(&out.sql),

@@ -1,5 +1,5 @@
 //! Mapper XML 解析：namespace、增删改查语句、动态标签和参数占位符。
-use crate::text::snake_to_camel;
+use crate::syntax::text::snake_to_camel;
 
 #[derive(Clone, Debug, Default)]
 pub struct XmlAttribute {
@@ -853,6 +853,33 @@ pub fn tags<'a>(xml: &'a str, name: &'a str) -> impl Iterator<Item = (&'a str, &
 
 pub fn column_to_property(name: &str) -> String {
     snake_to_camel(name, false)
+}
+
+pub fn node_body<'a>(source: &'a str, node: &XmlNode) -> &'a str {
+    let Some(open_end) = opening_tag_end(source, node.start) else {
+        return "";
+    };
+    let Some(close_start) = source[open_end..node.end]
+        .rfind("</")
+        .map(|offset| open_end + offset)
+    else {
+        return "";
+    };
+    &source[open_end..close_start]
+}
+
+pub fn opening_tag_end(source: &str, start: usize) -> Option<usize> {
+    let mut quote = None;
+    for (offset, ch) in source[start..].char_indices() {
+        match quote {
+            Some(expected) if ch == expected => quote = None,
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch == '>' => return Some(start + offset + 1),
+            None => {}
+        }
+    }
+    None
 }
 
 #[cfg(test)]

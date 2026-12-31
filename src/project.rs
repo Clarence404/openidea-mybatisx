@@ -7,8 +7,10 @@ use openidea_plugin::{
     ConnectedDataSource, Error, Location, PluginDataSource, Project, TextMatch, TextQuery,
 };
 
-use crate::java::{JavaType, Method, named_like_mapper, parse_java};
-use crate::xml::{MapperXml, ObjectScope, XmlNode, parse_mapper};
+use crate::paths::is_build_output;
+use crate::syntax::java::{JavaType, Method, named_like_mapper, parse_java};
+use crate::syntax::java::{base_type, is_scalar, type_name};
+use crate::syntax::xml::{MapperXml, ObjectScope, XmlNode, parse_mapper};
 
 #[derive(Clone, Debug)]
 pub struct MapperFile {
@@ -42,7 +44,7 @@ impl MapperFile {
     pub fn statement_line(&self, id: &str) -> Option<u32> {
         let xml = self.xml.as_ref()?;
         let stmt = xml.statement(id)?;
-        Some(crate::text::line_of(&self.xml_text, stmt.start))
+        Some(crate::syntax::text::line_of(&self.xml_text, stmt.start))
     }
 }
 
@@ -322,27 +324,6 @@ pub fn mapper_xmls(project: &Project) -> MapperXmls {
     out
 }
 
-/// 项目里的相对路径；不在项目里时原样返回。
-pub fn relative_path(path: &str, root: &str) -> String {
-    let path = path.replace('\\', "/");
-    let root = root.replace('\\', "/");
-    let inside = path
-        .strip_prefix(root.trim_end_matches('/'))
-        .and_then(|rest| rest.strip_prefix('/'));
-    match inside {
-        Some(rest) if !root.is_empty() && !rest.is_empty() => rest.to_owned(),
-        _ => path,
-    }
-}
-
-/// 编译输出里的文件是源文件的副本。项目自己可以放在叫 `build` 的目录下，所以只看项目内的路径。
-pub(crate) fn is_build_output(root: &str, path: &str) -> bool {
-    let inside = path.strip_prefix(root).unwrap_or(path);
-    ["/target/", "/build/resources/", "/build/classes/"]
-        .iter()
-        .any(|dir| inside.contains(dir))
-}
-
 /// 按 namespace 找 Mapper 接口。
 pub fn find_java_by_namespace(project: &Project, namespace: &str) -> Option<(String, String)> {
     let simple = namespace.rsplit('.').next().unwrap_or(namespace);
@@ -443,7 +424,7 @@ impl JavaFile {
     pub fn location(&self, start: usize, end: usize) -> Location {
         Location {
             path: self.path.clone(),
-            range: crate::text::range(&self.text, start, end),
+            range: crate::syntax::text::range(&self.text, start, end),
         }
     }
 }
@@ -518,7 +499,7 @@ pub fn find_property(project: &Project, owner: JavaFile, name: &str) -> Option<P
             });
         }
         // 属性名首字母大写后拼 `get` / `is`，与 JavaBean 命名一致。
-        let capitalized = crate::text::capitalize(name);
+        let capitalized = crate::syntax::text::capitalize(name);
         let getter = owner.java.methods.iter().find(|m| {
             ["get", "is"]
                 .iter()
@@ -551,7 +532,7 @@ pub fn object_at(
         current = match (scope.ty, scope.property) {
             // 按包注册的别名就是类名，不分大小写，常写成 `type="user"`。
             (Some(ty), _) => JavaFile::find(project, ty, mapper)
-                .or_else(|| JavaFile::find(project, &crate::text::capitalize(ty), mapper)),
+                .or_else(|| JavaFile::find(project, &crate::syntax::text::capitalize(ty), mapper)),
             // 没写类型时 MyBatis 也是按属性的类型来。
             (None, Some(name)) => {
                 let property = find_property(project, current?, name)?;
@@ -618,7 +599,7 @@ pub fn class_locations(project: &Project, name: &str, xml_path: &str) -> Vec<Loc
             }
             Some(Location {
                 path,
-                range: crate::text::range(&source, java.name_start, java.name_end),
+                range: crate::syntax::text::range(&source, java.name_start, java.name_end),
             })
         })
         .collect()
@@ -660,7 +641,7 @@ impl XmlFile {
     pub fn location(&self, start: usize, end: usize) -> Location {
         Location {
             path: self.path.clone(),
-            range: crate::text::range(&self.text, start, end),
+            range: crate::syntax::text::range(&self.text, start, end),
         }
     }
 }
@@ -702,7 +683,7 @@ impl XmlFiles {
     /// 带这个 id 的标签；同一个 id 可以按 `databaseId` 写几份。
     pub fn with_id<'a>(
         &'a self,
-        kind: crate::xml::RefKind,
+        kind: crate::syntax::xml::RefKind,
         id: &'a str,
     ) -> impl Iterator<Item = (&'a XmlFile, &'a XmlNode)> {
         self.files.iter().flat_map(move |file| {
@@ -1102,59 +1083,28 @@ pub fn resolve_property(
     Some(found.owner.location(found.start, found.end))
 }
 
-/// 去掉 `final`、泛型参数和数组括号，保留包名。
-pub fn type_name(ty: &str) -> &str {
-    let ty = ty.trim();
-    let ty = ty.strip_prefix("final ").unwrap_or(ty);
-    ty.split(['<', '[']).next().unwrap_or(ty).trim()
-}
-
-pub fn base_type(ty: &str) -> &str {
-    let name = type_name(ty);
-    name.rsplit('.').next().unwrap_or(name).trim()
-}
-
-pub fn is_scalar(ty: &str) -> bool {
-    matches!(
-        ty,
-        "String"
-            | "Integer"
-            | "int"
-            | "Long"
-            | "long"
-            | "Short"
-            | "short"
-            | "Byte"
-            | "byte"
-            | "Double"
-            | "double"
-            | "Float"
-            | "float"
-            | "Boolean"
-            | "boolean"
-            | "BigDecimal"
-            | "Date"
-            | "LocalDate"
-            | "LocalDateTime"
-            | "LocalTime"
-            | "Timestamp"
-            | "Character"
-            | "char"
-    )
-}
-
 /// 实体对应表名：优先 @TableName，否则按类名转下划线。
 pub fn table_of(entity: &JavaType, prefix: &str) -> String {
     if let Some(name) = entity.table_name() {
         return name;
     }
-    let name = crate::text::camel_to_snake(&entity.name);
+    let name = crate::syntax::text::camel_to_snake(&entity.name);
     for p in prefix.split(',').map(str::trim).filter(|p| !p.is_empty()) {
         if let Some(rest) = name.strip_prefix(p) {
             return rest.to_owned();
         }
     }
     name
+}
+
+pub fn find_xml_text(
+    project: &openidea_plugin::Project,
+    java: &JavaType,
+) -> Option<(String, String)> {
+    let (path, _) = find_xml(project, java);
+    let path = path?;
+    let text = project.read_file(&path).ok()?;
+    Some((path, text))
 }
 
 #[cfg(test)]
@@ -1178,25 +1128,9 @@ mod tests {
 }
 
 #[cfg(test)]
-mod path_tests {
-    use super::relative_path;
-    use super::{mapper_entity_package, parse_java};
-
-    /// 宿主改开着的文件时不收绝对路径，搜索结果给的正是绝对路径。
-    #[test]
-    fn paths_in_the_project_become_relative() {
-        let root = "C:\\work\\shop";
-        assert_eq!(relative_path("C:/work/shop/src/A.xml", root), "src/A.xml");
-        assert_eq!(
-            relative_path("C:\\work\\shop\\src\\A.xml", "C:/work/shop/"),
-            "src/A.xml"
-        );
-        assert_eq!(relative_path("src/A.xml", root), "src/A.xml");
-        assert_eq!(
-            relative_path("C:/work/shop2/A.xml", root),
-            "C:/work/shop2/A.xml"
-        );
-    }
+mod package_tests {
+    use super::mapper_entity_package;
+    use crate::syntax::java::parse_java;
 
     #[test]
     fn the_package_of_an_entity_is_read_from_its_mapper() {

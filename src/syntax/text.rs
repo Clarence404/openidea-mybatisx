@@ -361,6 +361,33 @@ pub fn qualified_ident(text: &str, i: usize) -> (String, usize) {
     (text[i..end].trim_end_matches('.').to_owned(), end)
 }
 
+/// 取光标所在的 Java 标识符区间（`text::word_span` 会把 `.` 当作单词字符，不适用于成员调用）。
+pub fn ident_span(text: &str, byte: usize) -> Option<(usize, usize)> {
+    if byte > text.len() || !text.is_char_boundary(byte) {
+        return None;
+    }
+    let ident = |ch: char| ch.is_alphanumeric() || ch == '_' || ch == '$';
+    let mut start = byte;
+    while start > 0 {
+        let ch = text[..start].chars().next_back()?;
+        if ident(ch) {
+            start -= ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let mut end = byte;
+    while end < text.len() {
+        let ch = text[end..].chars().next()?;
+        if ident(ch) {
+            end += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (start < end).then_some((start, end))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

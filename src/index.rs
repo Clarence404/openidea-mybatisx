@@ -3,9 +3,9 @@
 //! 不登记 `#{}` 参数：宿主重命名时会把同名关联的整个表达式一起替换，改 `#{user.name}` 会毁掉 `#{user.id}`。
 use openidea_plugin::indexing::{Anchor, Document, DocumentIndexer, Edges};
 
-use crate::java::parse_java;
-use crate::text::Lines;
-use crate::xml::{MapperXml, RefKind, parse_mapper};
+use crate::syntax::java::parse_java;
+use crate::syntax::text::Lines;
+use crate::syntax::xml::{MapperXml, RefKind, parse_mapper};
 
 /// 宿主每个文件最多收这么多定义和引用，超过时整个文件都不要。
 const MAX_EDGES: usize = 4096;
@@ -160,13 +160,13 @@ fn use_edges(doc: &Document, xml: &MapperXml, ns: &str, lines: &Lines) -> Edges 
 
 /// 普通类里注入的 Mapper 字段（`@Autowired`、`@Resource` 或构造器注入）：标到 Mapper 接口。
 /// 目标不存在的键宿主不会画图标，所以这里只按类型名初筛。
-fn injected_mappers(doc: &Document, java: &crate::java::JavaType) -> Edges {
+fn injected_mappers(doc: &Document, java: &crate::syntax::java::JavaType) -> Edges {
     let mut edges = Edges::default();
     if java.kind != "class" {
         return edges;
     }
     let lines = Lines::new(&doc.text);
-    let masked = crate::text::mask_java(&doc.text);
+    let masked = crate::syntax::text::mask_java(&doc.text);
     for field in &java.fields {
         if !["Mapper", "Dao", "DAO"]
             .iter()

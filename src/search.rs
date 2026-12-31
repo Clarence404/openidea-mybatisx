@@ -2,9 +2,9 @@
 use openidea_plugin::search::{SearchItem, SearchPage, SearchProvider, SearchTarget};
 use openidea_plugin::{Error, Invocation, Location, Project, TextQuery};
 
-use crate::java::parse_java;
-use crate::text::Lines;
-use crate::xml::parse_mapper;
+use crate::syntax::java::parse_java;
+use crate::syntax::text::Lines;
+use crate::syntax::xml::parse_mapper;
 
 #[derive(Default)]
 pub struct MybatisSearch;

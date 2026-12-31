@@ -9,6 +9,7 @@ use openidea_plugin::search::SearchProvider;
 use openidea_plugin::{Location, Position, Range, TextEdit, TextMatch, TextQuery, TextSearch};
 
 use crate::features::{FeatureProvider, java_diagnostics, xml_diagnostics};
+use crate::paths::is_build_output;
 use crate::rename::MybatisRename;
 
 /// 装好这些文件的项目；全文搜索和宿主一样在文件内容里找。
@@ -108,7 +109,7 @@ fn doc(path: &str, text: &str) -> Document {
 fn caret(text: &str, mark: &str, word: &str) -> Position {
     let from = text.find(mark).unwrap();
     let at = from + text[from..].find(word).unwrap() + 1;
-    crate::text::range(text, at, at).start
+    crate::syntax::text::range(text, at, at).start
 }
 
 fn apply(source: &str, edits: &[TextEdit]) -> String {
@@ -626,7 +627,7 @@ fn sql_files_get_no_keywords_from_the_plugin() {
 fn shown_classes(xml: &str) -> Vec<String> {
     let at = xml.find('|').unwrap();
     let text = xml.replacen('|', "", 1);
-    let position = crate::text::range(&text, at, at).start;
+    let position = crate::syntax::text::range(&text, at, at).start;
     let doc = doc("/p/shop/src/main/resources/UserMapper.xml", &text);
     let mut items = FeatureProvider.completion(&doc, position, None);
     let typed = text[..at].rsplit('"').next();
@@ -711,7 +712,7 @@ fn same_named_classes_are_told_apart_or_left_alone() {
     let find = |files: &[(&str, &str)], name: &str, from: &str| {
         let _host = host(files);
         let project = openidea_plugin::host::project_of("/p/x").unwrap();
-        let from = crate::java::parse_java(from);
+        let from = crate::syntax::java::parse_java(from);
         crate::project::find_java_from(&project, name, from.as_ref()).map(|(path, _)| path)
     };
     let both = [
@@ -739,7 +740,6 @@ fn same_named_classes_are_told_apart_or_left_alone() {
 
 #[test]
 fn build_output_is_skipped_but_a_project_in_a_build_folder_is_not() {
-    use crate::project::is_build_output;
     let root = "/home/build/target/shop";
     for (path, output) in [
         ("src/main/resources/mapper/A.xml", false),
@@ -955,7 +955,7 @@ fn the_namespace_is_not_offered_for_renaming() {
     let start = xml.find("a.UserMapper").unwrap();
     let mut targets = edges.definitions.iter();
     let target = targets.find(|d| d.key == "mb-xml#a.UserMapper").unwrap();
-    assert_eq!(target.range, crate::text::range(&xml, start, start));
+    assert_eq!(target.range, crate::syntax::text::range(&xml, start, start));
 }
 
 /// 宿主的索引（`navigation.rs`）：只看各文件登记的关联，不调用插件，也就没有搜索。
@@ -990,8 +990,8 @@ impl HostIndex {
             .flat_map(|r| self.targets(from, &r.key))
             .map(|(path, range)| {
                 let (_, text, _) = self.0.iter().find(|(p, ..)| p == path).unwrap();
-                let at = crate::text::byte_at(text, range.start).unwrap();
-                let (start, end) = crate::text::word_span(text, at).unwrap();
+                let at = crate::syntax::text::byte_at(text, range.start).unwrap();
+                let (start, end) = crate::syntax::text::word_span(text, at).unwrap();
                 (path, &text[start..end])
             })
             .collect();
@@ -1017,7 +1017,7 @@ impl HostIndex {
                 found.any(|target| targets.contains(&target))
             });
             for range in defined.chain(named.map(|r| r.range)) {
-                let at = |position| crate::text::byte_at(text, position).unwrap();
+                let at = |position| crate::syntax::text::byte_at(text, position).unwrap();
                 if range.start != range.end {
                     let word = &text[at(range.start)..at(range.end)];
                     out.insert((path.as_str(), range.start.line, word));

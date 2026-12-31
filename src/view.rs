@@ -10,8 +10,9 @@ use crate::codegen::{self, GenSettings};
 use crate::mapper_list::{self, build_snapshot};
 use crate::sql_log;
 use crate::sql_preview;
+use crate::syntax::xml::node_body;
+use crate::syntax::xml::{MapperXml, XmlNode};
 use crate::templates;
-use crate::xml::{MapperXml, XmlNode};
 
 const VIEW: &str = "mybatis";
 
@@ -397,7 +398,7 @@ fn find_statement(params: &Value, ctx: &Invocation) -> Result<(String, MapperXml
         .filter(|value| !value.is_empty())
         .ok_or_else(|| Error::Invalid(tr!("缺少语句 id", "The statement id is missing")))?;
     let source = project.read_file(path)?;
-    let mapper = crate::xml::parse_mapper(&source).ok_or_else(|| {
+    let mapper = crate::syntax::xml::parse_mapper(&source).ok_or_else(|| {
         Error::Invalid(tr!(
             "无法解析 Mapper XML",
             "The mapper XML could not be parsed"
@@ -477,7 +478,7 @@ fn wrapper_entities(
     let source = project
         .read_file(path)
         .ok()
-        .and_then(|text| crate::java::parse_java(&text));
+        .and_then(|text| crate::syntax::java::parse_java(&text));
     let mut map = HashMap::new();
     for name in names {
         let Some((_, ty)) = find_java_from(project, name, source.as_ref()) else {
@@ -600,33 +601,6 @@ fn sql_kind(sql: &str) -> &'static str {
         "delete" => "delete",
         _ => "other",
     }
-}
-
-pub fn node_body<'a>(source: &'a str, node: &XmlNode) -> &'a str {
-    let Some(open_end) = opening_tag_end(source, node.start) else {
-        return "";
-    };
-    let Some(close_start) = source[open_end..node.end]
-        .rfind("</")
-        .map(|offset| open_end + offset)
-    else {
-        return "";
-    };
-    &source[open_end..close_start]
-}
-
-pub fn opening_tag_end(source: &str, start: usize) -> Option<usize> {
-    let mut quote = None;
-    for (offset, ch) in source[start..].char_indices() {
-        match quote {
-            Some(expected) if ch == expected => quote = None,
-            Some(_) => {}
-            None if ch == '"' || ch == '\'' => quote = Some(ch),
-            None if ch == '>' => return Some(start + offset + 1),
-            None => {}
-        }
-    }
-    None
 }
 
 #[cfg(test)]

@@ -1,5 +1,7 @@
 //! 轻量 Java 结构解析：只解析 Mapper、实体需要的包名、类型、方法和字段。
-use crate::text::{after_last, find_matching, mask_java, parse_ident, qualified_ident, skip_ws};
+use crate::syntax::text::{
+    after_last, find_matching, mask_java, parse_ident, qualified_ident, skip_ws,
+};
 
 #[derive(Clone, Debug, Default)]
 pub struct Annotation {
@@ -111,7 +113,7 @@ impl Param {
     /// 传给 MyBatis 用的参数，不会出现在 SQL 的参数里。
     fn is_for_mybatis(&self) -> bool {
         matches!(
-            crate::project::base_type(&self.ty),
+            crate::syntax::java::base_type(&self.ty),
             "RowBounds" | "ResultHandler"
         )
     }
@@ -119,7 +121,7 @@ impl Param {
     /// 分页、结果处理器之类由 MyBatis 自己处理，不能在 SQL 里引用。
     pub fn is_special(&self) -> bool {
         matches!(
-            crate::project::base_type(&self.ty).rsplit('.').next(),
+            crate::syntax::java::base_type(&self.ty).rsplit('.').next(),
             Some("RowBounds" | "ResultHandler" | "IPage" | "Page")
         )
     }
@@ -877,6 +879,47 @@ fn parse_annotations(text: &str, masked: &str, start: usize, end: usize) -> Vec<
         i = ann_end.max(at + 1);
     }
     out
+}
+
+/// 去掉 `final`、泛型参数和数组括号，保留包名。
+pub fn type_name(ty: &str) -> &str {
+    let ty = ty.trim();
+    let ty = ty.strip_prefix("final ").unwrap_or(ty);
+    ty.split(['<', '[']).next().unwrap_or(ty).trim()
+}
+
+pub fn base_type(ty: &str) -> &str {
+    let name = type_name(ty);
+    name.rsplit('.').next().unwrap_or(name).trim()
+}
+
+pub fn is_scalar(ty: &str) -> bool {
+    matches!(
+        ty,
+        "String"
+            | "Integer"
+            | "int"
+            | "Long"
+            | "long"
+            | "Short"
+            | "short"
+            | "Byte"
+            | "byte"
+            | "Double"
+            | "double"
+            | "Float"
+            | "float"
+            | "Boolean"
+            | "boolean"
+            | "BigDecimal"
+            | "Date"
+            | "LocalDate"
+            | "LocalDateTime"
+            | "LocalTime"
+            | "Timestamp"
+            | "Character"
+            | "char"
+    )
 }
 
 #[cfg(test)]

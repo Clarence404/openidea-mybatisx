@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use openidea_plugin::{Error, Invocation};
 use serde_json::{Value, json};
 
-use crate::text::byte_at;
-use crate::xml::{MapperXml, XmlNode, parse_mapper};
+use crate::syntax::text::byte_at;
+use crate::syntax::xml::{MapperXml, XmlNode, parse_mapper};
 
 /// 在面板里打开光标所在的语句，先给出不用填参数的预览；预览不了时原因也显示在那里。
 pub fn preview_at_caret(ctx: &Invocation) -> Result<(), Error> {
@@ -47,7 +47,7 @@ pub fn preview_at_caret(ctx: &Invocation) -> Result<(), Error> {
         "namespace": mapper.namespace,
         "id": id,
         "kind": statement.tag,
-        "body": crate::view::node_body(&doc.text, statement).trim(),
+        "body": crate::syntax::xml::node_body(&doc.text, statement).trim(),
         "sql": sql.as_ref().ok(),
         "error": sql.as_ref().err().map(Error::to_string),
     }))

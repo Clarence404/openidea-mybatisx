@@ -3,14 +3,13 @@
 mod i18n;
 mod codegen;
 mod diagnostics;
-mod dialect;
 mod features;
 mod file_icons;
 mod format;
 mod index;
-mod java;
 mod language;
 mod mapper_list;
+mod paths;
 mod project;
 mod rename;
 mod search;
@@ -18,11 +17,10 @@ mod smartjpa;
 mod sql_log;
 mod sql_preview;
 mod sql_run;
+mod syntax;
 mod templates;
-mod text;
 mod view;
 mod wrapper;
-mod xml;
 
 use openidea_plugin::views::Views;
 use openidea_plugin::{
@@ -32,6 +30,7 @@ use openidea_plugin::{
 use serde_json::{Value, json};
 
 use crate::codegen::GenSettings;
+use crate::syntax::{java, text, xml};
 
 #[derive(Default)]
 struct MybatisX {
@@ -658,7 +657,7 @@ fn convert_selection_case(ctx: &Invocation, upper_first: bool) -> Result<String,
             "Select the text to convert first"
         )));
     }
-    let converted = crate::text::to_camel_case(selected, upper_first);
+    let converted = crate::syntax::text::to_camel_case(selected, upper_first);
     host::copy_to_clipboard(&converted)?;
     Ok(tr!("已复制：{converted}", "Copied: {converted}"))
 }

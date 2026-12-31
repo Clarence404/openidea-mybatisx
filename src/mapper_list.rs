@@ -13,8 +13,8 @@ use openidea_plugin::{Error, Invocation, Project, host};
 use serde_json::{Value, json};
 
 use crate::project::{MapperFile, MapperXmls, load_mapper, mapper_entity_package, mapper_xmls};
-use crate::view::{node_body, opening_tag_end};
-use crate::xml::MapperXml;
+use crate::syntax::xml::MapperXml;
+use crate::syntax::xml::{node_body, opening_tag_end};
 
 /// 列 Java 文件的上限，免得仓库大得离谱时占满插件的内存。
 const MAX_JAVA_FILES: usize = 100_000;
@@ -402,7 +402,7 @@ fn check(project: &Project, mapper: &MapperFile) -> Vec<Value> {
                     // 正文从开始标签之后算起，偏移要加在正文起点上。
                     let body_at = opening_tag_end(&mapper.xml_text, statement.start)
                         .unwrap_or(statement.start);
-                    for r in crate::xml::param_refs(body) {
+                    for r in crate::syntax::xml::param_refs(body) {
                         if crate::features::is_raw_text(&r) {
                             issues.push(issue_json(
                                 path,
@@ -460,7 +460,7 @@ fn linked_xml(mapper: &MapperFile) -> Option<&MapperXml> {
 }
 
 fn range_json(text: &str, start: usize, end: usize) -> Value {
-    let range = crate::text::range(text, start, end);
+    let range = crate::syntax::text::range(text, start, end);
     json!({
         "start": {"line": range.start.line, "character": range.start.character},
         "end": {"line": range.end.line, "character": range.end.character},

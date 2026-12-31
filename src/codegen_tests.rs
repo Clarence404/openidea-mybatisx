@@ -6,9 +6,9 @@ use openidea_plugin::{
 };
 
 use crate::codegen::*;
-use crate::dialect::Dialect;
-use crate::java::parse_java;
 use crate::smartjpa::{self, annotation_sql_for, generate, mapping_for};
+use crate::syntax::dialect::Dialect;
+use crate::syntax::java::parse_java;
 use crate::templates;
 
 const MAPPER_PATH: &str = "/p/src/main/java/a/dao/OrderMapper.java";
@@ -316,7 +316,7 @@ fn the_command_only_writes_a_statement_that_is_missing() {
     ] {
         let (mock, project) = with_entity(ENTITY);
         mock.add_file(XML_PATH, xml);
-        let at = crate::text::range(&source, source.find(needle).unwrap(), 0).start;
+        let at = crate::syntax::text::range(&source, source.find(needle).unwrap(), 0).start;
         let caret = (at.line, at.character, at.line, at.character);
         mock.open_editor(MAPPER_PATH, "java", &source, &[caret]);
         let error = generate_statement_command(&mock.invocation())

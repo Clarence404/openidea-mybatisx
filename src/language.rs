@@ -6,7 +6,7 @@ use openidea_plugin::{Error, Range, TextEdit, text};
 
 use crate::features;
 use crate::format::{format_range, format_sql, uppercase_sql};
-use crate::xml::parse_mapper;
+use crate::syntax::xml::parse_mapper;
 
 #[derive(Default)]
 pub struct MybatisLanguage;
@@ -117,7 +117,11 @@ fn format_mapper_xml(doc: &Document) -> Vec<TextEdit> {
                 .collect();
             if formatted != source {
                 edits.push(TextEdit {
-                    range: crate::text::range(&doc.text, stmt.start + start, stmt.start + end),
+                    range: crate::syntax::text::range(
+                        &doc.text,
+                        stmt.start + start,
+                        stmt.start + end,
+                    ),
                     text: formatted,
                 });
             }

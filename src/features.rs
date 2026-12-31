@@ -9,14 +9,15 @@ use openidea_plugin::{
     Diagnostic, Error, Location, NotificationLevel, Position, Range, Severity, TextEdit, host,
 };
 
-use crate::java::{JavaType, Method, parse_java};
 use crate::project::{
-    JavaFile, MapperMethods, base_type, cached_search, find_java_by_namespace, find_java_from,
-    find_property, find_xml, find_xmls, is_scalar, methods_to_write, missing_statements, object_at,
-    resolve_property, same_named_xmls, type_name,
+    JavaFile, MapperMethods, cached_search, find_java_by_namespace, find_java_from, find_property,
+    find_xmls, methods_to_write, missing_statements, object_at, resolve_property, same_named_xmls,
 };
-use crate::text::{Lines, after_last, byte_at, range, word_span};
-use crate::xml::{
+use crate::syntax::java::{JavaType, Method, parse_java};
+use crate::syntax::java::{base_type, is_scalar, type_name};
+use crate::syntax::text::ident_span;
+use crate::syntax::text::{Lines, after_last, byte_at, range, word_span};
+use crate::syntax::xml::{
     MapperXml, RefKind, Reference, XmlNode, column_to_property, object_scopes, param_refs,
     parse_mapper, sql_ranges, tags, test_identifiers,
 };
@@ -187,7 +188,7 @@ impl Providers for FeatureProvider {
 
 impl FeatureProvider {
     fn xml_definition(&mut self, doc: &Document, byte: usize) -> Vec<Location> {
-        if let Some(class_name) = crate::xml::class_name_at(&doc.text, byte) {
+        if let Some(class_name) = crate::syntax::xml::class_name_at(&doc.text, byte) {
             return host::project_of(&doc.path)
                 .map(|project| crate::project::class_locations(&project, class_name, &doc.path))
                 .unwrap_or_default();
@@ -342,7 +343,7 @@ fn usages(
     paths.extend(
         hits.into_iter()
             .map(|hit| hit.location.path)
-            .filter(|path| !crate::project::is_build_output(&root, path)),
+            .filter(|path| !crate::paths::is_build_output(&root, path)),
     );
     paths.remove(&doc.path);
     for path in paths {
@@ -403,10 +404,10 @@ fn result_property(
     byte: usize,
     object: &JavaType,
 ) -> Option<String> {
-    if let Some(property) = crate::xml::property_at(text, byte) {
+    if let Some(property) = crate::syntax::xml::property_at(text, byte) {
         return Some(property.to_owned());
     }
-    let column = crate::xml::column_at(text, byte)?;
+    let column = crate::syntax::xml::column_at(text, byte)?;
     let open = text[..byte].rfind('<')?;
     let name = text[open + 1..]
         .split(char::is_whitespace)
@@ -414,7 +415,7 @@ fn result_property(
         .unwrap_or("");
     let (tag, _) = tags(&text[open..], name).next()?;
     // 同一个标签里写了属性名就用它，否则按列名找字段。
-    if let Some(property) = crate::xml::attribute(tag, "property") {
+    if let Some(property) = crate::syntax::xml::attribute(tag, "property") {
         return Some(property.to_owned());
     }
     let mapped = crate::smartjpa::entity_mapping(project, &object.fqn)
@@ -447,36 +448,9 @@ fn typed_call_targets(
         .then(|| xml_targets(project, &mapper.fqn, RefKind::Statement, method_name))
 }
 
-/// 取光标所在的 Java 标识符区间（`text::word_span` 会把 `.` 当作单词字符，不适用于成员调用）。
-pub(crate) fn ident_span(text: &str, byte: usize) -> Option<(usize, usize)> {
-    if byte > text.len() || !text.is_char_boundary(byte) {
-        return None;
-    }
-    let ident = |ch: char| ch.is_alphanumeric() || ch == '_' || ch == '$';
-    let mut start = byte;
-    while start > 0 {
-        let ch = text[..start].chars().next_back()?;
-        if ident(ch) {
-            start -= ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    let mut end = byte;
-    while end < text.len() {
-        let ch = text[end..].chars().next()?;
-        if ident(ch) {
-            end += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    (start < end).then_some((start, end))
-}
-
 /// 在当前 Java 文本中查找变量声明对应的类型名（字段、参数、局部变量），写了包名时保留。
 fn declared_type_of(text: &str, var: &str) -> Option<String> {
-    let masked = crate::text::mask_java(text);
+    let masked = crate::syntax::text::mask_java(text);
     let mut search = 0;
     while let Some(offset) = masked[search..].find(var) {
         let start = search + offset;
@@ -485,12 +459,12 @@ fn declared_type_of(text: &str, var: &str) -> Option<String> {
             && masked[..start]
                 .chars()
                 .next_back()
-                .is_some_and(crate::text::is_word_char)
+                .is_some_and(crate::syntax::text::is_word_char)
         {
             continue;
         }
         let after = masked[start + var.len()..].chars().next().unwrap_or(' ');
-        if crate::text::is_word_char(after) {
+        if crate::syntax::text::is_word_char(after) {
             continue;
         }
         let prefix = masked[..start].trim_end();
@@ -519,16 +493,6 @@ fn declared_type_of(text: &str, var: &str) -> Option<String> {
     None
 }
 
-pub(crate) fn find_xml_text(
-    project: &openidea_plugin::Project,
-    java: &JavaType,
-) -> Option<(String, String)> {
-    let (path, _) = find_xml(project, java);
-    let path = path?;
-    let text = project.read_file(&path).ok()?;
-    Some((path, text))
-}
-
 fn resolve_xml_property(
     project: &openidea_plugin::Project,
     mapper: &JavaFile,
@@ -545,7 +509,7 @@ fn resolve_xml_property(
         let (word, end) = ident_span(text, byte)?;
         // `null`、`and` 和数字不是名字。
         test_identifiers(&text[word..end]).first()?;
-        let start = crate::text::after_last(&text[from..byte], |c| {
+        let start = crate::syntax::text::after_last(&text[from..byte], |c| {
             !(c.is_alphanumeric() || matches!(c, '_' | '$' | '.'))
         });
         return resolve_property(project, mapper, method, &text[from + start..end]);
@@ -625,13 +589,13 @@ pub(crate) fn statement_names(
         );
     }
     for (tag, _) in tags(body, "foreach") {
-        let collection = crate::xml::attribute(tag, "collection").unwrap_or("");
+        let collection = crate::syntax::xml::attribute(tag, "collection").unwrap_or("");
         let named = out.iter().find(|(name, _)| name == collection);
         let ty = named
             .and_then(|(_, ty)| element(ty))
             .or_else(|| only.and_then(|p| element(&p.ty)))
             .unwrap_or_default();
-        if let Some(item) = crate::xml::attribute(tag, "item") {
+        if let Some(item) = crate::syntax::xml::attribute(tag, "item") {
             out.push((item.to_owned(), ty.clone()));
             out.extend(
                 fields(&ty)
@@ -640,7 +604,7 @@ pub(crate) fn statement_names(
             );
         }
     }
-    for name in crate::xml::local_vars(body) {
+    for name in crate::syntax::xml::local_vars(body) {
         if !out.iter().any(|(n, _)| *n == name) {
             out.push((name, String::new()));
         }
@@ -663,9 +627,9 @@ fn xml_completion(doc: &Document, byte: usize) -> Vec<CompletionItem> {
         return Vec::new();
     };
     // 没写完的 XML 也要能提示，所以按最近的开始标签定位，不要求整个文件能解析。
-    let namespace = crate::xml::tags(text, "mapper")
+    let namespace = crate::syntax::xml::tags(text, "mapper")
         .next()
-        .and_then(|(tag, _)| crate::xml::attribute(tag, "namespace"));
+        .and_then(|(tag, _)| crate::syntax::xml::attribute(tag, "namespace"));
     let Some(namespace) = namespace else {
         return Vec::new();
     };
@@ -673,10 +637,10 @@ fn xml_completion(doc: &Document, byte: usize) -> Vec<CompletionItem> {
         || find_java_by_namespace(&project, namespace).and_then(|(_, text)| parse_java(&text));
     let names = || -> Option<Vec<(String, String)>> {
         const STATEMENTS: &[&str] = &["select", "insert", "update", "delete"];
-        let start = crate::xml::last_open_tag(text, byte, STATEMENTS)?;
+        let start = crate::syntax::xml::last_open_tag(text, byte, STATEMENTS)?;
         // 四个标签名一样长。
         let (tag, _) = tags(&text[start..], &text[start + 1..start + 7]).next()?;
-        let id = crate::xml::attribute(tag, "id")?;
+        let id = crate::syntax::xml::attribute(tag, "id")?;
         let methods = MapperMethods::of(&project, JavaFile::of_namespace(&project, namespace)?);
         let (file, method) = methods.find(id)?;
         let body = &text[start..byte];
@@ -693,8 +657,8 @@ fn xml_completion(doc: &Document, byte: usize) -> Vec<CompletionItem> {
         return Vec::new();
     };
     let ids = |tag: &str| -> Vec<CompletionItem> {
-        crate::xml::tags(text, tag)
-            .filter_map(|(t, _)| crate::xml::attribute(t, "id"))
+        crate::syntax::xml::tags(text, tag)
+            .filter_map(|(t, _)| crate::syntax::xml::attribute(t, "id"))
             .map(|id| item(id, CompletionKind::Variable, "", from))
             .collect()
     };
@@ -785,7 +749,7 @@ fn java_completion(doc: &Document, byte: usize) -> Vec<CompletionItem> {
     if !java.is_mapper() {
         return Vec::new();
     }
-    let (line_start, _) = crate::text::line_bounds(&doc.text, byte);
+    let (line_start, _) = crate::syntax::text::line_bounds(&doc.text, byte);
     if doc.text[line_start..byte].trim_start().starts_with('@') {
         return [
             "@Select", "@Insert", "@Update", "@Delete", "@Param", "@Mapper", "@Results",
@@ -994,7 +958,7 @@ pub fn xml_diagnostics(doc: &Document) -> Vec<Diagnostic> {
             .params
             .iter()
             .map(|p| p.binding().to_owned())
-            .chain(crate::xml::local_vars(body))
+            .chain(crate::syntax::xml::local_vars(body))
             .collect();
         // 唯一的参数没写 @Param 时：对象直接引用属性，简单类型用什么名字都行。
         let any_name =
@@ -1133,7 +1097,7 @@ pub(crate) fn orphan_statements<'a>(
 ///
 /// MyBatis-Plus 条件构造器生成的片段里用的是 `#{}`，不算；`${@类@常量}`、`${@类@方法()}`
 /// 的内容由代码决定，也换不成 `#{}`。
-pub(crate) fn is_raw_text(r: &crate::xml::ParamRef) -> bool {
+pub(crate) fn is_raw_text(r: &crate::syntax::xml::ParamRef) -> bool {
     let last = r.expr.rsplit('.').next().unwrap_or("");
     // `getCustomSqlSegment()` 和 `customSqlSegment` 是同一个属性。
     let name = last.trim_end_matches("()");
@@ -1156,7 +1120,7 @@ pub(crate) fn writes_whole_table(text: &str, xml: &MapperXml, stmt: &XmlNode) ->
     if !matches!(stmt.tag.as_str(), "update" | "delete") {
         return false;
     }
-    let body = crate::xml::body_without_comments(text, stmt);
+    let body = crate::syntax::xml::body_without_comments(text, stmt);
     // `<update>` 里也常写 TRUNCATE、DDL 和存储过程。
     let first = sql_ranges(&body)
         .first()
@@ -1180,12 +1144,12 @@ fn may_filter(text: &str, xml: &MapperXml, body: &str, depth: usize) -> bool {
     });
     pasted
         || tags(body, "include").any(|(tag, _)| {
-            let id = crate::xml::attribute(tag, "refid").unwrap_or("");
+            let id = crate::syntax::xml::attribute(tag, "refid").unwrap_or("");
             let mut fragments = xml.fragments.iter();
             fragments
                 .find(|f| f.attr_value("id") == Some(id))
                 .is_none_or(|f| {
-                    let body = crate::xml::body_without_comments(text, f);
+                    let body = crate::syntax::xml::body_without_comments(text, f);
                     may_filter(text, xml, &body, depth + 1)
                 })
         })
@@ -1203,7 +1167,7 @@ fn empty_string_comparisons(stmt: &XmlNode) -> Vec<(String, usize, usize)> {
                     continue;
                 }
                 let left = test[..at].trim_end();
-                let start = crate::text::after_last(left, |c| {
+                let start = crate::syntax::text::after_last(left, |c| {
                     !(c.is_alphanumeric() || matches!(c, '_' | '.'))
                 });
                 let end = test.len() - right.len() + 2;
@@ -1370,8 +1334,11 @@ mod tests {
         mock.open_editor("/project/DemoMapper.java", "java", source, &[]);
         let doc = mock.provider_document().unwrap();
         let at = source.find("selectB").unwrap() + "selectB".len();
-        let list =
-            FeatureProvider.completion_list(&doc, crate::text::range(source, at, at).start, None);
+        let list = FeatureProvider.completion_list(
+            &doc,
+            crate::syntax::text::range(source, at, at).start,
+            None,
+        );
         assert!(list.incomplete);
         assert!(list.items.iter().any(|item| item.label == "selectBy"));
         let diagnostics = java_diagnostics(&doc);
@@ -1445,7 +1412,7 @@ mod tests {
         mock.open_editor("/project/DemoMapper.java", "java", source, &[]);
         let doc = mock.provider_document().unwrap();
         let at = source.find("selectById").unwrap() + 3;
-        let actions = java_code_actions(&doc, crate::text::range(source, at, at));
+        let actions = java_code_actions(&doc, crate::syntax::text::range(source, at, at));
         assert_eq!(actions.len(), 1);
         assert_eq!(actions[0].data.as_deref(), Some("smart-sql:selectById"));
     }
@@ -1457,7 +1424,8 @@ mod tests {
             "package example;\n@Mapper interface DemoMapper { void find(String name, int age); }";
         mock.open_editor("/project/DemoMapper.java", "java", source, &[]);
         let doc = mock.provider_document().unwrap();
-        let caret = crate::text::range(source, source.find("find(").unwrap(), source.len()).start;
+        let caret =
+            crate::syntax::text::range(source, source.find("find(").unwrap(), source.len()).start;
         let actions = FeatureProvider.code_actions(&doc, Range::new(caret, caret));
         let action = actions
             .into_iter()
@@ -1612,7 +1580,7 @@ mod tests {
             &[],
         );
         let doc = mock.provider_document().unwrap();
-        let at = crate::text::range(
+        let at = crate::syntax::text::range(
             service,
             service.find("findByName").unwrap() + 1,
             service.len(),
@@ -1652,7 +1620,7 @@ mod tests {
             &[],
         );
         let doc = mock.provider_document().unwrap();
-        let at = crate::text::range(
+        let at = crate::syntax::text::range(
             text,
             text.find("property=\"userName\"").unwrap() + 12,
             text.len(),
@@ -1688,7 +1656,8 @@ mod tests {
         );
         let doc = mock.provider_document().unwrap();
         let caret =
-            crate::text::range(java, java.find("findByName").unwrap() + 1, java.len()).start;
+            crate::syntax::text::range(java, java.find("findByName").unwrap() + 1, java.len())
+                .start;
         let actions = FeatureProvider.code_actions(&doc, Range::new(caret, caret));
         let action = actions
             .into_iter()

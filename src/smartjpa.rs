@@ -8,10 +8,11 @@ use std::time::{Duration, Instant};
 use openidea_plugin::providers::{CompletionItem, CompletionKind, Document};
 use openidea_plugin::{Error, NotificationLevel, Project, TextEdit, host};
 
-use crate::java::{Annotation, JavaType, Method, Param, parse_java};
-use crate::project::{base_type, extends_plus, find_java_from, is_scalar, table_of};
-use crate::text::{camel_to_snake, capitalize, line_bounds, mask_java, range};
-use crate::xml::{attribute, parse_mapper, tags};
+use crate::project::{extends_plus, find_java_from, table_of};
+use crate::syntax::java::{Annotation, JavaType, Method, Param, parse_java};
+use crate::syntax::java::{base_type, is_scalar};
+use crate::syntax::text::{camel_to_snake, capitalize, line_bounds, mask_java, range};
+use crate::syntax::xml::{attribute, parse_mapper, tags};
 
 const SELECT: &[&str] = &["select", "get", "look", "find", "list", "search", "query"];
 const UPDATE: &[&str] = &["update", "modify", "set"];
@@ -416,7 +417,7 @@ impl Params {
 
     /// 实体参数，返回取它的属性时的前缀；生成的声明不加 `@Param`，没有前缀。
     fn row(&mut self, mapping: &Mapping) -> String {
-        let name = crate::text::to_camel_case(&mapping.entity, false);
+        let name = crate::syntax::text::to_camel_case(&mapping.entity, false);
         let written = self.add(&name, &mapping.entity, Shape::Row);
         if self.bound.is_some() {
             written
@@ -1001,7 +1002,7 @@ fn insert(variant: &str, mapping: &Mapping, params: &mut Params) -> Draft {
     let table = &mapping.table;
     let mut lines = Vec::new();
     let mut rows = || {
-        let single = crate::text::to_camel_case(&mapping.entity, false);
+        let single = crate::syntax::text::to_camel_case(&mapping.entity, false);
         params.add(
             &format!("{single}Collection"),
             &format!("Collection<{}>", mapping.entity),
@@ -1189,7 +1190,7 @@ fn uses_plus(java: &JavaType) -> bool {
 }
 
 /// 字段不对应列：静态、transient 或 `exist = false`。
-fn is_skipped(text: &str, field: &crate::java::Field) -> bool {
+fn is_skipped(text: &str, field: &crate::syntax::java::Field) -> bool {
     let head = &text[field.start..field.name_start];
     let modifier = |word: &str| head.split_whitespace().any(|w| w == word);
     modifier("static")
@@ -1631,7 +1632,7 @@ fn completion_mapping(doc: &Document, java: &JavaType) -> Option<Mapping> {
     let xml = if extends_plus(&project, java) {
         None
     } else {
-        crate::features::find_xml_text(&project, java).map(|(_, text)| text)
+        crate::project::find_xml_text(&project, java).map(|(_, text)| text)
     };
     let mapping = mapping_for(&project, java, xml.as_deref())?;
     RECENT.with(|r| *r.borrow_mut() = Some((doc.path.clone(), Instant::now(), mapping.clone())));
@@ -1719,7 +1720,7 @@ pub fn edits(
         .iter()
         .find(|m| bare.is_none() && m.name == name && m.is_abstract());
     let plan = |xml: Option<&str>| plan(project, text, &java, method, name, xml);
-    let (xml_path, xml) = match crate::features::find_xml_text(project, &java) {
+    let (xml_path, xml) = match crate::project::find_xml_text(project, &java) {
         Some(found) => found,
         None => {
             // 先确认生成得出来，再新建文件。

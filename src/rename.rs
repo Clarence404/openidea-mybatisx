@@ -5,10 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use openidea_plugin::providers::{Document, PrepareRename, RenameProvider};
 use openidea_plugin::{Error, NotificationLevel, Position, Project, TextEdit, TextQuery, host};
 
-use crate::java::{JavaType, parse_java};
-use crate::project::{JavaFile, find_java_from, is_build_output};
-use crate::text::{Lines, byte_at, range};
-use crate::xml::{RefKind, parse_mapper};
+use crate::paths::is_build_output;
+use crate::project::{JavaFile, find_java_from};
+use crate::syntax::java::{JavaType, parse_java};
+use crate::syntax::text::{Lines, byte_at, range};
+use crate::syntax::xml::{RefKind, parse_mapper};
 
 #[derive(Default)]
 pub struct MybatisRename;
@@ -326,8 +327,8 @@ fn java_target(doc: &Document, byte: usize) -> Option<Target> {
         }
     }
     // 在用到接口的地方（字段类型、import）改名，也是改这个接口。
-    let (start, end) = crate::features::ident_span(&doc.text, byte)?;
-    let masked = crate::text::mask_java(&doc.text);
+    let (start, end) = crate::syntax::text::ident_span(&doc.text, byte)?;
+    let masked = crate::syntax::text::mask_java(&doc.text);
     let word = &masked[start..end];
     let is_type = word.starts_with(char::is_uppercase) && !masked[end..].starts_with('(');
     if !is_type {

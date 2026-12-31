@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
 
-use crate::java::JavaType;
-use crate::text::{find_matching, mask_java, skip_ws};
+use crate::syntax::java::JavaType;
+use crate::syntax::text::{find_matching, mask_java, skip_ws};
 
 /// Java 标识符字符（不含 `.`；`text::is_word_char` 把点也当作单词字符）。
 fn ident_char(ch: char) -> bool {
@@ -436,8 +436,9 @@ pub fn analyze(text: &str, path: &str) -> Vec<Chain> {
         let mut builder = ChainBuilder::new(&source, origin.at);
         builder.constructor(&origin);
         let (label, consumer) = if let Some(name) = origin.fluent {
-            let start =
-                crate::text::after_last(&masked[..origin.at], |c| !(ident_char(c) || c == '.'));
+            let start = crate::syntax::text::after_last(&masked[..origin.at], |c| {
+                !(ident_char(c) || c == '.')
+            });
             let consumer = match terminal {
                 Some(call) => builder.consumer(&call.method, &call.args, ""),
                 None => assigned_variable(&masked, start).and_then(|var| {
@@ -758,7 +759,7 @@ impl<'a> ChainBuilder<'a> {
             wrapper_type: wrapper_type.to_owned(),
             kind: kind.to_owned(),
             entity: entity.unwrap_or_else(|| "Entity".into()),
-            line: crate::text::line_of(text, from),
+            line: crate::syntax::text::line_of(text, from),
             toggles: self.toggles,
             calls,
             sets_entity: updated.is_some(),
@@ -929,7 +930,7 @@ fn find_origins(masked: &str) -> Vec<Origin> {
             }
             let receiver = masked[..at].trim_end().strip_suffix('.').map(|before| {
                 let before = before.trim_end();
-                before[crate::text::after_last(before, |c| !ident_char(c))..].to_owned()
+                before[crate::syntax::text::after_last(before, |c| !ident_char(c))..].to_owned()
             });
             let own = receiver.is_none_or(|name| matches!(&*name, "this" | "super"));
             out.push(Origin {

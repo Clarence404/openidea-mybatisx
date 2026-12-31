@@ -4,13 +4,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use openidea_plugin::{DatabaseColumn, Error, Invocation, Project, TextEdit, host};
 use serde_json::{Value, json};
 
-use crate::dialect::Dialect;
-use crate::java::{Annotation, JavaType, Method, parse_java};
 use crate::project::{JavaFile, MapperMethods, cached_search, find_java_from, find_xml, find_xmls};
 use crate::smartjpa::{Column, Mapping, Target, looks_generable, target};
+use crate::syntax::dialect::Dialect;
+use crate::syntax::java::{Annotation, JavaType, Method, parse_java};
+use crate::syntax::text::{camel_to_snake, snake_to_camel};
+use crate::syntax::xml::{RefKind, parse_mapper};
 use crate::templates;
-use crate::text::{camel_to_snake, snake_to_camel};
-use crate::xml::{RefKind, parse_mapper};
 
 #[derive(Clone, Debug)]
 pub struct GenSettings {
@@ -450,7 +450,7 @@ pub fn generate_statement_edits(
 /// 修改已有文件：打开着就改编辑器里的内容，可以撤销；没打开才写文件，宿主不能改没打开的文档。
 pub fn change_file(project: &Project, path: &str, edits: &[TextEdit]) -> Result<(), Error> {
     // 改开着的文件时，宿主只收项目内的相对路径；搜索和文件列表给的是绝对路径。
-    let relative = crate::project::relative_path(path, &project.root()?);
+    let relative = crate::paths::relative_path(path, &project.root()?);
     match project.document(&relative) {
         Ok(document) => project
             .apply_document_edits(&relative, document.version, edits)
@@ -467,8 +467,8 @@ fn apply_edits(text: &str, edits: &[TextEdit]) -> String {
     let mut spans: Vec<_> = edits
         .iter()
         .filter_map(|edit| {
-            let start = crate::text::byte_at(text, edit.range.start)?;
-            let end = crate::text::byte_at(text, edit.range.end)?;
+            let start = crate::syntax::text::byte_at(text, edit.range.start)?;
+            let end = crate::syntax::text::byte_at(text, edit.range.end)?;
             Some((start, end, edit.text.as_str()))
         })
         .collect();
@@ -486,7 +486,7 @@ pub fn param_edits(doc_text: &str, java: &JavaType, method: &Method) -> Vec<Text
     // Spring Data 也有一个 `@Param`，已经 import 了它就只能写全限定名。
     let taken = is_taken(java, PARAM);
     let annotation = if taken { PARAM } else { "Param" };
-    let has_param = |p: &crate::java::Param| {
+    let has_param = |p: &crate::syntax::java::Param| {
         p.has_annotation(annotation) || p.has_annotation("Param") || p.has_annotation(PARAM)
     };
     let mut edits: Vec<_> = method
@@ -497,7 +497,7 @@ pub fn param_edits(doc_text: &str, java: &JavaType, method: &Method) -> Vec<Text
             let blank = doc_text[param.start..].len() - doc_text[param.start..].trim_start().len();
             let at = param.start + blank;
             TextEdit {
-                range: crate::text::range(doc_text, at, at),
+                range: crate::syntax::text::range(doc_text, at, at),
                 text: format!("@{annotation}(\"{}\") ", param.name),
             }
         })
@@ -1027,7 +1027,7 @@ fn accessors(property: &str, ty: &str, getter: bool, setter: bool) -> String {
     let suffix = if property.chars().nth(1).is_some_and(char::is_uppercase) {
         property.to_owned()
     } else {
-        crate::text::capitalize(property)
+        crate::syntax::text::capitalize(property)
     };
     let mut out = String::new();
     if getter {
@@ -1217,7 +1217,7 @@ fn same_named(
         .filter_map(|path| {
             let text = project.read_file(path).ok()?;
             let java = parse_java(&text).filter(|java| java.name == name)?;
-            let path = crate::project::relative_path(path, &root);
+            let path = crate::paths::relative_path(path, &root);
             Some(JavaFile { path, text, java })
         })
         .collect();
@@ -1241,7 +1241,7 @@ fn entity_place(
         && let Some(mut entity) = JavaFile::find(project, name, Some(&mapper.java))
     {
         ensure_own_entity(&entity.path, &entity.java, table)?;
-        entity.path = crate::project::relative_path(&entity.path, &project.root()?);
+        entity.path = crate::paths::relative_path(&entity.path, &project.root()?);
         let place = Place::at(project, settings, package, &entity.java.name)?;
         return Ok(place.moved_to(entity));
     }
@@ -1275,7 +1275,7 @@ fn module_of_package(
         .find_files(&format!("**/{dir}*.java"), 500)?
         .iter()
         .filter_map(|path| {
-            let path = crate::project::relative_path(path, &root);
+            let path = crate::paths::relative_path(path, &root);
             let (module, name) = path.split_once(&dir)?;
             (!name.contains('/')).then(|| module.to_owned())
         })
@@ -1350,7 +1350,7 @@ pub fn render_bundle(
     };
     // 同一个 namespace 有两份 XML，MyBatis 启动时会报重复。
     let xml = match mapper_xml_of(project, &interface) {
-        Some(path) => crate::project::relative_path(&path, &project.root()?),
+        Some(path) => crate::paths::relative_path(&path, &project.root()?),
         None => {
             let dir = resource_dir(&settings.mapper_dir);
             format!("{}{dir}/{class_name}Mapper.xml", settings.module())
@@ -1636,7 +1636,7 @@ fn merge_entity(
     };
     let insert = format!("{before}{code}{after}");
     let mut edits = vec![TextEdit {
-        range: crate::text::range(source, at, at),
+        range: crate::syntax::text::range(source, at, at),
         text: crate::smartjpa::with_eol(source, &insert),
     }];
     let wanted: Vec<&str> = names.imports.iter().map(String::as_str).collect();
@@ -1686,7 +1686,7 @@ pub fn generate_statement_command(ctx: &Invocation) -> Result<String, Error> {
     let selections = editor.selections()?;
     let byte = selections
         .first()
-        .and_then(|r| crate::text::byte_at(&doc.text, r.start))
+        .and_then(|r| crate::syntax::text::byte_at(&doc.text, r.start))
         .unwrap_or(0);
     // 没写成声明的名字会被并进下一个方法。
     if let Some(Target::Bare(start, end)) = target(&doc.text, &java, byte)
@@ -1717,7 +1717,7 @@ pub fn generate_statement_command(ctx: &Invocation) -> Result<String, Error> {
     // 同一个 namespace 的任何一个 XML 里有，就不能再写一条，否则 MyBatis 启动不了。
     let files = find_xmls(&project, &java.fqn);
     if let Some((file, node)) = files.with_id(RefKind::Statement, &method.name).next() {
-        let line = crate::text::line_of(&file.text, node.start);
+        let line = crate::syntax::text::line_of(&file.text, node.start);
         host::open_location(&file.path, line, 0)?;
         return Ok(tr!(
             "语句已在 XML 中：{}",
@@ -1736,7 +1736,7 @@ pub fn generate_statement_command(ctx: &Invocation) -> Result<String, Error> {
     let text = project.read_file(&xml_path)?;
     let line = parse_mapper(&text)
         .and_then(|xml| xml.statement(&method.name).map(|s| s.start))
-        .map_or(0, |at| crate::text::line_of(&text, at));
+        .map_or(0, |at| crate::syntax::text::line_of(&text, at));
     host::open_location(&xml_path, line, 0)?;
     Ok(tr!(
         "已生成语句：{}",
@@ -1784,7 +1784,7 @@ pub fn generate_param_command(ctx: &Invocation) -> Result<String, Error> {
     let selections = editor.selections()?;
     let byte = selections
         .first()
-        .and_then(|r| crate::text::byte_at(&doc.text, r.start))
+        .and_then(|r| crate::syntax::text::byte_at(&doc.text, r.start))
         .unwrap_or(0);
     let method = java
         .methods
