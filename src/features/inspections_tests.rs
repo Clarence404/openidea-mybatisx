@@ -197,14 +197,14 @@ fn real_project_inspections() {
             if text.contains("Wrapper") {
                 run("wrapper-panel", path, &|| {
                     let params = serde_json::json!({ "path": path });
-                    let _ = crate::view::analyze_wrappers(&params, &mock.invocation());
+                    let _ = crate::panel::wrappers::analyze_wrappers(&params, &mock.invocation());
                 });
             }
         }
     }
     println!("crashed: {crashed:?}");
     // 面板快照走遍全部 Mapper，用来找中文等多字节字符引起的崩溃。
-    let snapshot = crate::mapper_list::full_snapshot(&mock.invocation());
+    let snapshot = crate::panel::mappers::full_snapshot(&mock.invocation());
     println!(
         "snapshot: mappers {}, xml {}, issues {}",
         snapshot["mappers"].as_array().unwrap().len(),
@@ -222,10 +222,11 @@ fn real_project_inspections() {
             )
             .unwrap_or_default();
             let params = serde_json::json!({ "path": mapper["path"], "id": statement["id"], "params": values });
-            let key = match crate::view::render_dynamic_sql(&params, &mock.invocation()) {
-                Ok(_) => "ok".to_owned(),
-                Err(e) => e.to_string().chars().take(22).collect(),
-            };
+            let key =
+                match crate::panel::dynamic_sql::render_dynamic_sql(&params, &mock.invocation()) {
+                    Ok(_) => "ok".to_owned(),
+                    Err(e) => e.to_string().chars().take(22).collect(),
+                };
             render
                 .entry(key)
                 .or_default()
@@ -247,7 +248,7 @@ fn real_project_inspections() {
     {
         for chain in crate::sql::wrapper::analyze::analyze(text, path) {
             let params = serde_json::json!({ "chain": chain.to_json() });
-            let out = crate::view::render_wrapper(&params, &mock.invocation()).unwrap();
+            let out = crate::panel::wrappers::render_wrapper(&params, &mock.invocation()).unwrap();
             *wrappers.entry("chains".into()).or_default() += 1;
             for name in out["skipped"].as_array().unwrap() {
                 *wrappers.entry(format!("skipped {name}")).or_default() += 1;

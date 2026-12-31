@@ -1,57 +1,11 @@
 //! 动态 SQL：按参数展开 `<if>`、`<foreach>` 等标签。
 use crate::sql::dialect::{SqlDialect, literal_for_dialect, raw_value};
 use crate::sql::ognl::{ExprParser, tokenize, walk};
-use crate::syntax::text::byte_at;
-use crate::syntax::xml::{MapperXml, XmlNode, parse_mapper};
-use openidea_plugin::{Error, Invocation};
-use serde_json::{Value, json};
+use crate::syntax::xml::{MapperXml, XmlNode};
+use openidea_plugin::Error;
+use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-
-/// 在面板里打开光标所在的语句，先给出不用填参数的预览；预览不了时原因也显示在那里。
-pub fn preview_at_caret(ctx: &Invocation) -> Result<(), Error> {
-    let editor = ctx
-        .editor()
-        .ok_or_else(|| Error::Invalid(tr!("请先打开 Mapper XML", "Open a mapper XML first")))?;
-    if editor.language() != "xml" {
-        return Err(Error::Invalid(tr!(
-            "请在 Mapper XML 语句中运行此命令",
-            "Run this command inside a mapper XML statement"
-        )));
-    }
-    let doc = editor.document()?;
-    let caret = editor
-        .selections()?
-        .first()
-        .and_then(|selection| byte_at(&doc.text, selection.start))
-        .ok_or_else(|| Error::Invalid(tr!("无法定位光标", "The caret position is unknown")))?;
-    let mapper = parse_mapper(&doc.text)
-        .ok_or_else(|| Error::Invalid(tr!("不是 Mapper XML", "Not a mapper XML")))?;
-    let statement = mapper
-        .statements
-        .iter()
-        .find(|statement| statement.start <= caret && caret < statement.end)
-        .ok_or_else(|| {
-            Error::Invalid(tr!(
-                "请将光标放在 SQL 语句内",
-                "Put the caret inside a SQL statement"
-            ))
-        })?;
-    let id = statement
-        .attr_value("id")
-        .ok_or_else(|| Error::Invalid(tr!("语句缺少 id", "The statement has no id")))?;
-    let sql = sketch(&doc.text, &mapper, statement);
-    crate::view::show(json!({
-        "tab": "dynamicsql",
-        "path": editor.path(),
-        "namespace": mapper.namespace,
-        "id": id,
-        "kind": statement.tag,
-        "body": crate::syntax::xml::node_body(&doc.text, statement).trim(),
-        "sql": sql.as_ref().ok(),
-        "error": sql.as_ref().err().map(Error::to_string),
-    }))
-}
 
 /// 没有参数时的预览：所有条件都算成立，`#{…}` 原样保留。
 pub fn sketch(source: &str, mapper: &MapperXml, statement: &XmlNode) -> Result<String, Error> {

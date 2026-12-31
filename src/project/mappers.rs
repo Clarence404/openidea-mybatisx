@@ -1,9 +1,9 @@
 //! 一个 Mapper：接口、它的 XML 和从父接口来的方法。
 use crate::project::java_files::JavaFile;
-use crate::project::paths::is_build_output;
 use crate::project::xml_files::find_xmls;
 use crate::project::xml_files::same_named_xmls;
 use crate::syntax::java::{JavaType, Method, parse_java};
+use crate::syntax::paths::is_build_output;
 use crate::syntax::xml::{MapperXml, parse_mapper};
 use openidea_plugin::{Project, TextQuery};
 use std::collections::{BTreeMap, BTreeSet};

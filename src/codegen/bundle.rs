@@ -132,7 +132,7 @@ pub fn same_named(
         .filter_map(|path| {
             let text = project.read_file(path).ok()?;
             let java = parse_java(&text).filter(|java| java.name == name)?;
-            let path = crate::project::paths::relative_path(path, &root);
+            let path = crate::syntax::paths::relative_path(path, &root);
             Some(JavaFile { path, text, java })
         })
         .collect();
@@ -156,7 +156,7 @@ pub fn entity_place(
         && let Some(mut entity) = JavaFile::find(project, name, Some(&mapper.java))
     {
         ensure_own_entity(&entity.path, &entity.java, table)?;
-        entity.path = crate::project::paths::relative_path(&entity.path, &project.root()?);
+        entity.path = crate::syntax::paths::relative_path(&entity.path, &project.root()?);
         let place = Place::at(project, settings, package, &entity.java.name)?;
         return Ok(place.moved_to(entity));
     }
@@ -190,7 +190,7 @@ pub fn module_of_package(
         .find_files(&format!("**/{dir}*.java"), 500)?
         .iter()
         .filter_map(|path| {
-            let path = crate::project::paths::relative_path(path, &root);
+            let path = crate::syntax::paths::relative_path(path, &root);
             let (module, name) = path.split_once(&dir)?;
             (!name.contains('/')).then(|| module.to_owned())
         })
@@ -265,7 +265,7 @@ pub fn render_bundle(
     };
     // 同一个 namespace 有两份 XML，MyBatis 启动时会报重复。
     let xml = match mapper_xml_of(project, &interface) {
-        Some(path) => crate::project::paths::relative_path(&path, &project.root()?),
+        Some(path) => crate::syntax::paths::relative_path(&path, &project.root()?),
         None => {
             let dir = resource_dir(&settings.mapper_dir);
             format!("{}{dir}/{class_name}Mapper.xml", settings.module())

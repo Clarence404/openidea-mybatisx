@@ -73,7 +73,7 @@ pub fn usages(
     paths.extend(
         hits.into_iter()
             .map(|hit| hit.location.path)
-            .filter(|path| !crate::project::paths::is_build_output(&root, path)),
+            .filter(|path| !crate::syntax::paths::is_build_output(&root, path)),
     );
     paths.remove(&doc.path);
     for path in paths {

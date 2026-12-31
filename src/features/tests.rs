@@ -11,7 +11,7 @@ use openidea_plugin::{Location, Position, Range, TextEdit, TextMatch, TextQuery,
 use crate::features::inspections::{java_diagnostics, xml_diagnostics};
 use crate::features::provider::FeatureProvider;
 use crate::features::rename::MybatisRename;
-use crate::project::paths::is_build_output;
+use crate::syntax::paths::is_build_output;
 
 /// 装好这些文件的项目；全文搜索和宿主一样在文件内容里找。
 fn host(files: &[(&str, &str)]) -> MockHost {

@@ -10,7 +10,7 @@ use crate::config::profile::{
     document_activates_production, excludes_only_production, group_members, is_production_path,
     names_production, profile_expression_contains_production, profile_expression_matches,
 };
-use crate::project::paths::relative_path;
+use crate::syntax::paths::relative_path;
 use openidea_plugin::{Error, PluginDataSource};
 use serde_json::json;
 use sha2::{Digest, Sha256};

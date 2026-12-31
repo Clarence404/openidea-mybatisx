@@ -50,13 +50,19 @@ mod tests {
         std::fs::read_to_string(root.join(path)).unwrap()
     }
 
-    fn files(dir: &str, ext: &str) -> Vec<String> {
+    /// 目录和它下面各级目录里的文件：只看一级的话，搬进子目录的就悄悄不查了。
+    fn files(dir: &str, extension: &str) -> Vec<String> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        std::fs::read_dir(root.join(dir))
-            .unwrap()
-            .map(|e| format!("{dir}/{}", e.unwrap().file_name().into_string().unwrap()))
-            .filter(|p| p.ends_with(ext))
-            .collect()
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(root.join(dir)).unwrap().flatten() {
+            let path = format!("{dir}/{}", entry.file_name().to_string_lossy());
+            if entry.path().is_dir() {
+                out.extend(files(&path, extension));
+            } else if path.ends_with(extension) {
+                out.push(path);
+            }
+        }
+        out
     }
 
     /// 去掉 `open` 到与之配对的 `)`，字符串里的括号不算。
@@ -107,7 +113,10 @@ mod tests {
     #[test]
     fn every_text_in_the_code_has_an_english_one() {
         for path in files("src", ".rs") {
-            if path.ends_with("i18n.rs") || path.ends_with("_tests.rs") {
+            if ["i18n.rs", "tests.rs", "test_support.rs"]
+                .iter()
+                .any(|name| path.ends_with(name))
+            {
                 continue;
             }
             let text = read(&path).replace("\r\n", "\n");
@@ -115,7 +124,7 @@ mod tests {
             let code = text.split("#[cfg(test)]\nmod ").next().unwrap();
             // 生成代码的默认模板是中文，由 `templates::default_template` 换成英文。
             let code = match path.as_str() {
-                "src/templates.rs" => &code[code.find("pub fn label").unwrap()..],
+                "src/codegen/templates.rs" => &code[code.find("pub fn label").unwrap()..],
                 _ => code,
             };
             let left = leftovers(&without_calls(code, "tr!("));

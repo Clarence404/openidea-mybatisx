@@ -335,7 +335,7 @@ pub fn generate_statement_edits(
 /// 修改已有文件：打开着就改编辑器里的内容，可以撤销；没打开才写文件，宿主不能改没打开的文档。
 pub fn change_file(project: &Project, path: &str, edits: &[TextEdit]) -> Result<(), Error> {
     // 改开着的文件时，宿主只收项目内的相对路径；搜索和文件列表给的是绝对路径。
-    let relative = crate::project::paths::relative_path(path, &project.root()?);
+    let relative = crate::syntax::paths::relative_path(path, &project.root()?);
     match project.document(&relative) {
         Ok(document) => project
             .apply_document_edits(&relative, document.version, edits)

@@ -1,6 +1,6 @@
 //! 找 Mapper 的 XML。
-use crate::project::paths::is_build_output;
 use crate::syntax::java::JavaType;
+use crate::syntax::paths::is_build_output;
 use crate::syntax::xml::{MapperXml, XmlNode, parse_mapper};
 use openidea_plugin::{Error, Location, Project, TextMatch, TextQuery};
 use std::cell::RefCell;

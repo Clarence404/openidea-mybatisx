@@ -1,7 +1,13 @@
 //! 面板后端的回归测试：Mapper 列表、权限、刷新。
-use super::*;
+use crate::panel::bridge::handle_rpc;
+use crate::panel::bridge::post_with;
+use crate::panel::bridge::refresh_panel;
+use crate::panel::mappers::build_snapshot;
+use openidea_plugin::Error;
 use openidea_plugin::mock::MockHost;
 use openidea_plugin::{ConnectedDataSource, Location, TextMatch, TextSearch};
+use serde_json::Value;
+use serde_json::json;
 use std::cell::RefCell;
 
 /// 装好宿主：`root` 每个测试不同，快照缓存按它区分。
@@ -70,7 +76,7 @@ fn the_panel_lists_mappers_whatever_they_are_called() {
             ),
         ],
     );
-    let snapshot = mapper_list::full_snapshot(&mock.invocation());
+    let snapshot = crate::panel::mappers::full_snapshot(&mock.invocation());
     assert_eq!(
         names(&snapshot),
         ["OrderMapper", "StockAccess", "UserDao", "Logs"]
@@ -99,7 +105,7 @@ fn a_dao_without_any_sql_is_not_a_mapper_in_the_panel() {
             ),
         ],
     );
-    let snapshot = mapper_list::full_snapshot(&mock.invocation());
+    let snapshot = crate::panel::mappers::full_snapshot(&mock.invocation());
     assert!(names(&snapshot).is_empty(), "{:?}", names(&snapshot));
     assert!(snapshot["issues"].as_array().unwrap().is_empty());
 }
@@ -136,7 +142,7 @@ fn the_panel_reports_only_methods_that_really_lack_sql() {
             ),
         ],
     );
-    let snapshot = mapper_list::full_snapshot(&mock.invocation());
+    let snapshot = crate::panel::mappers::full_snapshot(&mock.invocation());
     let issues: Vec<_> = snapshot["issues"]
         .as_array()
         .unwrap()
