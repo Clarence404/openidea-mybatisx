@@ -41,7 +41,7 @@ fn full_width_punctuation_never_panics() {
             let text = format!("{}{typed}{}", &source[..at], &source[at..]);
             parse_java(&text);
             parse_java(&text[..at + typed.len()]);
-            crate::index::MybatisIndexer.index(&Document {
+            crate::features::index::MybatisIndexer.index(&Document {
                 path: "/p/UserMapper.java".into(),
                 text,
                 symbols: Default::default(),
@@ -141,7 +141,7 @@ fn columns_of_associated_objects_are_not_the_entitys() {
 fn placeholders_are_not_rename_targets() {
     let _mock = MockHost::install();
     let text = "<mapper namespace=\"a.M\"><update id=\"up\">update t set n = #{user.name} where id = #{user.id}</update></mapper>";
-    let edges = crate::index::MybatisIndexer.index(&Document {
+    let edges = crate::features::index::MybatisIndexer.index(&Document {
         path: "/p/M.xml".into(),
         text: text.into(),
         symbols: Default::default(),

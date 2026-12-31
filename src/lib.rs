@@ -1,19 +1,19 @@
 //! MyBatisX for OpenIDEA：Mapper/XML 导航、补全、诊断、代码生成与格式化。
 use crate::codegen::settings::GenSettings;
+use crate::features::diagnostics;
+use crate::features::file_icons;
+use crate::features::index;
+use crate::features::language;
+use crate::features::rename;
+use crate::features::search;
 
 #[macro_use]
 mod i18n;
 mod codegen;
 mod config;
-mod diagnostics;
 mod features;
-mod file_icons;
-mod index;
-mod language;
 mod mapper_list;
 mod project;
-mod rename;
-mod search;
 mod sql;
 mod syntax;
 mod view;
@@ -305,7 +305,7 @@ impl openidea_plugin::providers::Providers for MybatisX {
         doc: &openidea_plugin::providers::Document,
         at: openidea_plugin::Position,
     ) -> Vec<openidea_plugin::Location> {
-        let mut provider = features::FeatureProvider;
+        let mut provider = crate::features::provider::FeatureProvider;
         provider.definition(doc, at)
     }
 
@@ -315,7 +315,7 @@ impl openidea_plugin::providers::Providers for MybatisX {
         at: openidea_plugin::Position,
         trigger: Option<&str>,
     ) -> Vec<openidea_plugin::providers::CompletionItem> {
-        let mut provider = features::FeatureProvider;
+        let mut provider = crate::features::provider::FeatureProvider;
         provider.completion(doc, at, trigger)
     }
 
@@ -324,7 +324,7 @@ impl openidea_plugin::providers::Providers for MybatisX {
         doc: &openidea_plugin::providers::Document,
         selection: openidea_plugin::Range,
     ) -> Vec<openidea_plugin::providers::CodeAction> {
-        let mut provider = features::FeatureProvider;
+        let mut provider = crate::features::provider::FeatureProvider;
         provider.code_actions(doc, selection)
     }
 
@@ -333,7 +333,7 @@ impl openidea_plugin::providers::Providers for MybatisX {
         doc: &openidea_plugin::providers::Document,
         action: openidea_plugin::providers::CodeAction,
     ) -> Result<openidea_plugin::providers::CodeAction, Error> {
-        let mut provider = features::FeatureProvider;
+        let mut provider = crate::features::provider::FeatureProvider;
         let resolved = provider.resolve_code_action(doc, action.clone());
         if let Err(Error::Denied(reason)) = &resolved {
             explain_refusal(reason);
@@ -349,7 +349,7 @@ impl openidea_plugin::providers::Providers for MybatisX {
         at: openidea_plugin::Position,
         trigger: Option<&str>,
     ) -> openidea_plugin::providers::CompletionList {
-        let mut provider = features::FeatureProvider;
+        let mut provider = crate::features::provider::FeatureProvider;
         provider.completion_list(doc, at, trigger)
     }
 }
@@ -379,7 +379,7 @@ impl openidea_plugin::language_features::LanguageFeatures for MybatisX {
         &mut self,
         doc: &openidea_plugin::language_features::Document,
     ) -> Vec<openidea_plugin::language_features::GutterAction> {
-        features::xml_gutter_actions(doc)
+        crate::features::actions::xml_gutter_actions(doc)
     }
 
     fn document_symbols(
@@ -855,9 +855,3 @@ mod counterpart_tests {
 
 #[cfg(test)]
 mod regression_tests;
-
-#[cfg(test)]
-mod render_tests;
-
-#[cfg(test)]
-mod editor_tests;

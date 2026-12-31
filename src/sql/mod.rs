@@ -6,3 +6,6 @@ pub mod preview;
 pub mod readonly;
 pub mod run;
 pub mod wrapper;
+
+#[cfg(test)]
+mod tests;

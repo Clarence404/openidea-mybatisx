@@ -8,9 +8,10 @@ use openidea_plugin::providers::{Document, Providers, RenameProvider};
 use openidea_plugin::search::SearchProvider;
 use openidea_plugin::{Location, Position, Range, TextEdit, TextMatch, TextQuery, TextSearch};
 
-use crate::features::{FeatureProvider, java_diagnostics, xml_diagnostics};
+use crate::features::inspections::{java_diagnostics, xml_diagnostics};
+use crate::features::provider::FeatureProvider;
+use crate::features::rename::MybatisRename;
 use crate::project::paths::is_build_output;
-use crate::rename::MybatisRename;
 
 /// 装好这些文件的项目；全文搜索和宿主一样在文件内容里找。
 fn host(files: &[(&str, &str)]) -> MockHost {
@@ -895,11 +896,12 @@ fn indexed_references_cover_the_id_only() {
     let text = mapper_xml(
         "<resultMap id=\"m\" extends=\"b.N.base\" type=\"X\"/><select id=\"s\" resultMap=\"m\"><include refid=\"cols\"/></select><sql id=\"cols\"/>",
     );
-    let edges = crate::index::MybatisIndexer.index(&openidea_plugin::indexing::Document {
-        path: XML.into(),
-        text: text.clone(),
-        symbols: vec![],
-    });
+    let edges =
+        crate::features::index::MybatisIndexer.index(&openidea_plugin::indexing::Document {
+            path: XML.into(),
+            text: text.clone(),
+            symbols: vec![],
+        });
     let offset = |at| openidea_plugin::text::offset(&text, at).unwrap();
     let mut found: Vec<_> = edges
         .references
@@ -928,7 +930,7 @@ fn indexed_references_cover_the_id_only() {
 }
 
 fn indexed(path: &str, text: &str) -> openidea_plugin::indexing::Edges {
-    crate::index::MybatisIndexer.index(&openidea_plugin::indexing::Document {
+    crate::features::index::MybatisIndexer.index(&openidea_plugin::indexing::Document {
         path: path.into(),
         text: text.into(),
         symbols: vec![],
@@ -1188,7 +1190,7 @@ fn search_finds_every_mapper() {
         .collect();
     let mock = host(&files);
     let titles = |query: &str, limit: u32| {
-        let page = crate::search::MybatisSearch
+        let page = crate::features::search::MybatisSearch
             .search("mybatis", query, limit, &mock.invocation())
             .unwrap();
         let titles: Vec<_> = page.items.into_iter().map(|i| i.title).collect();
@@ -1295,22 +1297,22 @@ fn timings_on_large_mappers() {
             println!("  {what}: {:.1?}", started.elapsed());
         };
         time("index", &|| {
-            crate::index::MybatisIndexer.index(&index);
+            crate::features::index::MybatisIndexer.index(&index);
         });
         time("symbols", &|| {
-            crate::language::MybatisLanguage.document_symbols(&lang);
+            crate::features::language::MybatisLanguage.document_symbols(&lang);
         });
         time("gutter", &|| {
-            crate::features::xml_gutter_actions(&lang);
+            crate::features::actions::xml_gutter_actions(&lang);
         });
         time("XML diagnostics", &|| {
-            crate::features::xml_diagnostics(&x);
+            crate::features::inspections::xml_diagnostics(&x);
         });
         time("Java diagnostics", &|| {
-            crate::features::java_diagnostics(&j);
+            crate::features::inspections::java_diagnostics(&j);
         });
         time("format", &|| {
-            crate::language::format_mapper(&xml);
+            crate::features::language::format_mapper(&xml);
         });
     }
 }

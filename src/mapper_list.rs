@@ -382,8 +382,12 @@ fn check(project: &Project, mapper: &MapperFile) -> Vec<Value> {
                         java: mapper.java.clone(),
                     },
                 );
-                let orphans =
-                    crate::features::orphan_statements(project, &methods, xml, &mapper.java.fqn);
+                let orphans = crate::features::inspections::orphan_statements(
+                    project,
+                    &methods,
+                    xml,
+                    &mapper.java.fqn,
+                );
                 for id in orphans.iter().filter_map(|statement| statement.attr("id")) {
                     issues.push(issue_json(
                         path,
@@ -405,7 +409,7 @@ fn check(project: &Project, mapper: &MapperFile) -> Vec<Value> {
                     let body_at = opening_tag_end(&mapper.xml_text, statement.start)
                         .unwrap_or(statement.start);
                     for r in crate::syntax::xml::param_refs(body) {
-                        if crate::features::is_raw_text(&r) {
+                        if crate::features::inspections::is_raw_text(&r) {
                             issues.push(issue_json(
                                 path,
                                 &mapper.xml_text,
@@ -420,8 +424,11 @@ fn check(project: &Project, mapper: &MapperFile) -> Vec<Value> {
                             ));
                         }
                     }
-                    if crate::features::writes_whole_table(&mapper.xml_text, xml, statement)
-                        && let Some(attr) = statement.attr("id")
+                    if crate::features::inspections::writes_whole_table(
+                        &mapper.xml_text,
+                        xml,
+                        statement,
+                    ) && let Some(attr) = statement.attr("id")
                     {
                         issues.push(issue_json(
                             path,

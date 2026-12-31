@@ -68,7 +68,7 @@ fn java_edges(doc: &Document) -> Edges {
 fn xml_edges(doc: &Document) -> Edges {
     let xml = parse_mapper(&doc.text);
     let namespace = xml.as_ref().and_then(|x| x.namespace.as_deref());
-    crate::file_icons::xml_seen(&doc.path, namespace.is_some());
+    crate::features::file_icons::xml_seen(&doc.path, namespace.is_some());
     let (Some(xml), Some(ns)) = (&xml, namespace) else {
         return Edges::default();
     };

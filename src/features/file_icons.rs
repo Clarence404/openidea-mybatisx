@@ -77,7 +77,7 @@ mod tests {
     use openidea_plugin::mock::MockHost;
     use openidea_plugin::{Location, TextMatch, TextSearch};
 
-    use crate::index::MybatisIndexer;
+    use crate::features::index::MybatisIndexer;
 
     fn birds(host: &MockHost) -> Vec<String> {
         let mut paths: Vec<_> = host

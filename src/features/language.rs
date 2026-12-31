@@ -4,7 +4,6 @@ use openidea_plugin::language_features::{
 };
 use openidea_plugin::{Error, Range, TextEdit, text};
 
-use crate::features;
 use crate::sql::format::{format_range, format_sql, uppercase_sql};
 use crate::syntax::xml::parse_mapper;
 
@@ -65,8 +64,8 @@ impl LanguageFeatures for MybatisLanguage {
 
     fn document_symbols(&mut self, doc: &Document) -> Vec<DocumentSymbol> {
         match doc.language.as_str() {
-            "java" => features::java_symbols(doc),
-            "xml" => features::xml_symbols(doc),
+            "java" => crate::features::symbols::java_symbols(doc),
+            "xml" => crate::features::symbols::xml_symbols(doc),
             _ => Vec::new(),
         }
     }

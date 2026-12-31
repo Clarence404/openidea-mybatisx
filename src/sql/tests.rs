@@ -1030,7 +1030,7 @@ fn formatted(text: &str, range: Option<(usize, usize)>) -> String {
         insert_spaces: true,
     };
     let range = range.map(|(start, end)| Range::new(position(text, start), position(text, end)));
-    let edits = crate::language::MybatisLanguage
+    let edits = crate::features::language::MybatisLanguage
         .format(&doc, range, options)
         .unwrap();
     let mut out = text.to_owned();
@@ -1215,7 +1215,10 @@ fn mapper_formatting_follows_strings_across_tags() {
     let format = |body: &str| {
         let source = format!("<mapper namespace=\"a.M\"><select id=\"x\">{body}</select></mapper>");
         let mut out = source.clone();
-        for edit in crate::language::format_mapper(&source).iter().rev() {
+        for edit in crate::features::language::format_mapper(&source)
+            .iter()
+            .rev()
+        {
             let start = offset(&source, edit.range.start).unwrap();
             let end = offset(&source, edit.range.end).unwrap();
             out.replace_range(start..end, &edit.text);
@@ -1270,7 +1273,7 @@ fn cut_or_odd_input_never_panics() {
     });
     let params = json!({"a": "中", "b": "中", "c": 1, "l": [1, "二"]});
     cuts(xml, &|text| {
-        crate::language::format_mapper(text);
+        crate::features::language::format_mapper(text);
         if let Some(mapper) = parse_mapper(text) {
             for statement in &mapper.statements {
                 let _ = sketch(text, &mapper, statement);
