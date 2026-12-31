@@ -69,12 +69,22 @@ function clearPreview() {
   state.activeFile = 0;
 }
 
+// 看一个模块用什么包名，读这么多个 Mapper 就够了。
+const SAMPLE = 300;
+async function readModule(appState, item) {
+  await appState.reader?.first(item.paths.slice(0, SAMPLE));
+  return projectModules(appState.snapshot).find((module) => module.dir === item.dir) || item;
+}
+
 // 从已有的 Mapper 看出每个模块的包名、实体和 Mapper 的子包、XML 目录，选模块时一起填好。
 let modulesOf = null;
+// 内容是陆续读到的，读到更多就重新看一遍。
+let modulesAt = 0;
 let modules = [];
 function projectModules(snapshot) {
-  if (modulesOf === snapshot) return modules;
+  if (modulesOf === snapshot && modulesAt === snapshot.revision) return modules;
   modulesOf = snapshot;
+  modulesAt = snapshot.revision;
   const root = String(snapshot.root || "").replaceAll("\\", "/").replace(/\/$/, "");
   const relative = (path) => {
     const full = String(path || "").replaceAll("\\", "/");
@@ -87,8 +97,9 @@ function projectModules(snapshot) {
     const at = `/${path}`.indexOf("/src/main/java/");
     if (at < 0) continue;
     const dir = path.slice(0, Math.max(0, at - 1));
-    const item = found.get(dir) || { dir, packages: new Map(), entities: [], xmlDirs: new Map() };
+    const item = found.get(dir) || { dir, paths: [], packages: new Map(), entities: [], xmlDirs: new Map() };
     found.set(dir, item);
+    item.paths.push(mapper.path);
     const name = mapper.fqn.slice(0, mapper.fqn.lastIndexOf("."));
     item.packages.set(name, (item.packages.get(name) || 0) + 1);
     if (mapper.entityPackage) item.entities.push([name, mapper.entityPackage]);
@@ -114,6 +125,7 @@ function projectModules(snapshot) {
       }
       return {
         dir: item.dir,
+        paths: item.paths,
         basePackage,
         entityPackage: most(entities),
         mapperPackage: name.slice(at + 1),
@@ -133,11 +145,12 @@ function useModule(item) {
 }
 
 // 只有一个模块（根目录，或 backend/ 这样的子目录）时没有别的可选，直接填好；在设置里改过的值不动。
-function useOnlyModule(snapshot) {
-  const all = projectModules(snapshot);
+async function useOnlyModule(appState) {
+  const all = projectModules(appState.snapshot);
   if (all.length !== 1 || state.settings.moduleDir.trim()) return;
+  const item = await readModule(appState, all[0]);
   const before = { ...state.settings };
-  useModule(all[0]);
+  useModule(item);
   for (const key of ["basePackage", "entityPackage", "mapperPackage", "mapperDir"]) {
     if (before[key] !== DEFAULTS[key]) state.settings[key] = before[key];
   }
@@ -171,6 +184,12 @@ export function renderCodeGen(root, appState) {
   `,
   );
   bind(root, appState);
+  // 读到新的模块时才重画，不打断正在填的表单。
+  const dirs = () => projectModules(appState.snapshot).map((item) => item.dir).join("\n");
+  const drawn = dirs();
+  appState.onProgress?.("codegen", () => {
+    if (dirs() !== drawn) renderCodeGen(root, appState);
+  });
 }
 
 async function loadOptions(root, appState) {
@@ -186,7 +205,8 @@ async function loadOptions(root, appState) {
     if (!state.settingsLoaded) {
       state.settings = { ...state.settings, ...(response.settings || {}) };
       state.settingsLoaded = true;
-      useOnlyModule(appState.snapshot);
+      await useOnlyModule(appState);
+      if (!same()) return finish(root, appState);
     }
     state.loaded = true;
     state.error = "";
@@ -563,10 +583,14 @@ function bind(root, appState) {
   });
   const module = root.querySelector("#cg-module");
   if (module) {
-    module.onchange = () => {
+    module.onchange = async () => {
       const item = projectModules(appState.snapshot)[Number(module.value)];
       if (module.value === "" || !item) return;
-      useModule(item);
+      const same = whileSame(() => [state.version, state.settings]);
+      const read = await readModule(appState, item);
+      // 等待期间又改了设置，就不覆盖。
+      if (!same()) return;
+      useModule(read);
       clearPreview();
       renderCodeGen(root, appState);
     };

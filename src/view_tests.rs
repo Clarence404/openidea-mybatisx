@@ -2,6 +2,7 @@
 use super::*;
 use openidea_plugin::mock::MockHost;
 use openidea_plugin::{ConnectedDataSource, Location, TextMatch, TextSearch};
+use std::cell::RefCell;
 
 /// 装好宿主：`root` 每个测试不同，快照缓存按它区分。
 fn project(root: &str, files: &[(&str, &str)]) -> MockHost {
@@ -69,7 +70,7 @@ fn the_panel_lists_mappers_whatever_they_are_called() {
             ),
         ],
     );
-    let snapshot = build_snapshot(&mock.invocation(), true);
+    let snapshot = mapper_list::full_snapshot(&mock.invocation());
     assert_eq!(
         names(&snapshot),
         ["OrderMapper", "StockAccess", "UserDao", "Logs"]
@@ -98,7 +99,7 @@ fn a_dao_without_any_sql_is_not_a_mapper_in_the_panel() {
             ),
         ],
     );
-    let snapshot = build_snapshot(&mock.invocation(), true);
+    let snapshot = mapper_list::full_snapshot(&mock.invocation());
     assert!(names(&snapshot).is_empty(), "{:?}", names(&snapshot));
     assert!(snapshot["issues"].as_array().unwrap().is_empty());
 }
@@ -135,7 +136,7 @@ fn the_panel_reports_only_methods_that_really_lack_sql() {
             ),
         ],
     );
-    let snapshot = build_snapshot(&mock.invocation(), true);
+    let snapshot = mapper_list::full_snapshot(&mock.invocation());
     let issues: Vec<_> = snapshot["issues"]
         .as_array()
         .unwrap()
@@ -155,13 +156,14 @@ fn the_panel_reports_only_methods_that_really_lack_sql() {
     );
 }
 
+/// 以前最多列 500 个；一次全读完又会让编辑器等着。
 #[test]
-fn the_panel_says_when_the_list_is_cut() {
-    let files: Vec<_> = (0..=MAX_MAPPERS)
+fn a_project_with_many_mappers_is_listed_whole_and_read_in_batches() {
+    let files: Vec<_> = (0..1_200)
         .map(|i| {
             (
-                format!("src/a/T{i:03}Mapper.java"),
-                format!("package a;\npublic interface T{i:03}Mapper {{ }}"),
+                format!("src/a/T{i:04}Mapper.java"),
+                format!("package a;\npublic interface T{i:04}Mapper {{ int find(); }}"),
             )
         })
         .collect();
@@ -169,15 +171,75 @@ fn the_panel_says_when_the_list_is_cut() {
         .iter()
         .map(|(p, t)| (p.as_str(), t.as_str()))
         .collect();
-    let mock = project("/exact", &borrowed[..MAX_MAPPERS]);
-    let snapshot = build_snapshot(&mock.invocation(), true);
-    assert_eq!(names(&snapshot).len(), MAX_MAPPERS);
-    assert_eq!(snapshot["cut"], false);
+    let mock = project("/many", &borrowed);
+    let ctx = mock.invocation();
+    let snapshot = build_snapshot(&ctx, true);
+    let list = snapshot["list"].as_array().unwrap();
+    assert_eq!((list.len(), &snapshot["cut"]), (1_200, &json!(false)));
+    assert_eq!(list[7]["fqn"], "a.T0007Mapper");
+    let mut paths: Vec<_> = list.iter().map(|item| &item["path"]).collect();
+    let mut read = 0;
+    while !paths.is_empty() {
+        let reply = handle_rpc("readMappers", &json!({"paths": paths}), &ctx).unwrap();
+        let items = reply["items"].as_array().unwrap();
+        assert!(!items.is_empty(), "每批至少读一个，否则页面会一直要");
+        assert!(items.iter().all(|item| item["issues"] == 1));
+        read += items.len();
+        paths.drain(..items.len());
+    }
+    assert_eq!(read, 1_200);
+}
 
-    let mock = project("/more", &borrowed);
-    let snapshot = build_snapshot(&mock.invocation(), true);
-    assert_eq!(names(&snapshot).len(), MAX_MAPPERS);
-    assert_eq!(snapshot["cut"], true);
+/// 名单出来以后文件可能被删；`XxxDao` 要读过才知道是不是 Mapper。
+#[test]
+fn what_turns_out_not_to_be_a_mapper_is_answered_with_null() {
+    let mock = project(
+        "/later",
+        &[
+            (
+                "src/a/UserDao.java",
+                "package a;\npublic interface UserDao { void find(); }",
+            ),
+            (
+                "src/a/UserMapper.java",
+                "package a;\npublic interface UserMapper { void find(); }",
+            ),
+        ],
+    );
+    let ctx = mock.invocation();
+    let snapshot = build_snapshot(&ctx, true);
+    let sure = |at: usize| snapshot["list"][at]["sure"].as_bool().unwrap();
+    assert_eq!((sure(0), sure(1)), (false, true));
+    let paths = json!({"paths": ["/later/src/a/UserDao.java", "/later/gone/XMapper.java", "/later/src/a/UserMapper.java"]});
+    let reply = handle_rpc("readMappers", &paths, &ctx).unwrap();
+    assert!(reply["items"][0].is_null() && reply["items"][1].is_null());
+    assert_eq!(reply["items"][2]["fqn"], "a.UserMapper");
+}
+
+/// 编辑时项目一直在变：再读到的要是新内容，名单不用重来。
+#[test]
+fn a_mapper_changed_after_the_list_is_read_as_it_is_now() {
+    let path = "/edit/src/a/UserMapper.java";
+    let mock = project(
+        "/edit",
+        &[(
+            "src/a/UserMapper.java",
+            "package a;\npublic interface UserMapper { void find(); }",
+        )],
+    );
+    let ctx = mock.invocation();
+    build_snapshot(&ctx, true);
+    let methods = || {
+        let reply = handle_rpc("readMappers", &json!({"paths": [path]}), &ctx).unwrap();
+        reply["items"][0]["methods"].clone()
+    };
+    assert_eq!(methods(), json!(["find"]));
+    mock.add_file(
+        path,
+        "package a;\npublic interface UserMapper { void find(); void drop(); }",
+    );
+    mock.bump_project_generation("/edit");
+    assert_eq!(methods(), json!(["find", "drop"]));
 }
 
 #[test]
@@ -229,7 +291,7 @@ fn the_snapshot_of_a_big_project_fits_into_one_message() {
     let list = |line: &dyn Fn(usize) -> String| (0..15).map(line).collect::<String>();
     let methods = list(&|m| format!("List<Row> find{m}(Long id);\n"));
     let statements = list(&|m| format!("<select id=\"find{m}\">{body}</select>\n"));
-    let files: Vec<_> = (0..MAX_MAPPERS)
+    let files: Vec<_> = (0..500)
         .flat_map(|i| {
             [
                 (
@@ -250,12 +312,15 @@ fn the_snapshot_of_a_big_project_fits_into_one_message() {
     let mock = project("/big", &borrowed);
     let ctx = mock.invocation();
     let snapshot = build_snapshot(&ctx, true);
-    assert_eq!(
-        snapshot["xmlMappers"].as_array().unwrap().len(),
-        MAX_MAPPERS
-    );
-    let size = snapshot.to_string().len();
-    assert!(size < 8 << 20, "{size}");
+    let list = snapshot["list"].as_array().unwrap();
+    let paths: Vec<_> = list.iter().map(|item| &item["path"]).collect();
+    let read = handle_rpc("readMappers", &json!({"paths": paths}), &ctx).unwrap();
+    // 每个 Mapper 几百字节，几万个也放得下。
+    let size = snapshot.to_string().len() / paths.len();
+    assert!(size < 200, "{size}");
+    let items = read["items"].as_array().unwrap();
+    let size = read.to_string().len() / items.len();
+    assert!(size < 1_500, "{size}");
     // 看哪条，读哪条。
     let ask = json!({"path": "/big/res/T007Mapper.xml", "id": "find3"});
     let reply = handle_rpc("statementText", &ask, &ctx).unwrap();

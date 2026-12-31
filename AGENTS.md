@@ -12,6 +12,9 @@ document equivalent OpenIDEA interactions and remaining gaps explicitly.
   `openidea-plugin` SDK pinned to a release tag.
 - `src/lib.rs` — entry point; `java.rs`/`xml.rs` parse sources, `features.rs` provides
   editor navigation, and `project.rs` resolves project files.
+- `src/mapper_list.rs` — the panel's mappers: names first, then batches of about 40 ms that
+  `web/reader.js` asks for. Keep them short: the plugin does one thing at a time, and
+  completion waits meanwhile.
 - `templates/` and `settings.schema.json` — XML template and Settings schema.
 - `web/` — checked-in static Web panel (`plugin.toml` loads `web/index.html`); no frontend
   build step is required.

@@ -1,5 +1,4 @@
 //! MyBatisX Web 面板：JSON 快照和 RPC 桥接，页面资源位于 `web/`。
-use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::collections::{HashMap, HashSet};
 
@@ -8,7 +7,7 @@ use openidea_plugin::{Error, Invocation, host};
 use serde_json::{Value, json};
 
 use crate::codegen::{self, GenSettings};
-use crate::project::{MapperFile, load_mapper, mapper_entity_package, mapper_xmls, scan_mappers};
+use crate::mapper_list::{self, build_snapshot};
 use crate::sql_log;
 use crate::sql_preview;
 use crate::templates;
@@ -148,6 +147,9 @@ fn handle_rpc(method: &str, params: &Value, ctx: &Invocation) -> Result<Value, E
         })),
         "getSnapshot" => Ok(build_snapshot(ctx, false)),
         "refreshIndex" => Ok(build_snapshot(ctx, true)),
+        "readMappers" => mapper_list::read(params, ctx),
+        "mapperDetail" => mapper_list::detail(params, ctx),
+        "mapperIssues" => mapper_list::issues(params, ctx),
         "openPermissions" => {
             host::open_permissions()?;
             Ok(json!({"opened": true}))
@@ -600,404 +602,6 @@ fn sql_kind(sql: &str) -> &'static str {
     }
 }
 
-/// 面板快照缓存：按项目 generation 复用结果，避免每次打开面板都重扫全部 Mapper。
-///
-/// `refresh` 为真时忽略缓存重新扫描（用户点了「刷新索引」）。
-pub(crate) fn build_snapshot(ctx: &Invocation, refresh: bool) -> Value {
-    let Some(project) = ctx.project() else {
-        return empty_snapshot();
-    };
-    let root = project.root().unwrap_or_default();
-    let generation = project.generation().unwrap_or(0);
-    // 检查结果里有文字，换了语言要重新生成。
-    let cache_key = format!("{root}|{}", crate::i18n::is_zh());
-    if !refresh
-        && let Some(cached) = SNAPSHOT_CACHE
-            .with(|cache| cache.borrow().clone())
-            .as_ref()
-            .filter(|(cached_root, cached_generation, _)| {
-                cached_root == &cache_key && *cached_generation == generation
-            })
-            .map(|(_, _, snapshot)| snapshot.clone())
-    {
-        return cached;
-    }
-    // 大项目扫描会超过普通调用的 5 秒；每次汇报进度，宿主都重新给足时间和计算额度。
-    let task = host::begin_task(
-        &tr!("MyBatisX: 读取 Mapper", "MyBatisX: Reading mappers"),
-        false,
-    );
-    let (mappers, cut) = list_mappers(&project, &task);
-    let mut frameworks = BTreeSet::new();
-    let mut mappers_json = Vec::new();
-    let mut xml_json = Vec::new();
-    let mut issues = Vec::new();
-    let mut seen_xml = BTreeSet::new();
-
-    for (index, mapper) in mappers.iter().enumerate() {
-        if index % REPORT_EVERY == 0 {
-            task.report(index as u32, Some(mappers.len() as u32), None);
-        }
-        let framework = if mapper.java.base_mapper_entity.is_some()
-            || mapper.java_text.contains("com.baomidou")
-        {
-            "mybatis-plus"
-        } else {
-            "mybatis"
-        };
-        frameworks.insert(framework.to_owned());
-        let linked = linked_xml(mapper);
-        let method_values: Vec<Value> = mapper
-            .java
-            .methods
-            .iter()
-            .map(|method| {
-                let params: Vec<Value> = method
-                    .params
-                    .iter()
-                    .map(|param| {
-                        json!({
-                            "name": param.name.as_str(),
-                            "javaType": param.ty.as_str(),
-                            "paramAnnotation": param.annotation("Param").and_then(|a| a.value()),
-                        })
-                    })
-                    .collect();
-                json!({
-                    "name": method.name.as_str(),
-                    "returnType": method.return_type.as_str(),
-                    "range": range_json(&mapper.java_text, method.name_start, method.name_end),
-                    "params": params,
-                })
-            })
-            .collect();
-        mappers_json.push(json!({
-            "fqn": mapper.java.fqn.as_str(),
-            "simpleName": mapper.java.name.as_str(),
-            "path": mapper.java_path.as_str(),
-            "language": "java",
-            "framework": framework,
-            "entityType": mapper.java.base_mapper_entity.as_deref(),
-            "entityPackage": mapper_entity_package(&mapper.java),
-            "range": range_json(&mapper.java_text, mapper.java.name_start, mapper.java.name_end),
-            "methods": method_values,
-        }));
-
-        if let (Some(xml), Some(path)) = (linked, mapper.xml_path.as_deref()) {
-            let statements: Vec<Value> = xml
-                .statements
-                .iter()
-                .map(|statement| {
-                    let id = statement.attr_value("id").unwrap_or("");
-                    json!({
-                        "id": id,
-                        "kind": statement.tag.as_str(),
-                        "range": statement
-                            .attr("id")
-                            .map(|attr| range_json(&mapper.xml_text, attr.value_start, attr.value_end))
-                            .unwrap_or_else(|| range_json(&mapper.xml_text, statement.start, statement.start)),
-                        "resultType": statement.attr_value("resultType"),
-                        "resultMap": statement.attr_value("resultMap"),
-                    })
-                })
-                .collect();
-            if seen_xml.insert(path.to_owned()) {
-                xml_json.push(json!({
-                    "path": path,
-                    "namespace": xml.namespace.as_deref(),
-                    "statements": statements,
-                }));
-            }
-        }
-
-        match linked {
-            None if mapper.xml.is_some() => {
-                issues.push(issue_json(
-                    &mapper.java_path,
-                    &mapper.java_text,
-                    mapper.java.name_start,
-                    mapper.java.name_end,
-                    "warning",
-                    "MB101",
-                    &tr!(
-                        "找到同名 XML，但 namespace 与 Mapper 全限定名不匹配",
-                        "The XML of the same name has another namespace"
-                    ),
-                ));
-            }
-            None => {
-                for method in crate::project::methods_to_write(&project, &mapper.java) {
-                    issues.push(issue_json(
-                        &mapper.java_path,
-                        &mapper.java_text,
-                        method.name_start,
-                        method.name_end,
-                        "warning",
-                        "MB102",
-                        &tr!(
-                            "缺少 SQL：没有注解 SQL，也没有匹配 namespace 的 XML",
-                            "No SQL: no annotation and no XML with this namespace"
-                        ),
-                    ));
-                }
-            }
-            Some(xml) => {
-                for method in crate::project::methods_to_write(&project, &mapper.java) {
-                    if !mapper.has_statement(&method.name) {
-                        issues.push(issue_json(
-                            &mapper.java_path,
-                            &mapper.java_text,
-                            method.name_start,
-                            method.name_end,
-                            "warning",
-                            "MB103",
-                            &tr!(
-                                "Mapper XML 缺少对应语句",
-                                "No statement for this method in the mapper XML"
-                            ),
-                        ));
-                    }
-                }
-                if let Some(path) = mapper.xml_path.as_deref() {
-                    let methods = crate::project::MapperMethods::of(
-                        &project,
-                        crate::project::JavaFile {
-                            path: mapper.java_path.clone(),
-                            text: mapper.java_text.clone(),
-                            java: mapper.java.clone(),
-                        },
-                    );
-                    let orphans = crate::features::orphan_statements(
-                        &project,
-                        &methods,
-                        xml,
-                        &mapper.java.fqn,
-                    );
-                    for id in orphans.iter().filter_map(|statement| statement.attr("id")) {
-                        issues.push(issue_json(
-                            path,
-                            &mapper.xml_text,
-                            id.value_start,
-                            id.value_end,
-                            "warning",
-                            "MB104",
-                            &tr!(
-                                "XML 语句没有对应的 Mapper 方法",
-                                "No mapper method for this statement"
-                            ),
-                        ));
-                    }
-                    // MB105/MB106：`${}` 注入风险与缺少 WHERE 的写语句。
-                    for statement in &xml.statements {
-                        let body = node_body(&mapper.xml_text, statement);
-                        // 正文从开始标签之后算起，偏移要加在正文起点上。
-                        let body_at = opening_tag_end(&mapper.xml_text, statement.start)
-                            .unwrap_or(statement.start);
-                        for r in crate::xml::param_refs(body) {
-                            if crate::features::is_raw_text(&r) {
-                                issues.push(issue_json(
-                                    path,
-                                    &mapper.xml_text,
-                                    body_at + r.start,
-                                    body_at + r.end,
-                                    "warning",
-                                    "MB105",
-                                    &tr!(
-                                        "不建议使用 ${{}} 文本拼接，存在 SQL 注入风险",
-                                        "${{}} pastes text into the SQL and allows SQL injection"
-                                    ),
-                                ));
-                            }
-                        }
-                        if crate::features::writes_whole_table(&mapper.xml_text, xml, statement)
-                            && let Some(attr) = statement.attr("id")
-                        {
-                            issues.push(issue_json(
-                                path,
-                                &mapper.xml_text,
-                                attr.value_start,
-                                attr.value_end,
-                                "warning",
-                                "MB106",
-                                &tr!(
-                                    "写语句没有 WHERE 条件，会作用到整张表",
-                                    "No WHERE: this writes the whole table"
-                                ),
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let sources: Vec<_> = crate::project::data_source_choices(&project)
-        .into_iter()
-        .map(|choice| choice.source)
-        .collect();
-    let default_dialect = sources
-        .first()
-        .map(|source| dialect_of(&source.driver))
-        .unwrap_or("mysql");
-    let snapshot = json!({
-        "root": root,
-        "detectedFrameworks": frameworks.into_iter().collect::<Vec<_>>(),
-        "connectedSources": sources,
-        "generation": generation,
-        "mappers": mappers_json,
-        "cut": cut,
-        "xmlMappers": xml_json,
-        "entities": [],
-        "tables": [],
-        "issues": issues,
-        "templates": [],
-        "defaultFramework": "auto",
-        "defaultDialect": default_dialect,
-    });
-    SNAPSHOT_CACHE.with(|cache| {
-        *cache.borrow_mut() = Some((cache_key.clone(), generation, snapshot.clone()));
-    });
-    snapshot
-}
-
-thread_local! {
-    static SNAPSHOT_CACHE: RefCell<Option<(String, u64, Value)>> = const { RefCell::new(None) };
-}
-
-fn empty_snapshot() -> Value {
-    json!({
-        "root": "",
-        "detectedFrameworks": [],
-        "connectedSources": [],
-        "generation": 0,
-        "mappers": [],
-        "cut": false,
-        "xmlMappers": [],
-        "entities": [],
-        "tables": [],
-        "issues": [],
-        "templates": [],
-        "defaultFramework": "auto",
-        "defaultDialect": "mysql",
-    })
-}
-
-/// 面板最多列出的 Mapper 数。
-const MAX_MAPPERS: usize = 500;
-/// 名字不是 `XxxMapper` 的文件最多读多少个来判断，免得 dao 包很大的项目一直读下去。
-const MAX_CANDIDATES: usize = 1_000;
-const MAX_JAVA_FILES: usize = 20_000;
-/// 每处理这么多个文件汇报一次进度。
-const REPORT_EVERY: usize = 50;
-
-/// 面板里的 Mapper，以及是不是没列全。
-///
-/// 除了 `XxxMapper`，还有 `XxxDao`、在 mapper / dao 包下的，和 XML 的 namespace 指到的接口。
-/// 逐个去找，几百个就会超时，所以只列一次 Java 文件，按路径挑出来再读。
-fn list_mappers(project: &openidea_plugin::Project, task: &host::Task) -> (Vec<MapperFile>, bool) {
-    let xmls = mapper_xmls(project);
-    let mut mappers = scan_mappers(project, &xmls, MAX_MAPPERS as u32);
-    let named: HashSet<String> = xmls
-        .by_namespace
-        .keys()
-        .map(|namespace| format!("{}.java", namespace.replace('.', "/")))
-        .collect();
-    let known: HashSet<String> = mappers.iter().map(|m| m.java_path.clone()).collect();
-    let files = project
-        .find_files("**/*.java", MAX_JAVA_FILES as u32)
-        .unwrap_or_default();
-    let mut cut = files.len() >= MAX_JAVA_FILES;
-    let mut rest: Vec<(u8, String)> = files
-        .into_iter()
-        .filter(|path| !known.contains(path))
-        .filter_map(|path| Some((mapper_rank(&path.replace('\\', "/"), &named)?, path)))
-        .collect();
-    rest.sort();
-    cut |= rest.len() > MAX_CANDIDATES;
-    for (index, (_, path)) in rest.into_iter().take(MAX_CANDIDATES).enumerate() {
-        if index % REPORT_EVERY == 0 {
-            task.report(index as u32, None, None);
-        }
-        let Some(mapper) = load_mapper(project, &path, &xmls).filter(uses_mybatis) else {
-            continue;
-        };
-        if mappers.len() >= MAX_MAPPERS {
-            cut = true;
-            break;
-        }
-        mappers.push(mapper);
-    }
-    mappers.sort_by(|a, b| a.java_path.cmp(&b.java_path));
-    (mappers, cut)
-}
-
-/// 名字不是 `XxxMapper` 的，要有 XML、注解或实体才算：`XxxDao` 也可能是 JDBC、Hibernate 的接口，
-/// 列进来会把它的每个方法都报成缺少 SQL。
-fn uses_mybatis(mapper: &MapperFile) -> bool {
-    let java = &mapper.java;
-    java.name.ends_with("Mapper")
-        || mapper.xml.is_some()
-        || java.base_mapper_entity.is_some()
-        || java.annotations.iter().any(|a| a.name == "Mapper")
-        || java.methods.iter().any(|m| m.has_annotation_sql())
-}
-
-/// 这个 Java 文件像不像 Mapper：有 XML 的排最前，再看文件名，最后看包名。真假由 `load_mapper` 判断。
-fn mapper_rank(path: &str, named: &HashSet<String>) -> Option<u8> {
-    let has_xml = path
-        .match_indices('/')
-        .any(|(at, _)| named.contains(&path[at + 1..]));
-    let (dir, file) = path.rsplit_once('/').unwrap_or(("", path));
-    let name = file.strip_suffix(".java").unwrap_or(file);
-    if has_xml {
-        Some(0)
-    } else if ["Mapper", "Dao", "DAO"].iter().any(|s| name.ends_with(s)) {
-        Some(1)
-    } else if dir
-        .split('/')
-        .any(|part| matches!(part, "mapper" | "mappers" | "dao"))
-    {
-        Some(2)
-    } else {
-        None
-    }
-}
-
-fn linked_xml(mapper: &MapperFile) -> Option<&MapperXml> {
-    mapper
-        .xml
-        .as_ref()
-        .filter(|xml| xml.namespace.as_deref() == Some(&mapper.java.fqn))
-}
-
-fn range_json(text: &str, start: usize, end: usize) -> Value {
-    let range = crate::text::range(text, start, end);
-    json!({
-        "start": {"line": range.start.line, "character": range.start.character},
-        "end": {"line": range.end.line, "character": range.end.character},
-    })
-}
-
-fn issue_json(
-    path: &str,
-    text: &str,
-    start: usize,
-    end: usize,
-    severity: &str,
-    code: &str,
-    message: &str,
-) -> Value {
-    let range = range_json(text, start, end);
-    json!({
-        "path": path,
-        "line": range["start"]["line"],
-        "range": range,
-        "severity": severity,
-        "code": code,
-        "message": message,
-    })
-}
-
 pub fn node_body<'a>(source: &'a str, node: &XmlNode) -> &'a str {
     let Some(open_end) = opening_tag_end(source, node.start) else {
         return "";
@@ -1011,7 +615,7 @@ pub fn node_body<'a>(source: &'a str, node: &XmlNode) -> &'a str {
     &source[open_end..close_start]
 }
 
-fn opening_tag_end(source: &str, start: usize) -> Option<usize> {
+pub fn opening_tag_end(source: &str, start: usize) -> Option<usize> {
     let mut quote = None;
     for (offset, ch) in source[start..].char_indices() {
         match quote {
@@ -1023,19 +627,6 @@ fn opening_tag_end(source: &str, start: usize) -> Option<usize> {
         }
     }
     None
-}
-
-fn dialect_of(driver: &str) -> &'static str {
-    let driver = driver.to_ascii_lowercase();
-    if driver.contains("oracle") {
-        "oracle"
-    } else if driver.contains("postgres") {
-        "postgresql"
-    } else if driver.contains("sqlserver") || driver.contains("mssql") {
-        "sqlserver"
-    } else {
-        "mysql"
-    }
 }
 
 #[cfg(test)]
@@ -1293,7 +884,7 @@ public class UserQueryService {
                 limit_hit: false,
             })
         });
-        let snapshot = build_snapshot(&mock.invocation(), true);
+        let snapshot = mapper_list::full_snapshot(&mock.invocation());
         let issue = snapshot["issues"]
             .as_array()
             .unwrap()
@@ -1329,12 +920,13 @@ public class UserQueryService {
         );
         let ctx = mock.invocation();
         let snapshot = build_snapshot(&ctx, false);
-        assert_eq!(snapshot["mappers"].as_array().unwrap().len(), 1);
-        assert_eq!(snapshot["xmlMappers"][0]["statements"][0]["id"], "find");
+        assert_eq!(snapshot["list"].as_array().unwrap().len(), 1);
         let again = build_snapshot(&ctx, false);
         assert_eq!(snapshot, again, "同一 generation 应复用缓存结果");
         let refreshed = build_snapshot(&ctx, true);
-        assert_eq!(refreshed["mappers"].as_array().unwrap().len(), 1);
+        assert_eq!(refreshed["list"].as_array().unwrap().len(), 1);
+        let whole = mapper_list::full_snapshot(&ctx);
+        assert_eq!(whole["xmlMappers"][0]["statements"][0]["id"], "find");
     }
 }
 

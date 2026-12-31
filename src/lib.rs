@@ -10,6 +10,7 @@ mod format;
 mod index;
 mod java;
 mod language;
+mod mapper_list;
 mod project;
 mod rename;
 mod search;

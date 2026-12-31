@@ -278,6 +278,8 @@ pub fn load_mapper(project: &Project, java_path: &str, all: &MapperXmls) -> Opti
 pub struct MapperXmls {
     /// namespace → 文件；自动生成的、手写的、按数据库分的可以各有一个。
     pub by_namespace: BTreeMap<String, Vec<String>>,
+    /// 搜索到了宿主的上限，后面还有。
+    pub incomplete: bool,
 }
 
 pub fn mapper_xmls(project: &Project) -> MapperXmls {
@@ -289,13 +291,16 @@ pub fn mapper_xmls(project: &Project) -> MapperXmls {
         include: vec!["*.xml".into()],
         exclude: vec![],
     };
-    let mut found: Vec<_> = project
+    let (mut found, incomplete) = project
         .search_text(&query, 10_000)
-        .map(|found| found.matches)
+        .map(|found| (found.matches, found.limit_hit))
         .unwrap_or_default();
     found.sort_by(|a, b| a.location.path.cmp(&b.location.path));
     let root = project.root().unwrap_or_default();
-    let mut out = MapperXmls::default();
+    let mut out = MapperXmls {
+        incomplete,
+        ..Default::default()
+    };
     for hit in found {
         let path = hit.location.path;
         // `<cache-ref namespace="…">` 指的是别的 Mapper；构建产物是源文件的副本。
@@ -948,21 +953,6 @@ pub(crate) fn xml_candidates(project: &Project, java: &JavaType) -> Vec<String> 
     }
     out.sort();
     out.dedup();
-    out
-}
-
-/// 扫描项目中的 Mapper 接口（用于工具窗口）。
-pub fn scan_mappers(project: &Project, all: &MapperXmls, limit: u32) -> Vec<MapperFile> {
-    let mut paths = project
-        .find_files("**/*Mapper.java", limit)
-        .unwrap_or_default();
-    paths.sort();
-    let mut out = Vec::new();
-    for path in paths {
-        if let Some(mapper) = load_mapper(project, &path, all) {
-            out.push(mapper);
-        }
-    }
     out
 }
 

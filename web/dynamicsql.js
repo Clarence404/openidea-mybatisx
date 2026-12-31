@@ -53,8 +53,13 @@ export function openStatement({ path, id, namespace, kind, body, sql, error }) {
 
 export function renderDynamicSql(root, appState) {
   const zh = appState.isZh;
-  const allStatements = collectStatements(appState.snapshot);
-  if (!allStatements.some((item) => item.key === state.selected)) {
+  const { reader } = appState;
+  let allStatements = collectStatements(appState.snapshot);
+  const missing = !allStatements.some((item) => item.key === state.selected);
+  // 刷新后，正在看的语句可能只是还没读到：先读它，等读到了再画。
+  const owner = missing && reader?.entries.find((entry) => entry.pending && entry.xml && state.selected.startsWith(`${entry.xml}#`));
+  if (owner) reader.first([owner.path]);
+  if (missing && !owner) {
     state.selected = allStatements[0]?.key || "";
     state.sql = "";
     state.sketch = false;
@@ -84,14 +89,18 @@ export function renderDynamicSql(root, appState) {
         <div class="mb-card">
           <div class="mb-row mb-between">
             <strong>${text(zh, "XML 语句", "XML Statements")}</strong>
-            <span id="ds-count" class="mb-pill">${statements.length} / ${allStatements.length}</span>
+            <span id="ds-count" class="mb-pill">${countText(statements, allStatements, reader, zh)}</span>
           </div>
           <input id="ds-filter" class="mb-input" value="${escapeHtml(state.filter)}"
             placeholder="${escapeHtml(text(zh, "搜索语句 id、Mapper、类型；带点号时按全名找", "Search statement ids, mappers, kinds. With a dot: full names"))}" />
           ${
             allStatements.length
               ? `<div id="ds-statement-list" class="mb-statement-list">${statementListHtml(statements, zh)}</div>`
-              : `<div class="mb-empty">${text(zh, "项目里还没有 Mapper XML 语句。", "No Mapper XML statements found.")}</div>`
+              : `<div class="mb-empty">${
+                  reader && !reader.complete
+                    ? text(zh, "正在读取 Mapper XML...", "Reading the mapper XML...")
+                    : text(zh, "项目里还没有 Mapper XML 语句。", "No Mapper XML statements found.")
+                }</div>`
           }
         </div>
       </section>
@@ -145,12 +154,21 @@ ${escapeHtml(state.params)}</textarea>
   );
   const list = root.querySelector("#ds-statement-list");
   const filter = root.querySelector("#ds-filter");
+  const drawList = () => {
+    const filtered = filterStatements(allStatements, state.filter);
+    root.querySelector("#ds-count").textContent = countText(filtered, allStatements, reader, zh);
+    if (list) redraw(list, statementListHtml(filtered, zh));
+  };
   filter.oninput = () => {
     state.filter = filter.value;
-    const filtered = filterStatements(allStatements, state.filter);
-    root.querySelector("#ds-count").textContent = `${filtered.length} / ${allStatements.length}`;
-    if (list) list.innerHTML = statementListHtml(filtered, zh);
+    drawList();
   };
+  // 读到更多语句时只换左边的列表，右边可能正在填参数。
+  appState.onProgress?.("dynamicsql", () => {
+    allStatements = collectStatements(appState.snapshot);
+    if (!current && (allStatements.length || reader?.complete)) renderDynamicSql(root, appState);
+    else drawList();
+  });
   if (list) {
     list.onclick = (event) => {
       const button = event.target.closest("[data-statement]");
@@ -188,6 +206,11 @@ function collectStatements(snapshot) {
   const { opened } = state;
   if (opened && !out.some((item) => item.key === opened.key)) out.push(opened);
   return out;
+}
+
+function countText(shown, all, reader, zh) {
+  const reading = reader && !reader.complete && !reader.failed;
+  return `${shown.length} / ${all.length}${reading ? ` ${text(zh, "正在读取...", "reading...")}` : ""}`;
 }
 
 function selectedStatement(statements) {

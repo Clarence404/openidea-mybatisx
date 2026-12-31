@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+Large projects
+
+- The panel lists every mapper. It used to stop at 500.
+- The names are there first, and you can search them at once. Methods follow in the background in small steps, so completion and navigation keep working in the meantime. The mapper you open is read first.
+- A line above the list says how many files have been read, and that a search by method may miss some until it is done.
+- The list draws 200 mappers and more as you scroll. Issues are shown 200 at a time, with a button for more.
+
 ## 0.3.16
 
 - Mappers in the panel can be folded. The list starts folded, a click opens a mapper and another click folds it, several can be open, and **Collapse all** folds them at once. Before, the chosen mapper was always open.

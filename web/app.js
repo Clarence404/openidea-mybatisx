@@ -3,6 +3,7 @@ import { TABS, setLocale, text } from "./i18n.js";
 import { renderCodeGen, resetCodeGen } from "./codegen.js";
 import { openStatement, renderDynamicSql } from "./dynamicsql.js";
 import { renderMappers } from "./mappers.js";
+import { MapperReader } from "./reader.js";
 import { openLog, renderSqlLog } from "./sqllog.js";
 import { forgetBodies } from "./statement.js";
 import { renderTemplates, resetTemplates } from "./templates.js";
@@ -13,12 +14,10 @@ const EMPTY_SNAPSHOT = {
   root: "",
   detectedFrameworks: [],
   connectedSources: [],
+  list: [],
   mappers: [],
   xmlMappers: [],
-  entities: [],
-  tables: [],
   issues: [],
-  templates: [],
   defaultFramework: "auto",
   defaultDialect: "mysql",
 };
@@ -128,6 +127,10 @@ const loading = app.querySelector("#loading");
 const views = new Map([...app.querySelectorAll("[data-view]")].map((view) => [view.dataset.view, view]));
 
 let toastTimer = 0;
+// 读取 Mapper 的过程；演示数据没有。
+let reader = null;
+// 各标签页在读到新内容时怎么更新自己：整页重画会关掉打开的下拉框。
+const progress = {};
 const viewState = {
   get snapshot() {
     return state.snapshot;
@@ -140,6 +143,12 @@ const viewState = {
   },
   set filter(value) {
     state.filter = value;
+  },
+  get reader() {
+    return reader;
+  },
+  onProgress(tab, update) {
+    progress[tab] = update;
   },
   log: state.log,
   toast: showToast,
@@ -163,6 +172,14 @@ function useSnapshot(snapshot, locale) {
   if (locale) state.locale = locale;
   state.isZh = setLocale(state.locale);
   state.snapshot = { ...EMPTY_SNAPSHOT, ...snapshot };
+  reader?.stop();
+  reader = snapshot.list
+    ? new MapperReader(state.snapshot, {
+        rpc: (method, params) => bridge.rpc(method, params),
+        onProgress: showProgress,
+        idle: () => document.hidden || !window.innerWidth,
+      })
+    : null;
   // 第一次的快照到之前，可能已经从编辑器打开了一条语句，它的内容留着。
   if (!state.loading) forgetBodies();
   state.loading = false;
@@ -173,6 +190,17 @@ function useSnapshot(snapshot, locale) {
   resetWrappers();
   resetTemplates();
   render();
+  reader?.start();
+}
+
+let frameworks = "";
+function showProgress() {
+  const now = state.snapshot.detectedFrameworks.join();
+  if (now !== frameworks) {
+    frameworks = now;
+    renderHeader();
+  }
+  if (!state.loading) progress[state.tab]?.();
 }
 
 async function load() {

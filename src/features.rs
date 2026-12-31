@@ -1831,7 +1831,7 @@ mod tests {
         }
         println!("crashed: {crashed:?}");
         // 面板快照走遍全部 Mapper，用来找中文等多字节字符引起的崩溃。
-        let snapshot = crate::view::build_snapshot(&mock.invocation(), true);
+        let snapshot = crate::mapper_list::full_snapshot(&mock.invocation());
         println!(
             "snapshot: mappers {}, xml {}, issues {}",
             snapshot["mappers"].as_array().unwrap().len(),

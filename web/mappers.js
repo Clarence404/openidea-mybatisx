@@ -2,6 +2,7 @@ import { bridge } from "./bridge.js";
 import { text } from "./i18n.js";
 import { markHtml, searchFor } from "./search.js";
 import { bodyHtml } from "./statement.js";
+import { ISSUE_PAGE } from "./reader.js";
 import { MAX_ROWS, errorMessage, escapeHtml, redraw } from "./util.js";
 
 let selectedFqn = "";
@@ -15,6 +16,9 @@ const opened = new Set();
 const folded = new Set();
 const complete = new Set();
 const MAX_HITS = 5;
+// 先画这么多个 Mapper、列这么多条问题；往下滚、点「再显示」时加一页。换个条件就重来。
+let drawn = MAX_ROWS;
+let issueLimit = ISSUE_PAGE;
 
 export function renderMappers(root, appState) {
   const snapshot = appState.snapshot;
@@ -23,10 +27,12 @@ export function renderMappers(root, appState) {
     selectedFqn = snapshot.mappers[0]?.fqn || "";
     selectedMethod = "";
   }
-  const index = indexOf(snapshot);
+  let index = indexOf(appState);
   const selected = index.mappers.get(selectedFqn);
   // 刷新后选中的方法可能已经改名或删掉。
-  if (!selected || !rowsOf(selected, index.xmls.get(selectedFqn)).some((row) => row.name === selectedMethod)) selectedMethod = "";
+  if (!selected || (!selected.pending && !rowsOf(selected, index.xmls.get(selectedFqn)).some((row) => row.name === selectedMethod))) selectedMethod = "";
+  // 刷新后先读正在看的那个。
+  if (selected?.pending) appState.reader?.first([selected.path]);
   redraw(
     root,
     `
@@ -36,10 +42,11 @@ export function renderMappers(root, appState) {
       <label class="mb-check"><input id="mapper-only-issues" type="checkbox" ${onlyIssues ? "checked" : ""}/> ${text(zh, "只看问题", "Issues only")}</label>
       <button id="mapper-fold" class="mb-btn">${text(zh, "全部收起", "Collapse all")}</button>
       <span id="mapper-count" class="mb-pill"></span>
-      <span class="mb-pill">${snapshot.xmlMappers.length} XML</span>
-      <span class="mb-pill">${snapshot.issues.length} ${text(zh, "个问题", "issues")}</span>
+      <span id="mapper-xmls" class="mb-pill"></span>
+      <span id="mapper-issue-count" class="mb-pill"></span>
     </div>
-    ${snapshot.cut ? `<div class="mb-notice">${text(zh, `项目太大，这里只列出 ${snapshot.mappers.length} 个 Mapper。没列出的在编辑器里照常跳转和检查。`, `This project is too big to list everything: ${snapshot.mappers.length} mappers are shown. The others still have navigation and inspections in the editor.`)}</div>` : ""}
+    ${snapshot.cut ? `<div class="mb-notice">${text(zh, "项目里的文件太多，可能没有列全。没列出的在编辑器里照常跳转和检查。", "This project has too many files, so some mappers may be missing here. They still have navigation and inspections in the editor.")}</div>` : ""}
+    <div id="mapper-progress" class="mb-reading"></div>
     <div class="mb-split mb-mapper-split">
       <section class="mb-pane mb-left-pane">
         <div id="mapper-list" class="mb-card mb-tree-card">
@@ -70,34 +77,59 @@ export function renderMappers(root, appState) {
   const count = root.querySelector("#mapper-count");
   const fold = root.querySelector("#mapper-fold");
 
+  const progress = root.querySelector("#mapper-progress");
+  const list = root.querySelector("#mapper-list");
+
   let shown = [];
+  const rows = (from, to, current) => treeHtml(index, shown.slice(from, to), current, searchFor(appState.filter), zh);
+  const currentOf = () =>
+    shown.find(({ mapper, rows }) => mapper.fqn === selectedFqn && (!selectedMethod || rows.some((row) => row.name === selectedMethod)))?.mapper;
   const draw = () => {
     const search = searchFor(appState.filter);
     shown = findMappers(index, search);
     // 选中的不在列表里时，右边不显示它；清空搜索后还是它。
-    const current = shown.find(
-      ({ mapper, rows }) => mapper.fqn === selectedFqn && (!selectedMethod || rows.some((row) => row.name === selectedMethod)),
-    )?.mapper;
+    const current = currentOf();
     const all = index.all.length;
     count.textContent = `${shown.length < all ? `${shown.length} / ` : ""}${all} ${text(zh, "个 Mapper", "mappers")}`;
     fold.disabled = !shown.some(isOpen);
-    redraw(tree, treeHtml(index, shown, current, search, zh));
+    root.querySelector("#mapper-xmls").textContent = `${snapshot.xmlMappers.length} XML`;
+    root.querySelector("#mapper-issue-count").textContent = `${index.issueCount} ${text(zh, "个问题", "issues")}`;
+    progress.innerHTML = progressHtml(appState, zh);
+    progress.hidden = !progress.innerHTML;
+    redraw(tree, treeHtml(index, shown.slice(0, drawn), current, search, zh));
     redraw(detailTabs, detailTabsHtml(zh));
     detailTabs.hidden = !current || !selectedMethod;
-    detail.innerHTML = detailHtml(index, current, zh);
-    issues.innerHTML = issueList(index, shown.map(({ mapper }) => mapper), zh);
+    detail.innerHTML = detailHtml(appState, index, current, zh);
+    redraw(issues, issueList(appState, index, shown.map(({ mapper }) => mapper), zh));
+  };
+  // 读到新内容时只换列表和右边的内容：输入框、滚动位置都不动。
+  appState.onProgress?.("mappers", () => {
+    index = indexOf(appState);
+    if (!index.mappers.has(selectedFqn)) selectedFqn = snapshot.mappers[0]?.fqn || "";
+    draw();
+  });
+  // 快滚到底时接着画，前面的不动。
+  list.onscroll = () => {
+    if (drawn >= shown.length || list.scrollTop + list.clientHeight < list.scrollHeight - 400) return;
+    tree.insertAdjacentHTML("beforeend", rows(drawn, drawn + MAX_ROWS, currentOf()));
+    drawn += MAX_ROWS;
+  };
+  progress.onclick = (event) => {
+    if (event.target.closest("[data-retry]")) appState.reader.retry();
   };
 
   filter.oninput = () => {
     appState.filter = filter.value;
     folded.clear();
     complete.clear();
+    startOver();
     draw();
     // 最像的排在最前，从头看起。
     if (tree.parentElement) tree.parentElement.scrollTop = 0;
   };
   only.onchange = () => {
     onlyIssues = only.checked;
+    startOver();
     draw();
   };
   fold.onclick = () => {
@@ -114,7 +146,10 @@ export function renderMappers(root, appState) {
     // 点一下展开，再点一下收起。点箭头时右边的内容不变。
     const mapper = event.target.closest("[data-mapper]");
     if (mapper) {
-      toggle(shown.find((item) => item.mapper.fqn === mapper.dataset.mapper));
+      const item = shown.find((item) => item.mapper.fqn === mapper.dataset.mapper);
+      toggle(item);
+      // 还没读到的先读它，读到了会自己画出来。
+      if (item.mapper.pending) appState.reader?.first([item.mapper.path]);
       if (!event.target.closest(".mb-tree-caret")) {
         selectedFqn = mapper.dataset.mapper;
         selectedMethod = "";
@@ -146,6 +181,15 @@ export function renderMappers(root, appState) {
     await openLocation(target, appState);
   };
   issues.onclick = async (event) => {
+    if (event.target.closest("[data-more-issues]")) {
+      issueLimit += ISSUE_PAGE;
+      draw();
+      return;
+    }
+    if (event.target.closest("[data-retry]")) {
+      appState.reader.retry();
+      return;
+    }
     const target = event.target.closest("[data-open]");
     if (!target) return;
     await openLocation(target, appState);
@@ -153,12 +197,30 @@ export function renderMappers(root, appState) {
   draw();
 }
 
-function isOpen({ mapper, rows, hits }) {
-  return rows.length > 0 && (hits ? !folded.has(mapper.fqn) : opened.has(mapper.fqn));
+function startOver() {
+  drawn = MAX_ROWS;
+  issueLimit = ISSUE_PAGE;
+}
+
+function progressHtml({ reader }, zh) {
+  if (!reader) return "";
+  if (reader.failed) {
+    return `<div class="mb-notice">${text(zh, `只读到 ${reader.read} / ${reader.total} 个文件的方法，搜索结果可能不全。`, `The methods of ${reader.read} of ${reader.total} files were read. A search may miss some.`)}
+      <button class="mb-btn" data-retry>${text(zh, "重试", "Retry")}</button></div>`;
+  }
+  if (reader.complete) return "";
+  return `<div class="mb-empty">${text(zh, `正在读取方法 ${reader.read} / ${reader.total}，按方法名搜索可能不全。`, `Reading methods, ${reader.read} of ${reader.total}. A search by method may miss some.`)}</div>`;
+}
+
+const canOpen = ({ mapper, rows }) => rows.length > 0 || Boolean(mapper.pending);
+
+function isOpen(item) {
+  const { mapper, hits } = item;
+  return canOpen(item) && (hits ? !folded.has(mapper.fqn) : opened.has(mapper.fqn));
 }
 
 function toggle(item) {
-  if (!item.rows.length) return;
+  if (!canOpen(item)) return;
   const { fqn } = item.mapper;
   const marks = item.hits ? folded : opened;
   if (!marks.delete(fqn)) marks.add(fqn);
@@ -187,14 +249,20 @@ async function openLocation(target, appState) {
 }
 
 // 每输入一个字都要对全部 Mapper 过滤一遍，先按名称和路径建好索引。
-function indexOf(snapshot) {
+function indexOf({ snapshot, reader }) {
+  // 演示数据没有逐个给出问题数，按路径数出来。
+  const counts = new Map();
+  if (!reader) for (const { path } of snapshot.issues) counts.set(path, (counts.get(path) || 0) + 1);
+  const xmls = new Map(snapshot.xmlMappers.map((xml) => [xml.namespace, xml]));
+  const issuesOf = (mapper) => (reader ? mapper.issues : (counts.get(mapper.path) || 0) + (counts.get(xmls.get(mapper.fqn)?.path) || 0));
   return {
     all: snapshot.mappers,
     // 不同模块可能有同名的接口，按名称找时取第一个。
     mappers: new Map([...snapshot.mappers].reverse().map((mapper) => [mapper.fqn, mapper])),
-    xmls: new Map(snapshot.xmlMappers.map((xml) => [xml.namespace, xml])),
+    xmls,
     issues: snapshot.issues,
-    issuePaths: new Set(snapshot.issues.map((issue) => issue.path)),
+    issuesOf,
+    issueCount: snapshot.mappers.reduce((sum, mapper) => sum + issuesOf(mapper), 0),
   };
 }
 
@@ -203,7 +271,7 @@ function findMappers(index, { full, rank }) {
   const found = [];
   for (const mapper of index.all) {
     const xml = index.xmls.get(mapper.fqn);
-    if (onlyIssues && !index.issuePaths.has(mapper.path) && !index.issuePaths.has(xml?.path)) continue;
+    if (onlyIssues && !index.issuesOf(mapper)) continue;
     const all = rowsOf(mapper, xml);
     const order = rank(full ? mapper.fqn : mapper.simpleName);
     if (order >= 0) {
@@ -256,12 +324,13 @@ function treeHtml(index, shown, current, { query, full }, zh) {
       const listed = !open ? [] : hits && !complete.has(fqn) ? rows.slice(0, MAX_HITS) : rows;
       const rest = open ? rows.length - listed.length : 0;
       return `<div class="mb-tree-node">
-        <button class="mb-tree-row mb-tree-mapper ${active ? "active" : ""}" data-mapper="${escapeHtml(fqn)}" ${rows.length ? `aria-expanded="${open}"` : ""}>
-          <span class="mb-tree-caret">${rows.length ? (open ? "▾" : "▸") : ""}</span>
+        <button class="mb-tree-row mb-tree-mapper ${active ? "active" : ""}" data-mapper="${escapeHtml(fqn)}" ${canOpen(item) ? `aria-expanded="${open}"` : ""}>
+          <span class="mb-tree-caret">${canOpen(item) ? (open ? "▾" : "▸") : ""}</span>
           <span class="mb-tree-label" title="${escapeHtml(fqn)}">${name} <small>${inPackage}</small></span>
-          <span class="mb-pill">${escapeHtml(mapper.framework)}</span>
+          ${mapper.framework ? `<span class="mb-pill">${escapeHtml(mapper.framework)}</span>` : ""}
         </button>
         ${listed.map((row) => rowHtml(row, fqn, mapper === current && row.name === selectedMethod, query, full)).join("")}
+        ${open && mapper.pending ? `<div class="mb-tree-row mb-tree-method mb-empty">${text(zh, "正在读取...", "Loading...")}</div>` : ""}
         ${rest ? `<button class="mb-tree-row mb-tree-method mb-tree-more" data-more="${escapeHtml(fqn)}">${text(zh, `还有 ${rest} 个，全部列出`, `${rest} more, show all`)}</button>` : ""}
       </div>`;
     })
@@ -303,12 +372,22 @@ function mapperHtml(mapper, xml, zh) {
   `;
 }
 
-function detailHtml(index, mapper, zh) {
+const loadingHtml = (zh) => `<div class="mb-empty">${text(zh, "正在读取...", "Loading...")}</div>`;
+
+function detailHtml({ reader }, index, mapper, zh) {
   if (!mapper) {
     return `<div class="mb-empty">${text(zh, "选择左侧 Mapper 查看详情。", "Select a mapper on the left.")}</div>`;
   }
-  const xml = index.xmls.get(mapper.fqn);
+  let xml = index.xmls.get(mapper.fqn);
+  if (mapper.pending) return loadingHtml(zh);
   if (!selectedMethod) return mapperHtml(mapper, xml, zh);
+  if (reader) {
+    const full = reader.detail(mapper.path);
+    if (!full) return loadingHtml(zh);
+    if (full.error) return `<div class="mb-error-box">${escapeHtml(errorMessage(full.error))}</div>`;
+    mapper = { ...mapper, methods: full.methods };
+    xml = xml && { ...xml, statements: full.statements };
+  }
   if (detailMode === "method") {
     const method = mapper.methods.find((item) => item.name === selectedMethod);
     if (!method) {
@@ -376,23 +455,25 @@ function detailHtml(index, mapper, zh) {
   `;
 }
 
-function issueList(index, shown, zh) {
-  if (index.issues.length === 0) {
+function issueList({ reader }, index, shown, zh) {
+  if (index.issueCount === 0) {
+    if (reader && !reader.complete) return loadingHtml(zh);
     return `<div class="mb-success">${text(zh, "未发现 MyBatis 映射问题。", "No MyBatis inspection issues detected.")}</div>`;
   }
   // 和左边的列表用同样的过滤条件。
-  const paths = new Set(shown.flatMap((mapper) => [mapper.path, index.xmls.get(mapper.fqn)?.path]));
-  const issues = index.issues.filter((issue) => paths.has(issue.path));
-  if (!issues.length) {
+  const { items: issues, total, loading, error } = reader ? reader.issues(shown, issueLimit) : knownIssues(index, shown);
+  if (!total) {
     return `<div class="mb-empty">${text(zh, "列出的 Mapper 没有问题。", "No issues in the mappers listed.")}</div>`;
   }
-  const rest = issues.length - MAX_ROWS;
-  const more =
-    rest > 0
-      ? `<div class="mb-empty">${text(zh, `还有 ${rest} 个，过滤 Mapper 后查看。`, `${rest} more. Filter the mappers to see them.`)}</div>`
-      : "";
+  const rest = total - issues.length;
+  const more = error
+    ? `<div class="mb-error-box">${escapeHtml(errorMessage(error))} <button class="mb-btn" data-retry>${text(zh, "重试", "Retry")}</button></div>`
+    : loading
+      ? loadingHtml(zh)
+      : rest > 0
+        ? `<button class="mb-btn" data-more-issues>${text(zh, `还有 ${rest} 个，再显示 ${Math.min(rest, ISSUE_PAGE)} 个`, `${rest} more, show ${Math.min(rest, ISSUE_PAGE)}`)}</button>`
+        : "";
   return issues
-    .slice(0, MAX_ROWS)
     .map((issue) => {
       const line = issue.range?.start?.line ?? issue.line ?? 0;
       const character = issue.range?.start?.character ?? 0;
@@ -408,4 +489,10 @@ function issueList(index, shown, zh) {
         </div>`;
     })
     .join("") + more;
+}
+
+function knownIssues(index, shown) {
+  const paths = new Set(shown.flatMap((mapper) => [mapper.path, index.xmls.get(mapper.fqn)?.path]));
+  const items = index.issues.filter((issue) => paths.has(issue.path));
+  return { items: items.slice(0, issueLimit), total: items.length };
 }
