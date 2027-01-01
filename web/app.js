@@ -178,6 +178,8 @@ function useSnapshot(snapshot, locale) {
         rpc: (method, params) => bridge.rpc(method, params),
         onProgress: showProgress,
         idle: () => document.hidden || !window.innerWidth,
+        // 点过「继续读」的，刷新后还读这么多。
+        limit: reader?.limit,
       })
     : null;
   // 第一次的快照到之前，可能已经从编辑器打开了一条语句，它的内容留着。

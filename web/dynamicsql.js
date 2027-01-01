@@ -9,6 +9,8 @@ import {
   escapeHtml,
   hasSource,
   moreRowsHtml,
+  onReadingClick,
+  readingHtml,
   redraw,
   resultHtml,
   sourceOptionsHtml,
@@ -93,13 +95,16 @@ export function renderDynamicSql(root, appState) {
           </div>
           <input id="ds-filter" class="mb-input" value="${escapeHtml(state.filter)}"
             placeholder="${escapeHtml(text(zh, "搜索语句 id、Mapper、类型；带点号时按全名找", "Search statement ids, mappers, kinds. With a dot: full names"))}" />
+          <div id="ds-progress" class="mb-reading"></div>
           ${
             allStatements.length
               ? `<div id="ds-statement-list" class="mb-statement-list">${statementListHtml(statements, zh)}</div>`
               : `<div class="mb-empty">${
-                  reader && !reader.complete
+                  reader?.reading
                     ? text(zh, "正在读取 Mapper XML...", "Reading the mapper XML...")
-                    : text(zh, "项目里还没有 Mapper XML 语句。", "No Mapper XML statements found.")
+                    : reader && !reader.complete
+                      ? text(zh, "读过的文件里没有 Mapper XML 语句。", "No Mapper XML statements in the files read so far.")
+                      : text(zh, "项目里还没有 Mapper XML 语句。", "No Mapper XML statements found.")
                 }</div>`
           }
         </div>
@@ -154,7 +159,16 @@ ${escapeHtml(state.params)}</textarea>
   );
   const list = root.querySelector("#ds-statement-list");
   const filter = root.querySelector("#ds-filter");
+  const progress = root.querySelector("#ds-progress");
+  // 正在读时数量旁边已经写着，停下来了才在这里说。
+  const drawProgress = () => {
+    progress.innerHTML = reader?.reading ? "" : readingHtml(reader, zh);
+    progress.hidden = !progress.innerHTML;
+  };
+  drawProgress();
+  progress.onclick = (event) => onReadingClick(event, reader);
   const drawList = () => {
+    drawProgress();
     const filtered = filterStatements(allStatements, state.filter);
     root.querySelector("#ds-count").textContent = countText(filtered, allStatements, reader, zh);
     if (list) redraw(list, statementListHtml(filtered, zh));
@@ -166,7 +180,7 @@ ${escapeHtml(state.params)}</textarea>
   // 读到更多语句时只换左边的列表，右边可能正在填参数。
   appState.onProgress?.("dynamicsql", () => {
     allStatements = collectStatements(appState.snapshot);
-    if (!current && (allStatements.length || reader?.complete)) renderDynamicSql(root, appState);
+    if (!current && (allStatements.length || !reader?.reading)) renderDynamicSql(root, appState);
     else drawList();
   });
   if (list) {
@@ -209,8 +223,7 @@ function collectStatements(snapshot) {
 }
 
 function countText(shown, all, reader, zh) {
-  const reading = reader && !reader.complete && !reader.failed;
-  return `${shown.length} / ${all.length}${reading ? ` ${text(zh, "正在读取...", "reading...")}` : ""}`;
+  return `${shown.length} / ${all.length}${reader?.reading ? ` ${text(zh, "正在读取...", "reading...")}` : ""}`;
 }
 
 function selectedStatement(statements) {

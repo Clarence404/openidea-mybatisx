@@ -7,6 +7,7 @@ Large projects
 - The panel lists every mapper. It used to stop at 500.
 - The names are there first, and you can search them at once. Methods follow in the background in small steps, so completion and navigation keep working in the meantime. The mapper you open is read first.
 - A line above the list says how many files have been read, and that a search by method may miss some until it is done.
+- After 5,000 files the reading stops, and **Read more** reads the next 5,000. Every mapper is still in the list, and one you open is read at once.
 - The list draws 200 mappers and more as you scroll. Issues are shown 200 at a time, with a button for more.
 
 ## 0.3.16

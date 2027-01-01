@@ -3,7 +3,7 @@ import { text } from "./i18n.js";
 import { markHtml, searchFor } from "./search.js";
 import { bodyHtml } from "./statement.js";
 import { ISSUE_PAGE } from "./reader.js";
-import { MAX_ROWS, errorMessage, escapeHtml, redraw } from "./util.js";
+import { MAX_ROWS, errorMessage, escapeHtml, onReadingClick, readingHtml, redraw } from "./util.js";
 
 let selectedFqn = "";
 // 空的是选中了 Mapper 自己。
@@ -94,7 +94,7 @@ export function renderMappers(root, appState) {
     fold.disabled = !shown.some(isOpen);
     root.querySelector("#mapper-xmls").textContent = `${snapshot.xmlMappers.length} XML`;
     root.querySelector("#mapper-issue-count").textContent = `${index.issueCount} ${text(zh, "个问题", "issues")}`;
-    progress.innerHTML = progressHtml(appState, zh);
+    progress.innerHTML = readingHtml(appState.reader, zh);
     progress.hidden = !progress.innerHTML;
     redraw(tree, treeHtml(index, shown.slice(0, drawn), current, search, zh));
     redraw(detailTabs, detailTabsHtml(zh));
@@ -114,9 +114,7 @@ export function renderMappers(root, appState) {
     tree.insertAdjacentHTML("beforeend", rows(drawn, drawn + MAX_ROWS, currentOf()));
     drawn += MAX_ROWS;
   };
-  progress.onclick = (event) => {
-    if (event.target.closest("[data-retry]")) appState.reader.retry();
-  };
+  progress.onclick = (event) => onReadingClick(event, appState.reader);
 
   filter.oninput = () => {
     appState.filter = filter.value;
@@ -200,16 +198,6 @@ export function renderMappers(root, appState) {
 function startOver() {
   drawn = MAX_ROWS;
   issueLimit = ISSUE_PAGE;
-}
-
-function progressHtml({ reader }, zh) {
-  if (!reader) return "";
-  if (reader.failed) {
-    return `<div class="mb-notice">${text(zh, `只读到 ${reader.read} / ${reader.total} 个文件的方法，搜索结果可能不全。`, `The methods of ${reader.read} of ${reader.total} files were read. A search may miss some.`)}
-      <button class="mb-btn" data-retry>${text(zh, "重试", "Retry")}</button></div>`;
-  }
-  if (reader.complete) return "";
-  return `<div class="mb-empty">${text(zh, `正在读取方法 ${reader.read} / ${reader.total}，按方法名搜索可能不全。`, `Reading methods, ${reader.read} of ${reader.total}. A search by method may miss some.`)}</div>`;
 }
 
 const canOpen = ({ mapper, rows }) => rows.length > 0 || Boolean(mapper.pending);
@@ -457,7 +445,8 @@ function detailHtml({ reader }, index, mapper, zh) {
 
 function issueList({ reader }, index, shown, zh) {
   if (index.issueCount === 0) {
-    if (reader && !reader.complete) return loadingHtml(zh);
+    if (reader?.reading) return loadingHtml(zh);
+    if (reader && !reader.complete) return `<div class="mb-empty">${text(zh, "读过的 Mapper 没有问题。", "No issues in the mappers read so far.")}</div>`;
     return `<div class="mb-success">${text(zh, "未发现 MyBatis 映射问题。", "No MyBatis inspection issues detected.")}</div>`;
   }
   // 和左边的列表用同样的过滤条件。

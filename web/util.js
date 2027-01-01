@@ -60,6 +60,26 @@ export function moreRowsHtml(total, zh) {
   return `<div class="mb-empty">${text(zh, `还有 ${rest} 个，继续输入缩小范围。`, `${rest} more. Keep typing to narrow down.`)}</div>`;
 }
 
+// 还有文件没读时说明一下，按钮交给 `onReadingClick`。
+export function readingHtml(reader, zh) {
+  if (!reader || reader.complete) return "";
+  const { read, total } = reader;
+  if (reader.failed) {
+    return `<div class="mb-notice">${text(zh, `只读到 ${read} / ${total} 个文件的方法，搜索结果可能不全。`, `The methods of ${read} of ${total} files were read. A search may miss some.`)}
+      <button class="mb-btn" data-retry>${text(zh, "重试", "Retry")}</button></div>`;
+  }
+  if (reader.paused) {
+    return `<div class="mb-notice">${text(zh, `项目很大，先读了 ${read} / ${total} 个文件。没读到的，方法和语句暂时搜不到，也没有检查。`, `This is a large project, so only ${read} of ${total} files were read. Methods and statements in the rest cannot be searched yet, and have no inspections.`)}
+      <button class="mb-btn" data-read-more>${text(zh, "继续读", "Read more")}</button></div>`;
+  }
+  return `<div class="mb-empty">${text(zh, `正在读取方法 ${read} / ${total}，按方法名搜索可能不全。`, `Reading methods, ${read} of ${total}. A search by method may miss some.`)}</div>`;
+}
+
+export function onReadingClick(event, reader) {
+  if (event.target.closest("[data-retry]")) reader.retry();
+  else if (event.target.closest("[data-read-more]")) reader.readMore();
+}
+
 // 等回复时用户可能已经换了表、语句或设置：记下发请求时的条件，回复到了再比，变了就不能用它。
 export function whileSame(read) {
   const before = JSON.stringify(read());

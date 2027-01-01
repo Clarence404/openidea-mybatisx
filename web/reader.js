@@ -5,13 +5,15 @@ const REDRAW_MS = 250;
 const RETRY_MS = 1000;
 const MAX_FAILURES = 3;
 export const ISSUE_PAGE = 200;
+// 后台自动读这么多个文件就停，用户点「继续读」再读这么多。点开的随时都读。
+export const READ_PAGE = 5000;
 
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export class MapperReader {
   // `idle`：面板看不见时宿主不保证消息送到，这时先停着。
-  constructor(snapshot, { rpc, onProgress = () => {}, idle = () => false }) {
-    Object.assign(this, { snapshot, rpc, onProgress, idle });
+  constructor(snapshot, { rpc, onProgress = () => {}, idle = () => false, limit = READ_PAGE }) {
+    Object.assign(this, { snapshot, rpc, onProgress, idle, limit });
     this.entries = (snapshot.list || []).map(({ path, fqn, sure, xml }) => ({
       path,
       fqn,
@@ -24,7 +26,9 @@ export class MapperReader {
       issues: 0,
     }));
     this.byPath = new Map(this.entries.map((entry) => [entry.path, entry]));
-    this.waiting = new Map(this.byPath);
+    // 读不完时先读不确定的：它们读过才知道要不要列出来，别的名字已经在了。
+    const order = this.total > limit ? [...this.entries].sort((a, b) => Boolean(a.sure) - Boolean(b.sure)) : this.entries;
+    this.waiting = new Map(order.map((entry) => [entry.path, entry]));
     this.urgent = [];
     this.waiters = [];
     this.details = new Map();
@@ -45,6 +49,21 @@ export class MapperReader {
 
   get complete() {
     return this.waiting.size === 0;
+  }
+
+  // 到了上限，等用户决定要不要继续。
+  get paused() {
+    return !this.complete && !this.failed && this.read >= this.limit;
+  }
+
+  get reading() {
+    return !this.complete && !this.failed && !this.paused;
+  }
+
+  readMore() {
+    this.limit = this.read + READ_PAGE;
+    this.start();
+    this.onProgress();
   }
 
   // 其他页面看的还是 `mappers` 和 `xmlMappers`，里面的内容随着读取变多。
@@ -81,7 +100,7 @@ export class MapperReader {
     this.running = true;
     this.failed = "";
     let failures = 0;
-    while (!this.complete && !this.stopped) {
+    while (!this.complete && !this.stopped && (this.urgent.length || this.read < this.limit)) {
       if (this.idle()) {
         await pause(RETRY_MS);
         continue;
@@ -105,10 +124,10 @@ export class MapperReader {
   }
 
   async readBatch() {
-    this.urgent = this.urgent.filter((path) => this.waiting.has(path));
     const paths = new Set(this.urgent.slice(0, ASK));
+    const size = Math.min(ASK, this.limit - this.read);
     for (const path of this.waiting.keys()) {
-      if (paths.size >= ASK) break;
+      if (paths.size >= size) break;
       paths.add(path);
     }
     const asked = [...paths];
@@ -117,6 +136,7 @@ export class MapperReader {
     if (!items?.length) throw new Error("no answer");
     const urgent = items.some((_, at) => this.urgent.includes(asked[at]));
     items.forEach((item, at) => this.accept(asked[at], item));
+    this.urgent = this.urgent.filter((path) => this.waiting.has(path));
     this.draw(urgent);
     const done = this.waiters.filter(({ missing }) => [...missing].every((path) => !this.waiting.has(path)));
     this.waiters = this.waiters.filter((waiter) => !done.includes(waiter));
